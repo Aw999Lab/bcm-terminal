@@ -1487,7 +1487,7 @@ export const SquareView = memo(function SquareView({
     );
   };
 
-  const renderEngagementBar = (post: SquarePost, attachRestoreRef = false) => {
+  const renderEngagementBar = (post: SquarePost, attachRestoreRef = false, showDetailButton = false) => {
     const isSaved = bookmarkedIds.has(post.id);
     return (
       <div
@@ -1558,6 +1558,24 @@ export const SquareView = memo(function SquareView({
           <SquareActionSvg kind="bookmark" active={isSaved} />
           <span>{isSaved ? '已收藏' : '收藏'}</span>
         </button>
+        {showDetailButton && (
+          <button
+            type="button"
+            className="bn-pill-tab"
+            aria-label={`查看帖子详情：${post.author_name}`}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              openPostDetail(post);
+            }}
+            style={{
+              gap: 3,
+              padding: '2px 6px',
+              color: 'var(--color-SecondaryText)',
+            }}
+          >
+            <span>详情 →</span>
+          </button>
+        )}
       </div>
     );
   };
@@ -2159,6 +2177,7 @@ export const SquareView = memo(function SquareView({
                       className={`bn-pill-tab ${selectedCreatorFilter === c.author_id ? 'active' : ''}`}
                       title={c.author_name}
                       style={{
+                        minWidth: 24,
                         maxWidth: 'min(180px, 100%)',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
@@ -2408,7 +2427,7 @@ export const SquareView = memo(function SquareView({
                     {renderFuturesShareCard(post)}
                     {renderQuoteCard(post)}
                     {renderCoinTagsRow(post)}
-                    {renderEngagementBar(post, true)}
+                    {renderEngagementBar(post, true, !isBodyTruncated)}
                   </article>
                 );
               })}

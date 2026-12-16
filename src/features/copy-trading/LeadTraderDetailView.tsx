@@ -333,13 +333,19 @@ export function LeadTraderDetailView({
   }, [watchedRecord, watchPending]);
 
   const handleCopyPid = async () => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
     const seq = ++copyPidSeqRef.current;
     const ok = await copyTextToClipboard(snapshot.portfolio_id);
     if (!mountedRef.current || seq !== copyPidSeqRef.current) return;
     setCopyPidState(ok ? 'copied' : 'failed');
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = window.setTimeout(() => {
-      if (mountedRef.current) setCopyPidState('idle');
+      if (mountedRef.current && seq === copyPidSeqRef.current) {
+        setCopyPidState('idle');
+      }
     }, ok ? 1800 : 2600);
   };
 

@@ -83,12 +83,6 @@
   background: var(--color-CardBg);
 }
 
-.sq-post-card:focus-visible {
-  background: var(--color-CardBg);
-  outline: 2px solid var(--color-PrimaryYellow);
-  outline-offset: -2px;
-}
-
 .sq-inline-mention {
   color: var(--color-PrimaryYellow);
   font-weight: 500;
@@ -100,6 +94,7 @@
 }
 
 .sq-expand-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -112,6 +107,12 @@
   font-weight: 500;
   cursor: pointer;
   text-align: left;
+}
+
+.sq-expand-btn::after {
+  content: '';
+  position: absolute;
+  inset: -5px -2px;
 }
 
 .sq-expand-btn:hover {

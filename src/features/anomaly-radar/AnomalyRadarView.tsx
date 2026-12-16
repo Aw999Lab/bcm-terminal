@@ -291,7 +291,7 @@ function FundingLeaderboardCard({
               return (
                 <tr
                   key={item.symbol}
-                  className="bn-tbl-row-interactive"
+                  className="bn-tbl-row-clickable"
                   onClick={() => onSelectSymbol(item.symbol)}
                 >
                   <td>
@@ -1275,7 +1275,7 @@ const LiveLiquidationsCard = function LiveLiquidationsCard({
               return (
                 <tr
                   key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}
-                  className="bn-tbl-row-interactive"
+                  className="bn-tbl-row-clickable"
                   onClick={() => onSelectSymbol(liq.symbol)}
                 >
                   <td style={{ whiteSpace: 'nowrap' }}>{formatTimeZh(liq.timestamp_ms)}</td>

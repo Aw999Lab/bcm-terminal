@@ -34,6 +34,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     textarea.style.height = '1px';
     textarea.style.opacity = '0';
     textarea.style.pointerEvents = 'none';
+    textarea.style.fontSize = '16px';
     document.body.appendChild(textarea);
 
     const prevActive = document.activeElement as HTMLElement | null;

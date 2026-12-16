@@ -34,7 +34,14 @@ describe('copyTextToClipboard (#357)', () => {
       configurable: true,
       value: { writeText: vi.fn().mockRejectedValue(new Error('NotAllowedError')) },
     });
-    const execCommand = vi.fn().mockReturnValue(true);
+    let capturedFontSize = '';
+    const execCommand = vi.fn(() => {
+      const active = document.activeElement as HTMLElement | null;
+      if (active?.tagName === 'TEXTAREA') {
+        capturedFontSize = active.style.fontSize;
+      }
+      return true;
+    });
     Object.defineProperty(document, 'execCommand', {
       configurable: true,
       value: execCommand,
@@ -46,6 +53,7 @@ describe('copyTextToClipboard (#357)', () => {
 
     await expect(copyTextToClipboard('123456')).resolves.toBe(true);
     expect(execCommand).toHaveBeenCalledWith('copy');
+    expect(capturedFontSize).toBe('16px');
     expect(document.querySelectorAll('textarea')).toHaveLength(0);
     expect(document.activeElement).toBe(btn);
     btn.remove();

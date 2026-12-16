@@ -563,6 +563,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [proxySwitching, setProxySwitching] = useState(false);
   const proxySwitchingRef = useRef(false);
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
+  const [watchedTradersHydrated, setWatchedTradersHydrated] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
+    try {
+      return (
+        window.localStorage.getItem(
+          getProfileScopedStorageKey('bcm.onboarding_dismissed_v1', null),
+        ) === '1'
+      );
+    } catch {
+      return false;
+    }
+  });
   const watchedTradersRef = useRef<WatchedTraderRecord[]>([]);
   const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
   const [cachedCopyLobbyEntry, setCachedCopyLobbyEntry] = useState<{
@@ -1017,9 +1029,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               : benchmarkTraderIdRef.current;
           if (watchedFresh) {
             const watched = watchedRes.value;
+            watchedTradersRef.current = watched;
             setWatchedTraders(watched);
+            setWatchedTradersHydrated(true);
             if (watched.length > 0) {
               setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
+              setOnboardingDismissed(true);
             }
           } else if (watchedRes.status === 'rejected') {
             failedLabels.push('监控带单员列表');
@@ -1586,6 +1601,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           const scopedKey = getProfileScopedStorageKey('bcm.ignored_update_version', prof.profile);
           const v = window.localStorage.getItem(scopedKey);
           setIgnoredUpdateVersion(v && v.trim() ? v.trim() : null);
+          const dismissedOnboardingKey = getProfileScopedStorageKey(
+            'bcm.onboarding_dismissed_v1',
+            prof.profile,
+          );
+          if (window.localStorage.getItem(dismissedOnboardingKey) === '1') {
+            setOnboardingDismissed(true);
+          } else if (watchedTradersRef.current.length === 0) {
+            setOnboardingDismissed(false);
+          }
         } catch {
           // Ignore storage read errors
         }
@@ -2393,6 +2417,26 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     (tab?: 'notify' | 'network' | 'api') => openDrawer(tab ?? 'notify'),
     [openDrawer],
   );
+  const dismissOnboarding = useCallback(() => {
+    setOnboardingDismissed(true);
+    try {
+      window.localStorage.setItem(
+        getProfileScopedStorageKey(
+          'bcm.onboarding_dismissed_v1',
+          runtimeProfileRef.current.profile,
+        ),
+        '1',
+      );
+    } catch {
+      // Ignore storage write errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!runtimeProfileLoaded || !watchedTradersHydrated || watchedTraders.length === 0) return;
+    dismissOnboarding();
+  }, [runtimeProfileLoaded, watchedTradersHydrated, watchedTraders.length, dismissOnboarding]);
+
   const handleRefreshWatched = useCallback((next: WatchedTraderRecord[]) => {
     watchedTradersSeqRef.current += 1;
     const prevWatched = watchedTradersRef.current;
@@ -2409,13 +2453,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     watchedTradersRef.current = next;
     benchmarkTraderIdRef.current = nextBench;
     setWatchedTraders(next);
+    setWatchedTradersHydrated(true);
     setBenchmarkTraderId(nextBench);
+    if (next.length > 0) {
+      dismissOnboarding();
+    }
     if (hasRemoved) {
       setTraderSnapshots((prev) =>
         pruneTraderSnapshots(prev, next, nextBench, activeCopyTraderIdRef.current),
       );
     }
-  }, []);
+  }, [dismissOnboarding]);
   const handleActiveCopyTraderChange = useCallback((pid: string | null) => {
     const prevPid = activeCopyTraderIdRef.current;
     activeCopyTraderIdRef.current = pid;
@@ -2723,7 +2771,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               更新 v{updateInfo.latest_version}
             </button>
           )}
-          {!isMobile && section !== 'futures' && (
+          {(isMobile || section !== 'futures') && (
             <button
               type="button"
               className="bn-tiny-btn num"
@@ -2747,12 +2795,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <span>●</span>
               <span>
                 {isOffline
-                  ? '网络已离线'
+                  ? isMobile
+                    ? '离线'
+                    : '网络已离线'
                   : netSummary.status === 'down'
-                    ? '网络异常'
+                    ? isMobile
+                      ? '异常'
+                      : '网络异常'
                     : netSummary.bestHealthy && netSummary.bestHealthy.latency_ms !== null
                       ? `${netSummary.bestHealthy.via_proxy ? '代理' : '直连'} ${netSummary.bestHealthy.latency_ms}ms`
-                      : netSummary.proxyModeLabel}
+                      : isMobile
+                        ? '免梯'
+                        : netSummary.proxyModeLabel}
               </span>
             </button>
           )}
@@ -3139,6 +3193,114 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           </button>
         </div>
       )}
+
+      {section === 'futures' &&
+        runtimeProfileLoaded &&
+        settingsReady &&
+        watchedTradersHydrated &&
+        watchedTraders.length === 0 &&
+        !onboardingDismissed &&
+        !runtimeProfile.db_degraded && (
+          <section
+            role="region"
+            aria-label="10 秒快速上手引导"
+            data-testid="first-run-onboarding-banner"
+            style={{
+              padding: '8px 16px',
+              background: 'var(--color-CardBg)',
+              borderBottom: '1px solid var(--color-Line)',
+              color: 'var(--color-PrimaryText)',
+              fontSize: 12,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px 12px',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: '6px 10px',
+                minWidth: 0,
+              }}
+            >
+              <span
+                className="micro-badge"
+                style={{
+                  color: 'var(--color-PrimaryYellow)',
+                  borderColor: 'var(--color-PrimaryYellow)',
+                  fontWeight: 600,
+                }}
+              >
+                10 秒上手
+              </span>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>
+                <b style={{ color: 'var(--color-PrimaryText)' }}>① 选一位带单员</b>实时盯盘
+              </span>
+              <span style={{ color: 'var(--color-TertiaryText)' }} aria-hidden="true">
+                →
+              </span>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>
+                <b style={{ color: 'var(--color-PrimaryText)' }}>② 开启弹窗</b>/声音提醒
+              </span>
+              <span style={{ color: 'var(--color-TertiaryText)' }} aria-hidden="true">
+                →
+              </span>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>
+                <b style={{ color: 'var(--color-PrimaryText)' }}>③ 回 K 线看叠图与算仓</b>
+              </span>
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+                flexShrink: 0,
+              }}
+            >
+              <button
+                type="button"
+                className="bn-btn-yellow"
+                style={{ height: 24, padding: '0 10px', fontSize: 12, borderRadius: 4 }}
+                onClick={() => setSection('copy')}
+              >
+                打开跟单大厅
+              </button>
+              {settings.popup_enabled ? (
+                <span
+                  className="micro-badge"
+                  style={{
+                    color: 'var(--color-Buy)',
+                    borderColor: 'var(--color-Buy)',
+                  }}
+                >
+                  已开启弹窗提醒
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  disabled={settingsTempUnlocked}
+                  onClick={() => void handleEnablePopup()}
+                >
+                  一键开启弹窗提醒
+                </button>
+              )}
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                style={{ color: 'var(--color-SecondaryText)' }}
+                onClick={dismissOnboarding}
+              >
+                不再提示
+              </button>
+            </div>
+          </section>
+        )}
 
       {section === 'futures' && (
         <ErrorBoundary scope="page" pageLabel="行情走马灯" resetKey={`${section}:${activeSymbol}`}>

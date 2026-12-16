@@ -567,17 +567,28 @@ describe('Binance design-system layout tokens', () => {
     expect(css).toMatch(/:where\([\s\S]*?button[\s\S]*?\):focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--color-PrimaryYellow\)/s);
     expect(css).not.toMatch(/:is\([\s\S]*?\[tabindex\]:not\(\[tabindex='-1'\]\)[\s\S]*?\):focus-visible/);
 
-    // Explicit focus-visible coverage for nav items, line tabs, buttons, and clickable cards
+    // Explicit focus-visible coverage for nav items, line tabs, interactive buttons, and table rows
     for (const selector of [
       '.bn-nav-item:focus-visible',
       '.bn-line-tab:focus-visible',
       '.bn-btn-yellow:focus-visible',
       '.bn-tiny-btn:focus-visible',
-      '.ct-card:focus-visible',
-      '.ar-elf-card-clickable:focus-visible',
+      '.ar-sym-btn:focus-visible',
+      '.ct-trader-link-btn:focus-visible',
+      '.sq-expand-btn:focus-visible',
+      '.bn-tbl-row-interactive:focus-visible',
       '.sq-lightbox-backdrop button:focus-visible',
     ]) {
       expect(css, `Expected ${selector} focus-visible rule in tokens.css`).toContain(selector);
+    }
+
+    // Dead non-focusable card :focus-visible rules stay removed (#611)
+    for (const deadSelector of [
+      '.ct-card:focus-visible',
+      '.ar-elf-card-clickable:focus-visible',
+      '.sq-post-card:focus-visible',
+    ]) {
+      expect(css, `Dead selector ${deadSelector} must not exist`).not.toContain(deadSelector);
     }
 
     // Nav items/line-tabs keep inset outline-offset: -2px so full-height headers do not clip focus rings
@@ -862,7 +873,7 @@ describe('Binance design-system layout tokens', () => {
     expect(css).toMatch(/\.sq-mobile-tab:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
     expect(css).toMatch(/\.m-tab:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
     expect(css).toMatch(/\.bn-footer-btn:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
-    expect(css).toMatch(/\.ar-elf-card-clickable:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
+    expect(css).toMatch(/\.bn-tbl-row-interactive:focus-visible[\s\S]*?outline-offset:\s*-2px;/s);
 
     const mobileIdx = css.indexOf('@media (max-width: 767px)');
     expect(mobileIdx).toBeGreaterThan(-1);

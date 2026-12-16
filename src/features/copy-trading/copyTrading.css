@@ -131,12 +131,6 @@
   border-color: var(--color-PrimaryYellow);
 }
 
-.ct-card:focus-visible {
-  border-color: var(--color-PrimaryYellow);
-  outline: 2px solid var(--color-PrimaryYellow);
-  outline-offset: 2px;
-}
-
 .ct-card-tags {
   display: flex;
   gap: 4px;

@@ -306,6 +306,7 @@ export function MemeRadarTab({
     return () => {
       mounted = false;
       mountedRef.current = false;
+      copyCaSeqRef.current += 1;
       if (copyCaTimerRef.current !== null) {
         window.clearTimeout(copyCaTimerRef.current);
         copyCaTimerRef.current = null;
@@ -627,6 +628,10 @@ export function MemeRadarTab({
   };
 
   const handleCopyCa = async (cand: GoldenDogCandidate) => {
+    if (copyCaTimerRef.current !== null) {
+      window.clearTimeout(copyCaTimerRef.current);
+      copyCaTimerRef.current = null;
+    }
     const seq = ++copyCaSeqRef.current;
     const key = memeAddrKey(cand.chain, cand.token_address);
     const ok = await copyTextToClipboard(cand.token_address);
@@ -636,7 +641,7 @@ export function MemeRadarTab({
     }
     setCopyCaFeedback({ key, status: ok ? 'copied' : 'failed' });
     copyCaTimerRef.current = window.setTimeout(() => {
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === copyCaSeqRef.current) {
         setCopyCaFeedback(null);
       }
     }, ok ? 1800 : 2600);

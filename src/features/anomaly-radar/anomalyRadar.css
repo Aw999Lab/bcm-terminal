@@ -185,12 +185,6 @@
   border-color: var(--color-PrimaryYellow);
 }
 
-.ar-elf-card-clickable:focus-visible {
-  border-color: var(--color-PrimaryYellow);
-  outline: 2px solid var(--color-PrimaryYellow);
-  outline-offset: -2px;
-}
-
 .ar-elf-card-active {
   border-color: var(--color-PrimaryYellow);
 }
@@ -218,6 +212,7 @@
 }
 
 .ar-sym-btn {
+  position: relative;
   appearance: none;
   background: transparent;
   border: none;
@@ -232,6 +227,12 @@
   text-decoration: underline;
   text-decoration-color: var(--color-Line);
   text-underline-offset: 2px;
+}
+
+.ar-sym-btn::after {
+  content: '';
+  position: absolute;
+  inset: -5px -2px;
 }
 
 .ar-sym-btn:hover,

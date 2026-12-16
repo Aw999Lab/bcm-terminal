@@ -236,6 +236,19 @@ body[data-section]:not([data-section='futures']) {
   outline-offset: 2px;
 }
 
+.bn-tiny-btn::after,
+.bn-pill-tab::after {
+  content: '';
+  position: absolute;
+  inset: -3px -1px;
+}
+
+.tf-btn::after {
+  content: '';
+  position: absolute;
+  inset: -4px -1px;
+}
+
 .bn-btn-yellow:disabled,
 .bn-btn-gray:disabled,
 .bn-tiny-btn:disabled {
@@ -875,10 +888,11 @@ table.bn-net-tbl th.bn-net-col-latency {
   gap: 10px;
   min-width: 0;
   flex: 1;
-  overflow: hidden;
 }
 
 .bn-footer-btn {
+  position: relative;
+  min-height: 24px;
   background: none;
   border: none;
   padding: 0;
@@ -893,10 +907,15 @@ table.bn-net-tbl th.bn-net-col-latency {
   transition: color 150ms linear;
 }
 
+.bn-footer-btn::after {
+  content: '';
+  position: absolute;
+  inset: -4px -2px;
+}
+
 .bn-footer-status-btn {
   flex-shrink: 1;
   min-width: 0;
-  overflow: hidden;
 }
 
 .bn-footer-status-text {
@@ -1189,6 +1208,20 @@ html.bn-drawer-open body {
   border-radius: 6px;
 }
 
+@media (max-width: 1024px) {
+  .bn-tiny-btn::after,
+  .bn-pill-tab::after {
+    content: '';
+    position: absolute;
+    inset: -6px 0;
+  }
+  .tf-btn::after {
+    content: '';
+    position: absolute;
+    inset: -8px -2px;
+  }
+}
+
 @media (max-width: 767px) {
   .bn-header {
     min-height: calc(52px + env(safe-area-inset-top));
@@ -1233,17 +1266,6 @@ html.bn-drawer-open body {
     content: '';
     position: absolute;
     inset: -5px;
-  }
-  .bn-tiny-btn::after,
-  .bn-pill-tab::after {
-    content: '';
-    position: absolute;
-    inset: -6px 0;
-  }
-  .tf-btn::after {
-    content: '';
-    position: absolute;
-    inset: -8px -2px;
   }
   .bn-net-col-host {
     white-space: nowrap;
@@ -1630,11 +1652,13 @@ html.bn-drawer-open body {
   inset: -5px;
 }
 
-.bn-tbl-row-interactive {
+.bn-tbl-row-interactive,
+.bn-tbl-row-clickable {
   cursor: pointer;
 }
 
-.bn-tbl-row-interactive:hover {
+.bn-tbl-row-interactive:hover,
+.bn-tbl-row-clickable:hover {
   background: rgba(252, 213, 53, 0.04);
 }
 
@@ -1646,6 +1670,7 @@ html.bn-drawer-open body {
 }
 
 .ct-trader-link-btn {
+  position: relative;
   background: none;
   border: none;
   padding: 0;
@@ -1654,6 +1679,12 @@ html.bn-drawer-open body {
   color: var(--color-PrimaryYellow);
   cursor: pointer;
   text-align: left;
+}
+
+.ct-trader-link-btn::after {
+  content: '';
+  position: absolute;
+  inset: -5px -2px;
 }
 
 .ct-trader-link-btn:focus-visible {
@@ -1698,6 +1729,7 @@ html.bn-drawer-open body {
 }
 
 .ar-sym-btn {
+  position: relative;
   appearance: none;
   background: transparent;
   border: none;
@@ -1712,6 +1744,12 @@ html.bn-drawer-open body {
   text-decoration: underline;
   text-decoration-color: var(--color-Line);
   text-underline-offset: 2px;
+}
+
+.ar-sym-btn::after {
+  content: '';
+  position: absolute;
+  inset: -5px -2px;
 }
 
 .ar-sym-btn:hover,

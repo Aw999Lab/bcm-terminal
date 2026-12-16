@@ -1651,11 +1651,19 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
 }: CopySizerColumnProps) {
   const [copyQtyState, setCopyQtyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const copiedQtyTimerRef = useRef<number | null>(null);
+  const copyQtySeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  useEffect(() => () => {
-    if (copiedQtyTimerRef.current !== null) {
-      window.clearTimeout(copiedQtyTimerRef.current);
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      copyQtySeqRef.current += 1;
+      if (copiedQtyTimerRef.current !== null) {
+        window.clearTimeout(copiedQtyTimerRef.current);
+        copiedQtyTimerRef.current = null;
+      }
+    };
   }, []);
 
   const isCoinM = coinMContractSizeUsd(activeSymbolNorm) !== null;
@@ -1676,10 +1684,20 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
 
   const handleCopySuggestedQty = async () => {
     if (!suggestedQtyNumStr) return;
+    if (copiedQtyTimerRef.current !== null) {
+      window.clearTimeout(copiedQtyTimerRef.current);
+      copiedQtyTimerRef.current = null;
+    }
+    const seq = ++copyQtySeqRef.current;
     const ok = await copyTextToClipboard(suggestedQtyNumStr);
+    if (!mountedRef.current || seq !== copyQtySeqRef.current) return;
     setCopyQtyState(ok ? 'copied' : 'failed');
     if (copiedQtyTimerRef.current !== null) window.clearTimeout(copiedQtyTimerRef.current);
-    copiedQtyTimerRef.current = window.setTimeout(() => setCopyQtyState('idle'), ok ? 1800 : 2600);
+    copiedQtyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current && seq === copyQtySeqRef.current) {
+        setCopyQtyState('idle');
+      }
+    }, ok ? 1800 : 2600);
   };
 
   return (
@@ -2439,13 +2457,13 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                   return (
                     <tr
                       key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}
-                      className="bn-tbl-row-interactive"
+                      className="bn-tbl-row-clickable"
                       onClick={() => {
                         onChangeSymbol(targetSym);
                         onChangeBenchmarkTrader(row.portfolioId);
                       }}
                     >
-                      <td style={{ fontWeight: 600, whiteSpace: 'nowrap', maxWidth: 160, overflow: 'hidden' }}>
+                      <td style={{ fontWeight: 600, whiteSpace: 'nowrap', maxWidth: 160 }}>
                         <button
                           type="button"
                           className="ar-sym-btn"
@@ -2453,10 +2471,14 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           aria-label={`切换至 ${targetSym} 并对标 ${row.nickname}`}
                           style={{
                             maxWidth: '100%',
+                            minWidth: 24,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap',
                             display: 'block',
+                            textAlign: 'left',
+                            padding: '3px 0',
+                            margin: '-3px 0',
                           }}
                           onClick={(ev) => {
                             ev.stopPropagation();
@@ -7892,18 +7914,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           </span>
                           <button
                             type="button"
+                            className="bn-tiny-btn"
                             onClick={() => setFitTraderOverlay(true)}
                             style={{
                               background: 'var(--color-BtnBg)',
                               color: 'var(--color-TextOnYellow)',
                               border: 'none',
                               borderRadius: 3,
+                              height: 'auto',
                               padding: '1px 7px',
                               fontSize: 11,
                               fontWeight: 600,
                               lineHeight: '16px',
-                              cursor: 'pointer',
-                              flexShrink: 0,
                             }}
                           >
                             缩放适配带单价
@@ -7989,18 +8011,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                         </span>
                         <button
                           type="button"
+                          className="bn-tiny-btn"
                           onClick={() => setFitTraderOverlay(true)}
                           style={{
                             background: 'var(--color-BtnBg)',
                             color: 'var(--color-TextOnYellow)',
                             border: 'none',
                             borderRadius: 3,
+                            height: 'auto',
                             padding: '1px 7px',
                             fontSize: 11,
                             fontWeight: 600,
                             lineHeight: '16px',
-                            cursor: 'pointer',
-                            flexShrink: 0,
                           }}
                         >
                           缩放适配带单价
