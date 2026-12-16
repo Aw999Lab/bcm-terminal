@@ -442,6 +442,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
     let now_ms = cycle_futures_client.server_now_ms();
 
     let mut untracked_tn_syms = HashSet::new();
+    let mut untracked_tn_exposures: Vec<bcm_strategy::OpenExposureSnapshot> = Vec::new();
     let tn_creds: Option<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)> =
         if cfg.mode == ExecutionMode::BinanceTestnet && !state.is_sandbox() {
             let (tn_key, tn_sec) = match (tn_key_res, tn_sec_res) {
@@ -547,7 +548,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                     let Some(rec_res) = run_until_strategy_epoch_change(
                         state,
                         Some(start_epoch),
-                        reconcile_testnet_portfolio_with_epoch(
+                        reconcile_testnet_portfolio_with_exposures(
                             state,
                             &exec,
                             &k,
@@ -561,7 +562,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                         return;
                     };
                     match rec_res {
-                        Ok((rec_changed, untracked)) => {
+                        Ok((rec_changed, untracked, exposures)) => {
                             if rec_changed {
                                 persist_strategy_state_with_log(
                                     state,
@@ -571,6 +572,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                                 .await;
                             }
                             untracked_tn_syms = untracked;
+                            untracked_tn_exposures = exposures;
                         }
                         Err(err) => {
                             state
@@ -828,6 +830,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         ai_key: Option<&str>,
         tn_creds: Option<(&str, &str)>,
         open_syms_set: &HashSet<String>,
+        untracked_tn_exposures: &[bcm_strategy::OpenExposureSnapshot],
         now_ms: i64,
         start_epoch: u64,
         prefetched: SymbolPrefetch,
@@ -941,7 +944,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 if state.strategy_epoch.load(Ordering::SeqCst) != start_epoch {
                     return Err(());
                 }
-                let sym_changed = process_symbol_bars_with_options(
+                let sym_changed = process_symbol_bars_with_exposures(
                     state,
                     futures_client,
                     &sym,
@@ -954,6 +957,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                     true,
                     allow_new_entries,
                     Some(start_epoch),
+                    untracked_tn_exposures,
                 )
                 .await;
                 if sym_changed {
@@ -1053,6 +1057,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 ai_key.as_deref().map(String::as_str),
                 tn_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str())),
                 &open_syms_set,
+                &untracked_tn_exposures,
                 now_ms,
                 start_epoch,
                 prefetched,
@@ -1134,6 +1139,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 ai_key.as_deref().map(String::as_str),
                 tn_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str())),
                 &open_syms_set,
+                &untracked_tn_exposures,
                 now_ms,
                 start_epoch,
                 prefetched,
@@ -1489,6 +1495,7 @@ pub(crate) fn build_monitor_plan(
     plan
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
     state: &Arc<AppCoreState>,
     exec: &TestnetExecutor,
@@ -1497,6 +1504,26 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
     now_ms: i64,
     expected_epoch: Option<u64>,
 ) -> Result<(bool, HashSet<String>), String> {
+    let (changed, untracked, _) = reconcile_testnet_portfolio_with_exposures(
+        state,
+        exec,
+        api_key,
+        api_secret,
+        now_ms,
+        expected_epoch,
+    )
+    .await?;
+    Ok((changed, untracked))
+}
+
+pub(crate) async fn reconcile_testnet_portfolio_with_exposures(
+    state: &Arc<AppCoreState>,
+    exec: &TestnetExecutor,
+    api_key: &str,
+    api_secret: &str,
+    now_ms: i64,
+    expected_epoch: Option<u64>,
+) -> Result<(bool, HashSet<String>, Vec<bcm_strategy::OpenExposureSnapshot>), String> {
     let (avail_res, pos_res) = tokio::join!(
         exec.fetch_usdt_balance_info(api_key, api_secret),
         exec.fetch_open_positions(api_key, api_secret)
@@ -1505,7 +1532,7 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
     let tn_positions = pos_res?;
 
     if epoch_stale(state, expected_epoch) {
-        return Ok((false, HashSet::new()));
+        return Ok((false, HashSet::new(), Vec::new()));
     }
     struct DisappearedPos {
         sym: String,
@@ -1567,7 +1594,7 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
     let mut closed_fill_prices: HashMap<String, f64> = HashMap::new();
     for item in disappeared {
         if epoch_stale(state, expected_epoch) {
-            return Ok((false, HashSet::new()));
+            return Ok((false, HashSet::new(), Vec::new()));
         }
         if let Ok(Some(fill_px)) = exec
             .fetch_recent_close_fill_price(
@@ -1587,7 +1614,7 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
     let mut partial_2r_evidence: HashMap<String, Option<f64>> = HashMap::new();
     for cand in partial_candidates {
         if epoch_stale(state, expected_epoch) {
-            return Ok((false, HashSet::new()));
+            return Ok((false, HashSet::new(), Vec::new()));
         }
         let stop_at_be = match exec
             .fetch_protective_stop_price(api_key, api_secret, &cand.sym, cand.side)
@@ -1633,12 +1660,12 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
         }
     }
     if epoch_stale(state, expected_epoch) {
-        return Ok((false, HashSet::new()));
+        return Ok((false, HashSet::new(), Vec::new()));
     }
-    let (changed, sync_logs, untracked_syms) = {
+    let (changed, sync_logs, untracked_syms, untracked_exposures) = {
         let _op_guard = state.strategy_op_lock.lock().await;
         if epoch_stale(state, expected_epoch) {
-            return Ok((false, HashSet::new()));
+            return Ok((false, HashSet::new(), Vec::new()));
         }
         let cfg_snap = state.strategy_config.read().await.clone();
         let mut paper = state.paper_portfolio.write().await;
@@ -1684,13 +1711,21 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
             .map(|tp| tp.symbol.to_ascii_uppercase())
             .filter(|s| !tracked.contains(s))
             .collect();
-        (changed, logs, untracked)
+        let untracked_exposures: Vec<bcm_strategy::OpenExposureSnapshot> = tn_positions
+            .iter()
+            .filter(|tp| !tracked.contains(&tp.symbol.to_ascii_uppercase()))
+            .map(|tp| bcm_strategy::OpenExposureSnapshot {
+                side: tp.side,
+                notional_usdt: (tp.qty.abs() * tp.mark_price.max(tp.entry_price)).abs(),
+            })
+            .collect();
+        (changed, logs, untracked, untracked_exposures)
     };
 
     for msg in sync_logs {
         state.append_strategy_log("WARN", "TESTNET", msg).await;
     }
-    Ok((changed, untracked_syms))
+    Ok((changed, untracked_syms, untracked_exposures))
 }
 
 #[cfg(test)]
@@ -1724,6 +1759,7 @@ pub(crate) async fn process_symbol_bars(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn process_symbol_bars_with_options(
     state: &Arc<AppCoreState>,
     futures_client: &FuturesMarketClient,
@@ -1738,6 +1774,40 @@ pub(crate) async fn process_symbol_bars_with_options(
     allow_new_entries: bool,
     expected_epoch: Option<u64>,
 ) -> bool {
+    process_symbol_bars_with_exposures(
+        state,
+        futures_client,
+        sym,
+        bars,
+        cfg,
+        ai_key,
+        tn_creds,
+        testnet_base_url,
+        now_ms,
+        skip_testnet_reconcile,
+        allow_new_entries,
+        expected_epoch,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_symbol_bars_with_exposures(
+    state: &Arc<AppCoreState>,
+    futures_client: &FuturesMarketClient,
+    sym: &str,
+    bars: &[KlineBar],
+    cfg: &StrategyConfig,
+    ai_key: Option<&str>,
+    tn_creds: Option<(&str, &str)>,
+    testnet_base_url: Option<&str>,
+    now_ms: i64,
+    skip_testnet_reconcile: bool,
+    allow_new_entries: bool,
+    expected_epoch: Option<u64>,
+    external_exposures: &[bcm_strategy::OpenExposureSnapshot],
+) -> bool {
     let min_closed_bars = if cfg.preset == StrategyPreset::LiquiditySweepStructure {
         22
     } else {
@@ -1749,6 +1819,8 @@ pub(crate) async fn process_symbol_bars_with_options(
 
     let mut reconciled_dirty = false;
     let mut effective_allow_new_entries = allow_new_entries;
+    let mut merged_external_exposures: Vec<bcm_strategy::OpenExposureSnapshot> =
+        external_exposures.to_vec();
     if !skip_testnet_reconcile
         && cfg.mode == ExecutionMode::BinanceTestnet
         && !state.is_sandbox()
@@ -1759,7 +1831,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
             match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
-                Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
+                Ok(exec) => match reconcile_testnet_portfolio_with_exposures(
                     state,
                     &exec,
                     k,
@@ -1769,10 +1841,13 @@ pub(crate) async fn process_symbol_bars_with_options(
                 )
                 .await
                 {
-                    Ok((rec_changed, untracked)) => {
+                    Ok((rec_changed, untracked, exposures)) => {
                         reconciled_dirty = rec_changed;
                         if untracked.contains(&sym.to_ascii_uppercase()) {
                             effective_allow_new_entries = false;
+                        }
+                        if !exposures.is_empty() {
+                            merged_external_exposures = exposures;
                         }
                     }
                     Err(err) => {
@@ -2122,7 +2197,7 @@ pub(crate) async fn process_symbol_bars_with_options(
             return reconciled_dirty;
         }
         let open_before: Vec<String> = paper.open_positions.iter().map(|p| p.symbol.clone()).collect();
-        let msg = paper.step_bar_with_options(
+        let msg = paper.step_bar_with_external_exposures(
             sym,
             closed_bars,
             cfg,
@@ -2130,6 +2205,7 @@ pub(crate) async fn process_symbol_bars_with_options(
             risk_mult,
             now_ms,
             effective_allow_new_entries,
+            &merged_external_exposures,
         );
         let others: Vec<String> = open_before
             .into_iter()
@@ -7581,5 +7657,55 @@ mod tests {
         assert!(!should_emit_meme_mtm_update(false, None, None));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_603_worker_respects_external_testnet_exposures() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("mem"));
+        let fc = state.futures_client().await;
+        let mut bars = Vec::new();
+        for i in 0..55_i64 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::TrendBreakout,
+            risk: bcm_strategy::StrategyRiskConfig {
+                max_open_positions: 3,
+                max_same_side_positions: 1,
+                max_portfolio_exposure_pct: 500.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.symbols = vec!["SOLUSDT".into()];
+        let external = [bcm_strategy::OpenExposureSnapshot {
+            side: bcm_core::PositionSideLabel::Long,
+            notional_usdt: 350.0,
+        }];
+        let _ = process_symbol_bars_with_exposures(
+            &state,
+            &fc,
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            55 * 900_000 + 1_000,
+            true,
+            true,
+            None,
+            &external,
+        )
+        .await;
+        assert!(
+            state.paper_portfolio.read().await.open_positions.is_empty(),
+            "external same-side exposure should prevent opening a correlated long in paper portfolio"
+        );
     }
 }

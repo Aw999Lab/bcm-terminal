@@ -24,6 +24,7 @@ $ExeName = [System.IO.Path]::GetFileName($ExePath)
 
 . ([System.IO.Path]::Combine($PSScriptRoot, "lib", "concurrency.ps1"))
 $isWinHost = Test-IsWindowsHost
+$isMacHost = ($PSVersionTable.PSVersion.Major -ge 6) -and [bool]$IsMacOS
 $checkCdpScript = [System.IO.Path]::Combine($PSScriptRoot, "lib", "check-cdp.mjs")
 if (-not (Find-PlaywrightCoreDir -RepoRoot $RepoRoot) -and $env:BCM_DOGFOOD_NO_NPM_INSTALL -eq "1") {
     Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and auto-install is disabled (BCM_DOGFOOD_NO_NPM_INSTALL=1)." -ForegroundColor Yellow
@@ -64,14 +65,15 @@ function Test-CdpListening {
 if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
     $existingInst = Get-SandboxInstance -RepoRoot $RepoRoot -Port $Port
     $existing = Get-SandboxProcess -RepoRoot $RepoRoot -Port $Port
-    if ($existing -and (Test-SandboxInstanceMatches -Instance $existingInst -ExePath $ExePath -Port $Port) -and (Test-CdpListening -CdpPort $Port)) {
-        Write-Host "==> Reusing running CDP-enabled sandbox instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
+    $existingBridgeReady = $isMacHost -and (Test-SandboxBridgeListening -Port $Port -RepoRoot $RepoRoot)
+    if ($existing -and (Test-SandboxInstanceMatches -Instance $existingInst -ExePath $ExePath -Port $Port) -and ((Test-CdpListening -CdpPort $Port) -or $existingBridgeReady)) {
+        Write-Host "==> Reusing running sandbox instance (PID=$($existing.Id), port=$Port, bridge=$existingBridgeReady)..." -ForegroundColor Cyan
         $checkOut = & $nodePath $checkCdpScript --port $Port --timeout 10000 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-Host $checkOut -ForegroundColor Green
             exit 0
         }
-        Write-Warning "Existing sandbox instance CDP check failed: $checkOut"
+        Write-Warning "Existing sandbox instance health check failed: $checkOut"
     }
     # Always clear orphaned msedgewebview2.exe / stale sandbox processes holding webview2-$Port before launching fresh (#410, #435)
     Write-Host "==> Stopping any stale/orphaned sandbox or WebView2 processes on port $Port before launching $ExePath..." -ForegroundColor Yellow
@@ -92,6 +94,9 @@ $stderrFile = Join-Path $logDir "smoke-$stamp-$PID-$logNonce.stderr.log"
 $prevWebViewArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $prevWebViewData = $env:WEBVIEW2_USER_DATA_FOLDER
 $prevBcmProfile = $env:BCM_PROFILE
+$prevBridgePort = $env:BCM_SANDBOX_BRIDGE_PORT
+$prevBridgeToken = $env:BCM_SANDBOX_BRIDGE_TOKEN
+$bridgeToken = ""
 
 $dogfoodWebViewDir = [System.IO.Path]::Combine($RepoRoot, "dogfood-runs", "webview2-$Port")
 if ($isWinHost) {
@@ -105,6 +110,11 @@ $webviewArgsValue = if ($Sandbox) {
 }
 if ($Sandbox) {
     $env:BCM_PROFILE = if ($StopAfterSmoke -or $Port -ne 9333) { "dogfood-smoke-$Port" } else { "dogfood" }
+    if ($isMacHost) {
+        $bridgeToken = [Guid]::NewGuid().ToString("N")
+        $env:BCM_SANDBOX_BRIDGE_PORT = "$Port"
+        $env:BCM_SANDBOX_BRIDGE_TOKEN = $bridgeToken
+    }
 }
 if ($isWinHost) {
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $webviewArgsValue
@@ -235,7 +245,7 @@ try {
         }
         $proc = Start-Process @launchStart
         if ($Sandbox -and -not $StopAfterSmoke -and $proc) {
-            Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath -StdoutLog $stdoutFile -StderrLog $stderrFile
+            Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath -StdoutLog $stdoutFile -StderrLog $stderrFile -BridgePort $(if ($bridgeToken) { $Port } else { 0 }) -BridgeToken $bridgeToken
         }
     } finally {
         if ($null -eq $prevWebViewArgs) {
@@ -252,6 +262,16 @@ try {
             Remove-Item Env:\BCM_PROFILE -ErrorAction SilentlyContinue
         } else {
             $env:BCM_PROFILE = $prevBcmProfile
+        }
+        if ($null -eq $prevBridgePort) {
+            Remove-Item Env:\BCM_SANDBOX_BRIDGE_PORT -ErrorAction SilentlyContinue
+        } else {
+            $env:BCM_SANDBOX_BRIDGE_PORT = $prevBridgePort
+        }
+        if ($null -eq $prevBridgeToken) {
+            Remove-Item Env:\BCM_SANDBOX_BRIDGE_TOKEN -ErrorAction SilentlyContinue
+        } else {
+            $env:BCM_SANDBOX_BRIDGE_TOKEN = $prevBridgeToken
         }
     }
 
@@ -271,23 +291,47 @@ try {
             }
         }
 
-        if (-not $cdpVerified -and $elapsed -ge 4 -and (Test-CdpListening -CdpPort $Port)) {
-            $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
+        $bridgeReady = $isMacHost -and $bridgeToken -and (Test-SandboxBridgeListening -Port $Port -Token $bridgeToken)
+        if (-not $cdpVerified -and $elapsed -ge 4 -and ((Test-CdpListening -CdpPort $Port) -or $bridgeReady)) {
+            if ($bridgeReady) { $env:BCM_SANDBOX_BRIDGE_TOKEN = $bridgeToken }
+            try {
+                $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
+            } finally {
+                if ($bridgeReady) {
+                    if ($null -eq $prevBridgeToken) {
+                        Remove-Item Env:\BCM_SANDBOX_BRIDGE_TOKEN -ErrorAction SilentlyContinue
+                    } else {
+                        $env:BCM_SANDBOX_BRIDGE_TOKEN = $prevBridgeToken
+                    }
+                }
+            }
             if ($res.Ok) {
                 $cdpVerified = $true
                 $cdpOutput = $res.Output
-                Write-Host "==> CDP DOM check passed at ${elapsed}s: $cdpOutput" -ForegroundColor Green
+                Write-Host "==> WebView DOM check passed at ${elapsed}s: $cdpOutput" -ForegroundColor Green
             }
         }
     }
 
     if (-not $failedReason -and -not $cdpVerified) {
-        if (Test-CdpListening -CdpPort $Port) {
-            $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
+        $bridgeReady = $isMacHost -and $bridgeToken -and (Test-SandboxBridgeListening -Port $Port -Token $bridgeToken)
+        if ((Test-CdpListening -CdpPort $Port) -or $bridgeReady) {
+            if ($bridgeReady) { $env:BCM_SANDBOX_BRIDGE_TOKEN = $bridgeToken }
+            try {
+                $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
+            } finally {
+                if ($bridgeReady) {
+                    if ($null -eq $prevBridgeToken) {
+                        Remove-Item Env:\BCM_SANDBOX_BRIDGE_TOKEN -ErrorAction SilentlyContinue
+                    } else {
+                        $env:BCM_SANDBOX_BRIDGE_TOKEN = $prevBridgeToken
+                    }
+                }
+            }
             $cdpOutput = $res.Output
             if ($res.Ok) {
                 $cdpVerified = $true
-                Write-Host "==> CDP DOM check passed: $cdpOutput" -ForegroundColor Green
+                Write-Host "==> WebView DOM check passed: $cdpOutput" -ForegroundColor Green
             }
         }
         if (-not $cdpVerified) {

@@ -1233,6 +1233,30 @@ impl PaperPortfolio {
         now_ms: i64,
         allow_new_entries: bool,
     ) -> Option<String> {
+        self.step_bar_with_external_exposures(
+            symbol,
+            bars,
+            cfg,
+            authoritative_spec,
+            risk_multiplier,
+            now_ms,
+            allow_new_entries,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_bar_with_external_exposures(
+        &mut self,
+        symbol: &str,
+        bars: &[KlineBar],
+        cfg: &StrategyConfig,
+        authoritative_spec: Option<&SymbolTradeSpec>,
+        risk_multiplier: f64,
+        now_ms: i64,
+        allow_new_entries: bool,
+        external_exposures: &[crate::risk::OpenExposureSnapshot],
+    ) -> Option<String> {
         if self.kill_switch_triggered {
             return Some("全局 Kill Switch 已激活，跳过开仓与加仓".into());
         }
@@ -1423,23 +1447,45 @@ impl PaperPortfolio {
                     } else {
                         PositionSideLabel::Short
                     };
-                    let entry_px =
-                        apply_fill_slippage(last_bar.close, side == PositionSideLabel::Long);
-                    let tp_valid = sig
-                        .take_profit_price
-                        .is_none_or(|tp| RiskGuard::validate_take_profit(side, entry_px, tp).is_ok());
-                    if !tp_valid {
-                        None
-                    } else if let Ok((qty, margin_used)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
-                        equity_usdt: self.equity_usdt,
-                        available_margin_usdt: self.available_margin_usdt,
-                        entry_price: entry_px,
-                        stop_price: stop_px,
+                    let mut exposures: Vec<crate::risk::OpenExposureSnapshot> = self
+                        .open_positions
+                        .iter()
+                        .map(|p| crate::risk::OpenExposureSnapshot {
+                            side: p.side,
+                            notional_usdt: (p.qty * p.mark_price.max(p.entry_price)).abs(),
+                        })
+                        .collect();
+                    exposures.extend_from_slice(external_exposures);
+                    let conc = RiskGuard::evaluate_portfolio_concentration(
+                        &exposures,
                         side,
-                        risk: &cfg.risk,
-                        spec: &spec,
-                        risk_multiplier,
-                    }) {
+                        self.equity_usdt,
+                        &cfg.risk,
+                    );
+                    if !conc.allowed {
+                        conc.block_reason.map(|r| format!("{symbol} 拦截开仓: {r}"))
+                    } else {
+                        let entry_px =
+                            apply_fill_slippage(last_bar.close, side == PositionSideLabel::Long);
+                        let tp_valid = sig
+                            .take_profit_price
+                            .is_none_or(|tp| RiskGuard::validate_take_profit(side, entry_px, tp).is_ok());
+                        let eff_multiplier = (risk_multiplier * conc.risk_multiplier).clamp(0.1, 1.0);
+                        if !tp_valid {
+                            None
+                        } else if let Ok((qty, margin_used)) = RiskGuard::compute_order_qty_capped(
+                            &crate::risk::OrderSizingInput {
+                                equity_usdt: self.equity_usdt,
+                                available_margin_usdt: self.available_margin_usdt,
+                                entry_price: entry_px,
+                                stop_price: stop_px,
+                                side,
+                                risk: &cfg.risk,
+                                spec: &spec,
+                                risk_multiplier: eff_multiplier,
+                            },
+                            Some(conc.max_remaining_notional_usdt),
+                        ) {
                         let open_fee = entry_px * qty * TAKER_FEE_RATE;
                         if self.available_margin_usdt >= margin_used + open_fee {
                             self.available_margin_usdt -= margin_used + open_fee;
@@ -1497,8 +1543,9 @@ impl PaperPortfolio {
                         } else {
                             None
                         }
-                    } else {
-                        None
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
@@ -1508,16 +1555,35 @@ impl PaperPortfolio {
                 if let (Some(pos), Some(stop_px)) = (existing, sig.stop_price) {
                     let entry_px =
                         apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Long);
-                    if let Ok((add_qty, _add_margin)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
-                        equity_usdt: self.equity_usdt,
-                        available_margin_usdt: self.available_margin_usdt,
-                        entry_price: entry_px,
-                        stop_price: stop_px,
-                        side: pos.side,
-                        risk: &cfg.risk,
-                        spec: &spec,
-                        risk_multiplier: risk_multiplier * 0.5,
-                    }) {
+                    let mut exposures: Vec<crate::risk::OpenExposureSnapshot> = self
+                        .open_positions
+                        .iter()
+                        .map(|p| crate::risk::OpenExposureSnapshot {
+                            side: p.side,
+                            notional_usdt: (p.qty * p.mark_price.max(p.entry_price)).abs(),
+                        })
+                        .collect();
+                    exposures.extend_from_slice(external_exposures);
+                    let remaining_notional = RiskGuard::remaining_portfolio_notional_budget(
+                        &exposures,
+                        self.equity_usdt,
+                        &cfg.risk,
+                    );
+                    if remaining_notional < spec.min_notional.max(5.0) {
+                        Some(format!("{symbol} 拦截加仓: 组合总名义敞口已达上限"))
+                    } else if let Ok((add_qty, _add_margin)) = RiskGuard::compute_order_qty_capped(
+                        &crate::risk::OrderSizingInput {
+                            equity_usdt: self.equity_usdt,
+                            available_margin_usdt: self.available_margin_usdt,
+                            entry_price: entry_px,
+                            stop_price: stop_px,
+                            side: pos.side,
+                            risk: &cfg.risk,
+                            spec: &spec,
+                            risk_multiplier: risk_multiplier * 0.5,
+                        },
+                        Some(remaining_notional),
+                    ) {
                         let target_lev = cfg.risk.max_leverage.max(1);
                         let eff_step = spec.effective_market_step_size();
                         let qty_prec = effective_precision(eff_step, spec.quantity_precision);
@@ -5133,6 +5199,111 @@ mod tests {
         assert!(
             paper.circuit_breaker_reason.is_some(),
             "BinanceTestnet mode must NOT clear circuit_breaker_reason via rollover_day_if_needed before Testnet HTTP close completes"
+        );
+    }
+
+    #[test]
+    fn test_issue_603_paper_portfolio_blocks_same_side_concentration_beyond_cap() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::TrendBreakout,
+            risk: StrategyRiskConfig {
+                max_open_positions: 3,
+                max_same_side_positions: 1,
+                max_portfolio_exposure_pct: 500.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.symbols = vec!["SOLUSDT".into(), "ETHUSDT".into()];
+        let mut paper = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        let msg1 = paper.step_bar("SOLUSDT", &bars, &cfg, 1.0, 55 * 900_000 + 1_000);
+        assert!(msg1.is_some());
+        assert_eq!(paper.open_positions.len(), 1);
+
+        let msg2 = paper.step_bar("ETHUSDT", &bars, &cfg, 1.0, 55 * 900_000 + 2_000);
+        assert_eq!(paper.open_positions.len(), 1, "2nd same-side entry must be blocked");
+        assert!(msg2.unwrap_or_default().contains("集中度上限"));
+
+        // External untracked Testnet exposure on the same side must also count toward concentration.
+        let mut isolated_paper = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        let msg_ext = isolated_paper.step_bar_with_external_exposures(
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            1.0,
+            55 * 900_000 + 1_000,
+            true,
+            &[crate::risk::OpenExposureSnapshot {
+                side: PositionSideLabel::Long,
+                notional_usdt: 300.0,
+            }],
+        );
+        assert!(isolated_paper.open_positions.is_empty());
+        assert!(msg_ext.unwrap_or_default().contains("集中度上限"));
+    }
+
+    #[test]
+    fn test_issue_603_add_pyramid_caps_or_blocks_by_portfolio_notional_budget() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        bars.push(make_bar(56 * 900_000, 121.0, 127.8, 120.8, 127.6));
+
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::CompoundRollingExp,
+            risk: StrategyRiskConfig {
+                max_leverage: 10,
+                risk_per_trade_pct: 5.0,
+                daily_max_drawdown_pct: 25.0,
+                max_portfolio_exposure_pct: 120.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.symbols = vec!["SOLUSDT".into()];
+        let mut paper = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        let open_msg = paper.step_bar("SOLUSDT", &bars[..56], &cfg, 1.0, 55 * 900_000 + 1_000);
+        assert!(open_msg.is_some());
+        assert_eq!(paper.open_positions.len(), 1);
+        let initial_qty = paper.open_positions[0].qty;
+
+        // Add external exposure exhausting the 120% notional budget so AddPyramid must be blocked.
+        let ext = [crate::risk::OpenExposureSnapshot {
+            side: PositionSideLabel::Short,
+            notional_usdt: 1_500.0,
+        }];
+        let pyr_msg = paper.step_bar_with_external_exposures(
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            1.0,
+            56 * 900_000 + 1_000,
+            true,
+            &ext,
+        );
+        assert!(
+            pyr_msg.as_deref().is_some_and(|m| m.contains("拦截加仓")),
+            "expected portfolio notional cap rejection, got {pyr_msg:?}"
+        );
+        assert!(
+            (paper.open_positions[0].qty - initial_qty).abs() < 1e-9,
+            "AddPyramid must not expand qty once portfolio notional budget is exhausted (msg={pyr_msg:?})"
         );
     }
 }

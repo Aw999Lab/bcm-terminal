@@ -523,7 +523,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     const riskGrid = container.querySelector('.as-risk-grid');
     expect(riskGrid).toBeTruthy();
     const riskInputs = Array.from(riskGrid!.querySelectorAll('input[inputmode]'));
-    expect(riskInputs).toHaveLength(4);
+    expect(riskInputs).toHaveLength(6);
     for (const inp of riskInputs) {
       expect(inp).toHaveClass('num');
     }
@@ -949,5 +949,97 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
     expect(await screen.findByText(/指标预热 52 根 · 有效评估 188 根/)).toBeInTheDocument();
     await user.click(screen.getByRole('row', { name: /裸K结构 · 流动性扫损/ }));
     expect(await screen.findByText(/指标预热 21 根 · 有效评估 219 根/)).toBeInTheDocument();
+  }, 15000);
+
+  it('supports Walk-Forward OOS + cost multiplier, portfolio concentration risk inputs + reset, and attribution/export (#603)', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const stateWithAttr = {
+      ...baseState,
+      attribution: {
+        total_trades: 2,
+        overall_win_rate_pct: 50,
+        total_net_pnl_usdt: 23.34,
+        by_close_reason: [
+          { key: '2r_partial', label: '2R 减半保本', total_trades: 1, wins: 1, win_rate_pct: 100, net_pnl_usdt: 29.32, avg_pnl_usdt: 29.32 },
+        ],
+        by_holding_duration: [
+          { key: '2_1h_4h', label: '1–4小时 (波段)', total_trades: 2, wins: 1, win_rate_pct: 50, net_pnl_usdt: 23.34, avg_pnl_usdt: 11.67 },
+        ],
+        by_session_utc: [
+          { key: '1_asia', label: '亚盘 00–08 UTC', total_trades: 2, wins: 1, win_rate_pct: 50, net_pnl_usdt: 23.34, avg_pnl_usdt: 11.67 },
+        ],
+        by_side: [],
+      },
+    };
+    const compareStrategyPresets = vi.fn().mockImplementation((...args) =>
+      defaultBridge.compareStrategyPresets(args[0], args[1], args[2], args[3], args[4], args[5], args[6]),
+    );
+    const saveStrategyConfig = vi.fn().mockImplementation(async (cfg) => ({
+      ...stateWithAttr,
+      config: cfg,
+    }));
+    const exportTradeReview = vi.fn().mockResolvedValue({
+      filename: 'bcm-strategy-trades-1700000000.csv',
+      mime_type: 'text/csv;charset=utf-8',
+      content: '\uFEFFid,symbol\nt1,BTCUSDT',
+      record_count: 1,
+    });
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(stateWithAttr),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+      compareStrategyPresets,
+      saveStrategyConfig,
+      exportTradeReview,
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    // 1. Select 3x cost stress multiplier & verify Walk-Forward OOS renders
+    const costSelect = await screen.findByLabelText('滑点与手续费压力倍数');
+    await user.selectOptions(costSelect, '3');
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
+    await waitFor(() => {
+      expect(compareStrategyPresets).toHaveBeenCalledWith(
+        'BTCUSDT',
+        '15m',
+        500,
+        expect.anything(),
+        expect.anything(),
+        3,
+        true,
+      );
+    });
+    expect(await screen.findByTestId('walk-forward-summary')).toHaveTextContent('Walk-Forward 样本外验证 (70%/30%)');
+
+    // 2. Edit portfolio exposure & same-side max positions, save, then test reset-to-default
+    const expInput = screen.getByLabelText('组合总名义敞口上限 (50%–1500%)') as HTMLInputElement;
+    const sameSideInput = screen.getByLabelText('同向最大持仓数 (1–5)') as HTMLInputElement;
+    await user.clear(expInput);
+    await user.type(expInput, '300');
+    await user.clear(sameSideInput);
+    await user.type(sameSideInput, '1');
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+    await waitFor(() => {
+      expect(saveStrategyConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          risk: expect.objectContaining({
+            max_portfolio_exposure_pct: 300,
+            max_same_side_positions: 1,
+          }),
+        }),
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '恢复默认风控' }));
+    expect(expInput.value).toBe('500');
+    expect(sameSideInput.value).toBe('2');
+
+    // 3. Win-rate attribution & CSV/JSON export
+    expect(screen.getByTestId('strategy-winrate-attribution')).toHaveTextContent('胜率归因摘要');
+    await user.click(screen.getByRole('button', { name: '导出账单 CSV' }));
+    await waitFor(() => {
+      expect(exportTradeReview).toHaveBeenCalledWith('StrategyClosedTrades', 'Csv', undefined);
+    });
   }, 15000);
 });

@@ -142,6 +142,8 @@ describe('demoFixtures relative timestamps (#537)', () => {
       daily_max_drawdown_pct: 5,
       max_open_positions: 2,
       initial_capital_usdt: 5000,
+      max_portfolio_exposure_pct: 500,
+      max_same_side_positions: 2,
     };
     const bullReports = await defaultBridge.compareStrategyPresets(
       'BTCUSDT',

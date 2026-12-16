@@ -1131,6 +1131,8 @@ export function buildDemoStrategyState(): StrategyDashboardState {
         daily_max_drawdown_pct: 3.0,
         max_open_positions: 2,
         initial_capital_usdt: 1000,
+        max_portfolio_exposure_pct: 500,
+        max_same_side_positions: 2,
       },
       ai_filter: {
         enabled: true,
@@ -1395,6 +1397,8 @@ export function buildDemoBacktestReport(
   limit = 500,
   risk?: import('./types').StrategyRiskConfig,
   eventCatalyst?: import('./types').EventCatalystConfig,
+  costMultiplier = 1,
+  walkForward = true,
 ): BacktestReport {
   const now = Date.now();
   const spec = PRESET_FIXTURES[preset];
@@ -1483,15 +1487,58 @@ export function buildDemoBacktestReport(
     };
   });
 
-  const totalReturnPct = Number((spec.retPct * retMult).toFixed(2));
+  const safeCostMult =
+    Number.isFinite(costMultiplier) && costMultiplier >= 1
+      ? Math.min(5, costMultiplier)
+      : 1;
+  const costDragPct = (safeCostMult - 1) * 1.4;
+  const totalReturnPct = Number((spec.retPct * retMult - costDragPct).toFixed(2));
   const maxDrawdownPct = Number(
-    Math.min(100, Math.max(0.1, spec.maxDdPct * ddMult)).toFixed(2),
+    Math.min(100, Math.max(0.1, spec.maxDdPct * ddMult + costDragPct * 0.4)).toFixed(2),
   );
   const winRatePct = Number(
     Math.min(100, Math.max(0, spec.winRatePct + biasWinAdj)).toFixed(2),
   );
-  const profitFactor = Number((spec.profitFactor * biasReturnMult).toFixed(2));
-  const sharpeRatio = Number((spec.sharpe * biasReturnMult).toFixed(2));
+  const profitFactor = Number(Math.max(0.1, spec.profitFactor * biasReturnMult / safeCostMult ** 0.25).toFixed(2));
+  const sharpeRatio = Number((spec.sharpe * biasReturnMult - costDragPct * 0.15).toFixed(2));
+
+  const isBars = Math.floor((barCount * 70) / 100);
+  const oosBars = barCount - isBars;
+  const wfSummary =
+    walkForward && barCount >= 100
+      ? {
+          split_ratio_pct: 70,
+          in_sample: {
+            bar_count: isBars,
+            initial_capital_usdt: initialCap,
+            final_equity_usdt: Number((initialCap * (1 + (totalReturnPct * 0.72) / 100)).toFixed(2)),
+            total_return_pct: Number((totalReturnPct * 0.72).toFixed(2)),
+            max_drawdown_pct: Number((maxDrawdownPct * 0.85).toFixed(2)),
+            win_rate_pct: Number(Math.min(100, winRatePct + 2.5).toFixed(1)),
+            profit_factor: Number((profitFactor * 1.08).toFixed(2)),
+            sharpe_ratio: Number((sharpeRatio * 1.05).toFixed(2)),
+            total_trades: Math.max(1, Math.round(spec.totalTrades * 0.7)),
+            liquidation_count: spec.liquidations,
+          },
+          out_of_sample: {
+            bar_count: oosBars,
+            initial_capital_usdt: initialCap,
+            final_equity_usdt: Number((initialCap * (1 + (totalReturnPct * 0.28) / 100)).toFixed(2)),
+            total_return_pct: Number((totalReturnPct * 0.28).toFixed(2)),
+            max_drawdown_pct: maxDrawdownPct,
+            win_rate_pct: Number(Math.max(0, winRatePct - 3.5).toFixed(1)),
+            profit_factor: Number((profitFactor * 0.92).toFixed(2)),
+            sharpe_ratio: Number((sharpeRatio * 0.88).toFixed(2)),
+            total_trades: Math.max(1, Math.round(spec.totalTrades * 0.3)),
+            liquidation_count: 0,
+          },
+          win_rate_decay_pct: -6.0,
+          return_decay_pct: Number((totalReturnPct * -0.44).toFixed(2)),
+          drawdown_delta_pct: Number((maxDrawdownPct * 0.15).toFixed(2)),
+          profit_factor_ratio: 0.85,
+          overfit_warning: preset === 'CompoundRollingExp',
+        }
+      : undefined;
 
   return {
     symbol,
@@ -1511,6 +1558,8 @@ export function buildDemoBacktestReport(
     liquidation_count: spec.liquidations,
     equity_curve,
     trades,
+    cost_multiplier: safeCostMult,
+    ...(wfSummary ? { walk_forward: wfSummary } : {}),
   };
 }
 

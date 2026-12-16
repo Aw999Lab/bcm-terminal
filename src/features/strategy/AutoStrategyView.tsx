@@ -34,6 +34,7 @@ import {
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
 import { validateAiEndpointUrl, validateSecretInput } from '../../utils/url';
+import { triggerTextDownload } from '../../utils/textDownload';
 import type {
   BacktestReport,
   BcmBridge,
@@ -45,6 +46,8 @@ import type {
   StrategyConfig,
   StrategyDashboardState,
   StrategyPreset,
+  TradeReviewExportFormat,
+  TradeReviewExportKind,
 } from '../../bridge/types';
 import type { MemeRadarViewCache } from './MemeRadarTab';
 import { formatCloseReasonZh } from './strategyLabels';
@@ -198,11 +201,15 @@ const BACKTEST_LIMIT_OPTIONS = [240, 500, 1000, 1500] as const;
 const STRATEGY_INTERVAL_OPTIONS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 const BACKTEST_INTERVAL_OPTIONS = ['5m', '15m', '1h', '4h', '1d'] as const;
 
+const BACKTEST_COST_MULT_OPTIONS = [1, 2, 3] as const;
+
 type RiskNumericField =
   | 'risk_per_trade_pct'
   | 'max_leverage'
   | 'daily_max_drawdown_pct'
-  | 'max_open_positions';
+  | 'max_open_positions'
+  | 'max_portfolio_exposure_pct'
+  | 'max_same_side_positions';
 
 interface NumericBoundSpec {
   label: string;
@@ -212,11 +219,23 @@ interface NumericBoundSpec {
   integer?: boolean;
 }
 
+const DEFAULT_RISK_CONFIG: StrategyConfig['risk'] = {
+  risk_per_trade_pct: 1,
+  max_leverage: 5,
+  daily_max_drawdown_pct: 3,
+  max_open_positions: 2,
+  initial_capital_usdt: 1000,
+  max_portfolio_exposure_pct: 500,
+  max_same_side_positions: 2,
+};
+
 const RISK_FIELD_SPECS: Record<RiskNumericField, NumericBoundSpec> = {
   risk_per_trade_pct: { label: '单笔最大止损风险', min: 0.25, max: 5, unit: '%' },
   max_leverage: { label: '最大杠杆上限', min: 1, max: 20, unit: 'x', integer: true },
   daily_max_drawdown_pct: { label: '日内回撤熔断线', min: 1, max: 25, unit: '%' },
   max_open_positions: { label: '最大同时持仓数', min: 1, max: 5, unit: ' 仓', integer: true },
+  max_portfolio_exposure_pct: { label: '组合总名义敞口上限', min: 50, max: 1500, unit: '%', integer: true },
+  max_same_side_positions: { label: '同向最大持仓数', min: 1, max: 5, unit: ' 仓', integer: true },
 };
 
 const CAPITAL_BOUND_SPEC: NumericBoundSpec = {
@@ -252,6 +271,8 @@ function buildRiskDrafts(risk: StrategyConfig['risk']): Record<RiskNumericField,
     max_leverage: String(risk.max_leverage),
     daily_max_drawdown_pct: String(risk.daily_max_drawdown_pct),
     max_open_positions: String(risk.max_open_positions),
+    max_portfolio_exposure_pct: String(risk.max_portfolio_exposure_pct ?? 500),
+    max_same_side_positions: String(risk.max_same_side_positions ?? 2),
   };
 }
 
@@ -404,6 +425,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   };
   const [showCatalystConfig, setShowCatalystConfig] = useState(false);
 
+  const [btCostMult, setBtCostMult] = useState<number>(1);
+  const [exportingReview, setExportingReview] = useState(false);
   const [draftConfig, setDraftConfig] = useState<StrategyConfig | null>(
     () => initialCache?.state?.config ?? null,
   );
@@ -415,6 +438,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           max_leverage: '5',
           daily_max_drawdown_pct: '3',
           max_open_positions: '2',
+          max_portfolio_exposure_pct: '500',
+          max_same_side_positions: '2',
         },
   );
   const [symbolsDraft, setSymbolsDraft] = useState(
@@ -751,12 +776,14 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       'max_leverage',
       'daily_max_drawdown_pct',
       'max_open_positions',
+      'max_portfolio_exposure_pct',
+      'max_same_side_positions',
     ];
     for (const field of fields) {
       const spec = RISK_FIELD_SPECS[field];
       const parsed = parseBoundedNumber(riskDrafts[field], spec);
       if (!parsed.ok) {
-        const fallback = draftConfig.risk[field];
+        const fallback = draftConfig.risk[field] ?? DEFAULT_RISK_CONFIG[field];
         setRiskDrafts((prev) => ({ ...prev, [field]: String(fallback) }));
         showLocalError(
           `${spec.label}校验失败：请输入 ${spec.min}–${spec.max}${spec.unit} 之间的有限正数，已拦截${actionLabel}并恢复为 ${fallback}${spec.unit}`,
@@ -806,13 +833,24 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     setBtLimit(reqLimit);
     setComparing(true);
     try {
-      const list = await bridge.compareStrategyPresets(
-        sym,
-        reqInterval,
-        reqLimit,
-        reqRisk ?? undefined,
-        reqEventCatalyst,
-      );
+      const list =
+        btCostMult === 1
+          ? await bridge.compareStrategyPresets(
+              sym,
+              reqInterval,
+              reqLimit,
+              reqRisk ?? undefined,
+              reqEventCatalyst,
+            )
+          : await bridge.compareStrategyPresets(
+              sym,
+              reqInterval,
+              reqLimit,
+              reqRisk ?? undefined,
+              reqEventCatalyst,
+              btCostMult,
+              true,
+            );
       if (seq !== compareBacktestSeqRef.current) return;
       const curPreset = selectedReportPresetRef.current;
       const nextSelectedPreset =
@@ -822,11 +860,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       const levText = reqRisk
         ? ` · ${reqRisk.max_leverage}x 杠杆 / 单笔 ${reqRisk.risk_per_trade_pct}%`
         : '';
+      const costText = btCostMult > 1 ? ` · ${btCostMult}x 滑点手续费压力` : '';
       const eventText =
         reqEventCatalyst && reqEventCatalyst.bias !== 'Neutral'
           ? ` · 事件方向 ${reqEventCatalyst.bias === 'Bullish' ? '看多发酵' : '看空/兑现'}`
           : '';
-      const doneMsg = `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 6 套策略真实回测对比${levText}${eventText}`;
+      const doneMsg = `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 6 套策略真实回测对比${levText}${costText}${eventText}`;
       const backtestPatch = {
         btSymbol: sym,
         btInterval: reqInterval,
@@ -888,6 +927,33 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       comparePendingRef.current = false;
       if (mountedRef.current && seq === compareBacktestSeqRef.current) {
         setComparing(false);
+      }
+    }
+  };
+
+  const handleExportTradeReview = async (
+    kind: TradeReviewExportKind,
+    format: TradeReviewExportFormat,
+    backtestTrades?: BacktestReport['trades'],
+  ) => {
+    if (!bridge.exportTradeReview || exportingReview) return;
+    clearBannerError();
+    setExportingReview(true);
+    try {
+      const res = await bridge.exportTradeReview(kind, format, backtestTrades);
+      if (!mountedRef.current) return;
+      const downloaded = triggerTextDownload(res.filename, res.content, res.mime_type);
+      setStatusMessage(
+        downloaded
+          ? `已导出 ${res.record_count} 条脱敏复盘记录 (${res.filename})`
+          : `已生成 ${res.record_count} 条脱敏复盘记录，当前运行环境不支持直接触发文件下载`,
+      );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      showLocalError(`导出复盘记录失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    } finally {
+      if (mountedRef.current) {
+        setExportingReview(false);
       }
     }
   };
@@ -1803,6 +1869,26 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 </option>
               ))}
             </select>
+            <select
+              aria-label="滑点与手续费压力倍数"
+              className="num"
+              value={btCostMult}
+              onChange={(e) => setBtCostMult(Number(e.target.value))}
+              style={{
+                background: 'var(--color-Input)',
+                color: 'var(--color-PrimaryText)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 4,
+                padding: '6px 10px',
+                fontSize: 12,
+              }}
+            >
+              {BACKTEST_COST_MULT_OPTIONS.map((mult) => (
+                <option key={mult} value={mult}>
+                  {mult === 1 ? '1x 成本 (标准)' : `${mult}x 成本压力`}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
               data-strategy-action="backtest"
@@ -1953,7 +2039,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <div className="as-backtest-split">
                 <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 8, padding: 12, minWidth: 0 }}>
                   <div className="num" style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
-                    资金曲线预览 · {activeReport.preset_label}（{formatNum(activeReport.initial_capital_usdt)} → {formatNum(activeReport.final_equity_usdt)} USDT）
+                    资金曲线预览 · {activeReport.preset_label}（{formatNum(activeReport.initial_capital_usdt)} → {formatNum(activeReport.final_equity_usdt)} USDT · {activeReport.cost_multiplier ?? 1}x 成本）
                   </div>
                   <svg
                     viewBox="0 0 320 84"
@@ -1976,10 +2062,61 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                       points={activeEquityPolyline}
                     />
                   </svg>
+                  {activeReport.walk_forward && (
+                    <div
+                      data-testid="walk-forward-summary"
+                      className="num"
+                      style={{
+                        marginTop: 8,
+                        paddingTop: 8,
+                        borderTop: '1px solid var(--color-Line)',
+                        fontSize: 11,
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: '6px 12px',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <span style={{ fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
+                        Walk-Forward 样本外验证 (70%/30%)
+                      </span>
+                      <span style={{ color: 'var(--color-SecondaryText)' }}>
+                        样本内 {activeReport.walk_forward.in_sample.bar_count}根: {formatSignedPct(activeReport.walk_forward.in_sample.total_return_pct, 2)} (胜率 {formatPct(activeReport.walk_forward.in_sample.win_rate_pct, 1)})
+                      </span>
+                      <span style={{ color: getSignedDisplayTone(activeReport.walk_forward.out_of_sample.total_return_pct, 2).color, fontWeight: 700 }}>
+                        样本外 {activeReport.walk_forward.out_of_sample.bar_count}根: {formatSignedPct(activeReport.walk_forward.out_of_sample.total_return_pct, 2)} (胜率 {formatPct(activeReport.walk_forward.out_of_sample.win_rate_pct, 1)} · 衰减 {formatSignedPct(activeReport.walk_forward.win_rate_decay_pct, 1)})
+                      </span>
+                      {activeReport.walk_forward.overfit_warning && (
+                        <span className="micro-badge" style={{ color: 'var(--color-Sell)', background: 'rgba(246, 70, 93, 0.14)' }}>
+                          过拟合预警：样本外明显衰减
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 8, padding: 12, maxHeight: 140, overflowY: 'auto', minWidth: 0 }}>
-                  <div className="num" style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
-                    最近回测模拟成交 ({activeReport.trades.length})
+                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 8, padding: 12, maxHeight: 165, overflowY: 'auto', minWidth: 0 }}>
+                  <div className="num" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
+                    <span>最近回测模拟成交 ({activeReport.trades.length})</span>
+                    {bridge.exportTradeReview && activeReport.trades.length > 0 && (
+                      <span style={{ display: 'inline-flex', gap: 4 }}>
+                        <button
+                          type="button"
+                          className="bn-tiny-btn"
+                          disabled={exportingReview}
+                          onClick={() => void handleExportTradeReview('BacktestTrades', 'Csv', activeReport.trades)}
+                        >
+                          导出 CSV
+                        </button>
+                        <button
+                          type="button"
+                          className="bn-tiny-btn"
+                          disabled={exportingReview}
+                          onClick={() => void handleExportTradeReview('BacktestTrades', 'Json', activeReport.trades)}
+                        >
+                          导出 JSON
+                        </button>
+                      </span>
+                    )}
                   </div>
                   {activeReport.trades.length === 0 ? (
                     <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>本周期未触发达标开仓信号</div>
@@ -2056,6 +2193,22 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
             <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>2. 自动托管与硬风控底线</h2>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => {
+                  dirtyDraftRef.current = true;
+                  const nextRisk = {
+                    ...DEFAULT_RISK_CONFIG,
+                    initial_capital_usdt: draftConfig.risk.initial_capital_usdt,
+                  };
+                  setDraftConfig({ ...draftConfig, risk: nextRisk });
+                  setRiskDrafts(buildRiskDrafts(nextRisk));
+                  setStatusMessage('已将风控参数复位为安全默认值（点击「仅保存配置」后生效）');
+                }}
+              >
+                恢复默认风控
+              </button>
               <button
                 type="button"
                 className="bn-tiny-btn"
@@ -2217,6 +2370,54 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 value={riskDrafts.max_open_positions}
                 onChange={(e) => handleRiskInputChange('max_open_positions', e.target.value)}
                 onBlur={(e) => handleRiskInputBlur('max_open_positions', e.relatedTarget)}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="as-max-exposure-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  组合总名义敞口上限 (50%–1500%)
+                </label>
+                <HelpTip
+                  label="组合级总名义敞口上限"
+                  text="所有同时持仓的名义价值总和占账户净值的最高百分比，防止多币种共振开仓导致组合杠杆失控。"
+                />
+              </div>
+              <input
+                id="as-max-exposure-input"
+                aria-label="组合总名义敞口上限 (50%–1500%)"
+                type="text"
+                inputMode="numeric"
+                maxLength={16}
+                className="num"
+                value={riskDrafts.max_portfolio_exposure_pct}
+                onChange={(e) => handleRiskInputChange('max_portfolio_exposure_pct', e.target.value)}
+                onBlur={(e) => handleRiskInputBlur('max_portfolio_exposure_pct', e.relatedTarget)}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="as-max-same-side-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  同向最大持仓数 (1–5)
+                </label>
+                <HelpTip
+                  label="同向相关性集中度限制"
+                  text="限制同一方向（全多或全空）最多同时持有的标的数量，并在已有同向仓位时自动按比例折算仓位，防止高 Beta 山寨同涨同跌共振回撤。"
+                />
+              </div>
+              <input
+                id="as-max-same-side-input"
+                aria-label="同向最大持仓数 (1–5)"
+                type="text"
+                inputMode="numeric"
+                maxLength={16}
+                className="num"
+                value={riskDrafts.max_same_side_positions}
+                onChange={(e) => handleRiskInputChange('max_same_side_positions', e.target.value)}
+                onBlur={(e) => handleRiskInputBlur('max_same_side_positions', e.relatedTarget)}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </div>
@@ -2755,6 +2956,35 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <h4 className="num" style={{ fontSize: 13, fontWeight: 700, margin: 0 }}>
                 历史已平仓复盘 ({portfolio?.closed_trades.length ?? 0})
               </h4>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              {bridge.exportTradeReview && (
+                <>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={exportingReview}
+                    onClick={() => void handleExportTradeReview('StrategyClosedTrades', 'Csv')}
+                  >
+                    导出账单 CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={exportingReview}
+                    onClick={() => void handleExportTradeReview('StrategyClosedTrades', 'Json')}
+                  >
+                    导出账单 JSON
+                  </button>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={exportingReview}
+                    onClick={() => void handleExportTradeReview('AlertLogs', 'Csv')}
+                  >
+                    导出告警复盘
+                  </button>
+                </>
+              )}
               {portfolio && portfolio.closed_trades.length > 0 && (() => {
                 const totalPnl = portfolio.closed_trades.reduce(
                   (acc, t) => acc + (isFiniteNumber(t.pnl_usdt) ? t.pnl_usdt : 0),
@@ -2778,7 +3008,44 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   </span>
                 );
               })()}
+              </div>
             </div>
+            {state?.attribution && state.attribution.total_trades > 0 && (
+              <div
+                data-testid="strategy-winrate-attribution"
+                className="num"
+                style={{
+                  marginBottom: 8,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--color-SecondaryBg)',
+                  border: '1px solid var(--color-Line)',
+                  fontSize: 11,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <div style={{ fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
+                  胜率归因摘要（总胜率 {formatPct(state.attribution.overall_win_rate_pct, 1)}）
+                </div>
+                {state.attribution.by_close_reason.length > 0 && (
+                  <div style={{ color: 'var(--color-SecondaryText)' }}>
+                    按离场原因：{state.attribution.by_close_reason.map((b) => `${b.label} ${b.wins}/${b.total_trades}(${formatPct(b.win_rate_pct, 0)})`).join(' · ')}
+                  </div>
+                )}
+                {state.attribution.by_holding_duration.length > 0 && (
+                  <div style={{ color: 'var(--color-SecondaryText)' }}>
+                    按持仓时长：{state.attribution.by_holding_duration.map((b) => `${b.label} ${formatPct(b.win_rate_pct, 0)} (${b.net_pnl_usdt >= 0 ? '+' : ''}${formatNum(b.net_pnl_usdt)}U)`).join(' · ')}
+                  </div>
+                )}
+                {state.attribution.by_session_utc.length > 0 && (
+                  <div style={{ color: 'var(--color-SecondaryText)' }}>
+                    按交易时段：{state.attribution.by_session_utc.map((b) => `${b.label} ${formatPct(b.win_rate_pct, 0)}`).join(' · ')}
+                  </div>
+                )}
+              </div>
+            )}
             {!portfolio || portfolio.closed_trades.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>
                 暂无历史已平仓记录（触发止损、2R 减半保本、止盈或策略平仓后将在此留存复盘）

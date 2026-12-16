@@ -23,6 +23,7 @@ import {
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { prefersReducedMotion } from '../../utils/scroll';
 import { getProfileScopedStorageKey } from '../../utils/storageNamespace';
+import { triggerTextDownload } from '../../utils/textDownload';
 import {
   normalizeTrustedReleaseUrl,
   validateCustomProxyUrl,
@@ -206,31 +207,6 @@ function applyRestoredLocalPrefs(localPrefs: BackupLocalPrefs, mode: BackupImpor
     }
   } catch {
     // Ignore storage quota or restricted webview errors.
-  }
-}
-
-function triggerTextDownload(filename: string, content: string, mimeType: string): boolean {
-  try {
-    if (typeof document === 'undefined' || typeof URL.createObjectURL !== 'function') {
-      return false;
-    }
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    if (!navigator.userAgent.includes('jsdom')) {
-      a.click();
-    }
-    document.body.removeChild(a);
-    setTimeout(() => {
-      URL.revokeObjectURL(url);
-    }, 1000);
-    return true;
-  } catch {
-    return false;
   }
 }
 

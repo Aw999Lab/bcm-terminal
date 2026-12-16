@@ -928,6 +928,8 @@ const rawDefaultBridge: BcmBridge = {
         daily_max_drawdown_pct: clampNum(config.risk.daily_max_drawdown_pct, 1, 25, 3),
         max_open_positions: Math.round(clampNum(config.risk.max_open_positions, 1, 5, 2)),
         initial_capital_usdt: clampNum(config.risk.initial_capital_usdt, 10, 10_000_000, 1000),
+        max_portfolio_exposure_pct: clampNum(config.risk.max_portfolio_exposure_pct, 50, 1500, 500),
+        max_same_side_positions: Math.round(clampNum(config.risk.max_same_side_positions, 1, 5, 2)),
       },
     };
     localStrategyState = {
@@ -950,6 +952,8 @@ const rawDefaultBridge: BcmBridge = {
     limit = 500,
     risk?: import('./types').StrategyRiskConfig,
     eventCatalyst?: import('./types').EventCatalystConfig,
+    costMultiplier?: number,
+    walkForward?: boolean,
   ) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport>('run_strategy_backtest', {
@@ -959,6 +963,8 @@ const rawDefaultBridge: BcmBridge = {
         limit,
         ...(risk ? { risk } : {}),
         ...(eventCatalyst ? { eventCatalyst } : {}),
+        ...(costMultiplier !== undefined ? { costMultiplier } : {}),
+        ...(walkForward !== undefined ? { walkForward } : {}),
       });
     }
     const { buildDemoBacktestReport } = await loadDemoFixtures();
@@ -969,6 +975,8 @@ const rawDefaultBridge: BcmBridge = {
       limit,
       risk ?? localStrategyState?.config.risk,
       eventCatalyst ?? localStrategyState?.config.event_catalyst,
+      costMultiplier,
+      walkForward,
     );
   },
 
@@ -978,6 +986,8 @@ const rawDefaultBridge: BcmBridge = {
     limit = 500,
     risk?: import('./types').StrategyRiskConfig,
     eventCatalyst?: import('./types').EventCatalystConfig,
+    costMultiplier?: number,
+    walkForward?: boolean,
   ) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport[]>('compare_strategy_presets', {
@@ -986,6 +996,8 @@ const rawDefaultBridge: BcmBridge = {
         limit,
         ...(risk ? { risk } : {}),
         ...(eventCatalyst ? { eventCatalyst } : {}),
+        ...(costMultiplier !== undefined ? { costMultiplier } : {}),
+        ...(walkForward !== undefined ? { walkForward } : {}),
       });
     }
     const { buildDemoBacktestReport } = await loadDemoFixtures();
@@ -1000,7 +1012,7 @@ const rawDefaultBridge: BcmBridge = {
     const effectiveRisk = risk ?? localStrategyState?.config.risk;
     const effectiveEvent = eventCatalyst ?? localStrategyState?.config.event_catalyst;
     return presets.map((p) =>
-      buildDemoBacktestReport(symbol, interval, p, limit, effectiveRisk, effectiveEvent),
+      buildDemoBacktestReport(symbol, interval, p, limit, effectiveRisk, effectiveEvent, costMultiplier, walkForward),
     );
   },
 
@@ -1452,6 +1464,69 @@ const rawDefaultBridge: BcmBridge = {
       worker_panic_count: 0,
       recent_logs_count: 0,
       markdown_text: '# BCM Terminal 脱敏诊断报告（浏览器预览模式）\n\n- 当前运行于浏览器预览沙盒，无本地 SQLite 与代理网络。',
+    };
+  },
+
+  async exportTradeReview(
+    kind: import('./types').TradeReviewExportKind,
+    format: import('./types').TradeReviewExportFormat,
+    backtestTrades?: import('./types').SimulatedTrade[],
+  ): Promise<import('./types').TradeReviewExportResult> {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').TradeReviewExportResult>('export_trade_review', {
+        kind,
+        format,
+        ...(backtestTrades ? { backtestTrades } : {}),
+      });
+    }
+    const stamp = Math.floor(Date.now() / 1000);
+    const baseState = await getOrInitLocalStrategyState();
+    const rows =
+      kind === 'StrategyClosedTrades'
+        ? baseState.portfolio.closed_trades
+        : kind === 'BacktestTrades'
+          ? (backtestTrades ?? [])
+          : [];
+    if (format === 'Json') {
+      return {
+        filename: `bcm-${kind.toLowerCase()}-${stamp}.json`,
+        mime_type: 'application/json;charset=utf-8',
+        content: JSON.stringify({ kind, record_count: rows.length, records: rows }, null, 2),
+        record_count: rows.length,
+      };
+    }
+    const sanitizeCsvCell = (raw: unknown): string => {
+      const s = String(raw ?? '');
+      const trimmed = s.trimStart();
+      const first = trimmed.charAt(0);
+      const isNegativeNumber =
+        first === '-' && trimmed.length > 1 && Number.isFinite(Number(trimmed));
+      const safe =
+        trimmed.length > 0 &&
+        !isNegativeNumber &&
+        (first === '=' ||
+          first === '+' ||
+          first === '-' ||
+          first === '@' ||
+          first === '\t' ||
+          first === '\r')
+          ? `'${s}`
+          : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const header = '\uFEFFid,symbol,side,pnl_usdt,pnl_pct,close_reason';
+    const csvLines = [
+      header,
+      ...rows.map(
+        (r) =>
+          `${sanitizeCsvCell(r.id)},${sanitizeCsvCell(r.symbol)},${sanitizeCsvCell(r.side)},${r.pnl_usdt},${r.pnl_pct},${sanitizeCsvCell(r.close_reason || '')}`,
+      ),
+    ];
+    return {
+      filename: `bcm-${kind.toLowerCase()}-${stamp}.csv`,
+      mime_type: 'text/csv;charset=utf-8',
+      content: csvLines.join('\n'),
+      record_count: rows.length,
     };
   },
 };

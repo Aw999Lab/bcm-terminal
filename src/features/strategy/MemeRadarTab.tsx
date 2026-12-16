@@ -15,6 +15,7 @@ import {
   parseDecimalOrScientificInput,
 } from '../../utils/priceFormat';
 import { copyTextToClipboard } from '../../utils/clipboard';
+import { triggerTextDownload } from '../../utils/textDownload';
 import { normalizeAllowedExternalUrl } from '../../utils/url';
 import type {
   BcmBridge,
@@ -23,6 +24,7 @@ import type {
   MemeSniperConfig,
   OnchainChain,
   ProxyMode,
+  TradeReviewExportFormat,
 } from '../../bridge/types';
 
 export interface MemeRadarViewCache {
@@ -1678,9 +1680,57 @@ export function MemeRadarTab({
             minWidth: 0,
           }}
         >
-          <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>
-            4. 最近模拟冲狗结算 ({portfolio?.closed_trades.length ?? 0})
-          </h3>
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 10 }}>
+            <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
+              4. 最近模拟冲狗结算 ({portfolio?.closed_trades.length ?? 0})
+            </h3>
+            {bridge.exportTradeReview && (
+              <span style={{ display: 'inline-flex', gap: 4 }}>
+                {(['Csv', 'Json'] as TradeReviewExportFormat[]).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={async () => {
+                      try {
+                        const res = await bridge.exportTradeReview?.('MemeClosedTrades', fmt);
+                        if (!res) return;
+                        const ok = triggerTextDownload(res.filename, res.content, res.mime_type);
+                        setStatusMsg(
+                          ok
+                            ? `已导出 ${res.record_count} 条金狗结算账单 (${res.filename})`
+                            : '当前环境不支持文件下载',
+                        );
+                      } catch (err) {
+                        showLocalError(formatUserErrorZh(err, { proxyMode }));
+                      }
+                    }}
+                  >
+                    导出 {fmt.toUpperCase()}
+                  </button>
+                ))}
+              </span>
+            )}
+          </div>
+          {radarState?.attribution && radarState.attribution.total_trades > 0 && (
+            <div
+              className="num"
+              style={{
+                marginBottom: 8,
+                padding: '6px 10px',
+                borderRadius: 6,
+                background: 'var(--color-SecondaryBg)',
+                border: '1px solid var(--color-Line)',
+                fontSize: 11,
+                color: 'var(--color-SecondaryText)',
+              }}
+            >
+              胜率归因：总胜率 {formatPct(radarState.attribution.overall_win_rate_pct, 1)} ·{' '}
+              {radarState.attribution.by_close_reason
+                .map((b) => `${b.label} ${b.wins}/${b.total_trades}`)
+                .join(' · ')}
+            </div>
+          )}
           {!portfolio || portfolio.closed_trades.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>
               暂无已结算土狗交易。

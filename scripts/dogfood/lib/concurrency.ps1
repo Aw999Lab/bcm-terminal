@@ -490,7 +490,9 @@ function Write-SandboxInstance {
         [int]$Port,
         [string]$ExePath,
         [string]$StdoutLog = "",
-        [string]$StderrLog = ""
+        [string]$StderrLog = "",
+        [int]$BridgePort = 0,
+        [string]$BridgeToken = ""
     )
     $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot -Port $Port
     $payload = [ordered]@{
@@ -505,7 +507,40 @@ function Write-SandboxInstance {
     if (-not [string]::IsNullOrWhiteSpace($StderrLog)) {
         $payload["stderr_log"] = $StderrLog
     }
+    if ($BridgePort -gt 0) {
+        $payload["bridge_port"] = $BridgePort
+    }
+    if (-not [string]::IsNullOrWhiteSpace($BridgeToken)) {
+        $payload["bridge_token"] = $BridgeToken
+    }
     Write-Utf8Atomic -Path $instPath -Content ($payload | ConvertTo-Json)
+}
+
+function Test-SandboxBridgeListening {
+    param(
+        [int]$Port = 9333,
+        [string]$RepoRoot = "",
+        [string]$Token = ""
+    )
+    $resolvedToken = if (-not [string]::IsNullOrWhiteSpace($Token)) {
+        $Token.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:BCM_SANDBOX_BRIDGE_TOKEN)) {
+        $env:BCM_SANDBOX_BRIDGE_TOKEN.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $inst = Get-SandboxInstance -RepoRoot $RepoRoot -Port $Port
+        if ($inst -and $inst.bridge_token) { ([string]$inst.bridge_token).Trim() } else { "" }
+    } else {
+        ""
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedToken)) {
+        return $false
+    }
+    try {
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -Headers @{ "X-BCM-Bridge-Token" = $resolvedToken } -TimeoutSec 2
+        return ($null -ne $resp -and [bool]$resp.ok)
+    } catch {
+        return $false
+    }
 }
 
 function ConvertTo-UtcDateTime {

@@ -1,6 +1,7 @@
 pub mod anomaly_worker;
 pub mod commands;
 pub mod copy_poller;
+pub mod sandbox_bridge;
 pub mod square_poller;
 pub mod strategy_worker;
 
@@ -1370,6 +1371,16 @@ pub fn run() {
             }
 
             #[cfg(desktop)]
+            if setup_profile.is_some() {
+                let sb_dir = state.sandbox_data_dir();
+                crate::sandbox_bridge::maybe_start_sandbox_bridge(
+                    app.handle().clone(),
+                    state.clone(),
+                    sb_dir.as_deref(),
+                );
+            }
+
+            #[cfg(desktop)]
             if setup_profile.is_none() {
                 let tray_ok = setup_desktop_tray(app, state.shutdown.clone());
                 state.set_tray_available(tray_ok);
@@ -1782,6 +1793,8 @@ pub fn run() {
             commands::preview_config_backup,
             commands::import_config_backup,
             commands::export_diagnostic_report,
+            commands::export_trade_review,
+            commands::sandbox_bridge_reply,
         ]))
         .build(tauri::generate_context!());
 

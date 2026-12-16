@@ -132,6 +132,14 @@ impl ExecutionMode {
     }
 }
 
+fn default_max_portfolio_exposure_pct() -> f64 {
+    500.0
+}
+
+fn default_max_same_side_positions() -> u32 {
+    2
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
@@ -142,6 +150,10 @@ pub struct StrategyRiskConfig {
     pub daily_max_drawdown_pct: f64,
     pub max_open_positions: u32,
     pub initial_capital_usdt: f64,
+    #[serde(default = "default_max_portfolio_exposure_pct")]
+    pub max_portfolio_exposure_pct: f64,
+    #[serde(default = "default_max_same_side_positions")]
+    pub max_same_side_positions: u32,
 }
 
 impl Default for StrategyRiskConfig {
@@ -152,6 +164,8 @@ impl Default for StrategyRiskConfig {
             daily_max_drawdown_pct: 3.0,
             max_open_positions: 2,
             initial_capital_usdt: 1_000.0,
+            max_portfolio_exposure_pct: default_max_portfolio_exposure_pct(),
+            max_same_side_positions: default_max_same_side_positions(),
         }
     }
 }
@@ -270,6 +284,23 @@ pub fn validate_ai_endpoint_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Snapshot of an open position used for portfolio-level exposure & correlation checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpenExposureSnapshot {
+    pub side: PositionSideLabel,
+    pub notional_usdt: f64,
+}
+
+/// Decision returned by `RiskGuard::evaluate_portfolio_concentration`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortfolioConcentrationDecision {
+    pub allowed: bool,
+    pub risk_multiplier: f64,
+    pub max_remaining_notional_usdt: f64,
+    pub same_side_count: usize,
+    pub block_reason: Option<String>,
+}
+
 /// Hard-enforces risk boundaries so no strategy preset or AI verdict can bypass account limits.
 pub struct RiskGuard;
 
@@ -288,6 +319,12 @@ impl RiskGuard {
         };
         cfg.risk.max_open_positions = cfg.risk.max_open_positions.clamp(1, 5);
         cfg.risk.initial_capital_usdt = sanitize_initial_capital(cfg.risk.initial_capital_usdt);
+        cfg.risk.max_portfolio_exposure_pct = if cfg.risk.max_portfolio_exposure_pct.is_finite() {
+            cfg.risk.max_portfolio_exposure_pct.clamp(50.0, 1500.0)
+        } else {
+            default_max_portfolio_exposure_pct()
+        };
+        cfg.risk.max_same_side_positions = cfg.risk.max_same_side_positions.clamp(1, 5);
 
         let mut seen_syms = std::collections::HashSet::new();
         let mut cleaned_syms: Vec<String> = cfg
@@ -412,6 +449,13 @@ impl RiskGuard {
     }
 
     pub fn compute_order_qty(input: &OrderSizingInput<'_>) -> Result<(f64, f64), String> {
+        Self::compute_order_qty_capped(input, None)
+    }
+
+    pub fn compute_order_qty_capped(
+        input: &OrderSizingInput<'_>,
+        max_notional_cap_usdt: Option<f64>,
+    ) -> Result<(f64, f64), String> {
         Self::validate_stop_loss(input.side, input.entry_price, input.stop_price)?;
         if !input.equity_usdt.is_finite()
             || input.equity_usdt <= 0.0
@@ -440,7 +484,12 @@ impl RiskGuard {
         {
             return Err("仓位名义价值计算超出数值安全上限".into());
         }
-        let target_notional = base_risk_notional.min(leverage_cap_notional) * mult;
+        let mut target_notional = base_risk_notional.min(leverage_cap_notional) * mult;
+        if let Some(cap) = max_notional_cap_usdt {
+            if cap.is_finite() {
+                target_notional = target_notional.min(cap.max(0.0));
+            }
+        }
         if !target_notional.is_finite() {
             return Err("仓位名义价值计算超出数值安全上限".into());
         }
@@ -508,6 +557,95 @@ impl RiskGuard {
 
     /// Computes cross-margin liquidation price based on actual account collateral backing this position
     /// (excluding phantom isolated-leverage liquidations inside a wide stop on well-funded accounts).
+    fn portfolio_notional_budget(
+        open_positions: &[OpenExposureSnapshot],
+        equity_usdt: f64,
+        risk: &StrategyRiskConfig,
+    ) -> (f64, f64, f64, f64) {
+        let max_exposure_pct = if risk.max_portfolio_exposure_pct.is_finite() {
+            risk.max_portfolio_exposure_pct.clamp(50.0, 1500.0)
+        } else {
+            default_max_portfolio_exposure_pct()
+        };
+        let used_notional: f64 = open_positions
+            .iter()
+            .map(|p| {
+                if p.notional_usdt.is_finite() && p.notional_usdt > 0.0 {
+                    p.notional_usdt
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        let max_total_notional = if equity_usdt.is_finite() && equity_usdt > 0.0 {
+            equity_usdt * (max_exposure_pct / 100.0)
+        } else {
+            0.0
+        };
+        let remaining_notional = (max_total_notional - used_notional).max(0.0);
+        (used_notional, max_total_notional, max_exposure_pct, remaining_notional)
+    }
+
+    /// Returns remaining portfolio notional budget (USDT) under `max_portfolio_exposure_pct`.
+    pub fn remaining_portfolio_notional_budget(
+        open_positions: &[OpenExposureSnapshot],
+        equity_usdt: f64,
+        risk: &StrategyRiskConfig,
+    ) -> f64 {
+        Self::portfolio_notional_budget(open_positions, equity_usdt, risk).3
+    }
+
+    pub fn evaluate_portfolio_concentration(
+        open_positions: &[OpenExposureSnapshot],
+        candidate_side: PositionSideLabel,
+        equity_usdt: f64,
+        risk: &StrategyRiskConfig,
+    ) -> PortfolioConcentrationDecision {
+        let max_same = risk.max_same_side_positions.clamp(1, 5) as usize;
+        let same_side_count = open_positions
+            .iter()
+            .filter(|p| p.side == candidate_side)
+            .count();
+        let side_label = match candidate_side {
+            PositionSideLabel::Long => "做多",
+            PositionSideLabel::Short => "做空",
+        };
+        if same_side_count >= max_same {
+            return PortfolioConcentrationDecision {
+                allowed: false,
+                risk_multiplier: 0.0,
+                max_remaining_notional_usdt: 0.0,
+                same_side_count,
+                block_reason: Some(format!(
+                    "同向({side_label})持仓已达集中度上限 ({same_side_count}/{max_same})，拦截同向共振重仓"
+                )),
+            };
+        }
+
+        let (used_notional, max_total_notional, max_exposure_pct, remaining_notional) =
+            Self::portfolio_notional_budget(open_positions, equity_usdt, risk);
+        if remaining_notional < 10.0 {
+            return PortfolioConcentrationDecision {
+                allowed: false,
+                risk_multiplier: 0.0,
+                max_remaining_notional_usdt: 0.0,
+                same_side_count,
+                block_reason: Some(format!(
+                    "组合总名义敞口已达上限 ({used_notional:.0}U / {max_total_notional:.0}U, {max_exposure_pct:.0}%)"
+                )),
+            };
+        }
+
+        let same_side_haircut = 1.0 / (1.0 + 0.35 * (same_side_count as f64));
+        PortfolioConcentrationDecision {
+            allowed: true,
+            risk_multiplier: same_side_haircut,
+            max_remaining_notional_usdt: remaining_notional,
+            same_side_count,
+            block_reason: None,
+        }
+    }
+
     pub fn estimate_cross_liq_price(
         side: PositionSideLabel,
         qty: f64,
@@ -631,6 +769,8 @@ mod tests {
                 daily_max_drawdown_pct: 90.0,
                 max_open_positions: 99,
                 initial_capital_usdt: 1.0,
+                max_portfolio_exposure_pct: 9999.0,
+                max_same_side_positions: 99,
             },
             ..Default::default()
         };
@@ -640,6 +780,8 @@ mod tests {
         assert!((clean.risk.daily_max_drawdown_pct - 25.0).abs() < 1e-6);
         assert_eq!(clean.risk.max_open_positions, 5);
         assert!((clean.risk.initial_capital_usdt - 10.0).abs() < 1e-6);
+        assert!((clean.risk.max_portfolio_exposure_pct - 1500.0).abs() < 1e-6);
+        assert_eq!(clean.risk.max_same_side_positions, 5);
         assert_eq!(clean.symbols, vec!["ETHUSDT".to_string()]);
         assert_eq!(clean.interval, "15m");
 
@@ -1059,5 +1201,43 @@ mod tests {
             (step_qty - 0.7).abs() < 1e-9,
             "qty must quantize to market_step_size=0.1 (0.7), got {step_qty}"
         );
+    }
+
+    #[test]
+    fn test_issue_603_portfolio_exposure_and_same_side_concentration_guard() {
+        let risk = StrategyRiskConfig {
+            max_portfolio_exposure_pct: 200.0,
+            max_same_side_positions: 2,
+            ..Default::default()
+        };
+        let open = vec![OpenExposureSnapshot {
+            side: PositionSideLabel::Long,
+            notional_usdt: 800.0,
+        }];
+        // 1 existing Long -> allowed with correlation haircut (<1.0) and remaining 1200U budget
+        let d1 = RiskGuard::evaluate_portfolio_concentration(&open, PositionSideLabel::Long, 1_000.0, &risk);
+        assert!(d1.allowed);
+        assert!(d1.risk_multiplier < 0.8);
+        assert!((d1.max_remaining_notional_usdt - 1_200.0).abs() < 1e-6);
+
+        // 2 existing Longs -> same-side concentration limit blocks 3rd Long, while Short is still allowed
+        let open_two = vec![
+            OpenExposureSnapshot { side: PositionSideLabel::Long, notional_usdt: 600.0 },
+            OpenExposureSnapshot { side: PositionSideLabel::Long, notional_usdt: 600.0 },
+        ];
+        let d_long_block = RiskGuard::evaluate_portfolio_concentration(&open_two, PositionSideLabel::Long, 1_000.0, &risk);
+        assert!(!d_long_block.allowed);
+        assert!(d_long_block.block_reason.unwrap().contains("同向"));
+
+        let d_short_ok = RiskGuard::evaluate_portfolio_concentration(&open_two, PositionSideLabel::Short, 1_000.0, &risk);
+        assert!(d_short_ok.allowed);
+        assert!((d_short_ok.risk_multiplier - 1.0).abs() < 1e-6);
+        assert!((d_short_ok.max_remaining_notional_usdt - 800.0).abs() < 1e-6);
+
+        // Total exposure exhausted -> blocks even opposite side
+        let open_full = vec![OpenExposureSnapshot { side: PositionSideLabel::Long, notional_usdt: 1_995.0 }];
+        let d_cap_block = RiskGuard::evaluate_portfolio_concentration(&open_full, PositionSideLabel::Short, 1_000.0, &risk);
+        assert!(!d_cap_block.allowed);
+        assert!(d_cap_block.block_reason.unwrap().contains("组合总名义敞口"));
     }
 }

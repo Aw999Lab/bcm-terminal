@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectMainPage } from './lib/cdp.mjs';
+import { connectMainPage, DEFAULT_DESKTOP_VIEWPORT, setScenarioViewport } from './lib/cdp.mjs';
 import { readJsonSafe, screenshotAtomic, writeFileAtomic } from '../lib/atomic-fs.mjs';
 import { parseCliArgs } from '../lib/cli-args.mjs';
 
@@ -39,14 +39,12 @@ async function applyPersistedViewport(page) {
   try {
     const vp = JSON.parse(fs.readFileSync(VIEWPORT_FILE, 'utf8'));
     if (Number(vp.width) > 0 && Number(vp.height) > 0) {
-      const cdp = await page.context().newCDPSession(page);
-      await cdp.send('Emulation.setDeviceMetricsOverride', {
+      const { applied } = await setScenarioViewport(page, {
         width: Number(vp.width),
         height: Number(vp.height),
-        deviceScaleFactor: 1,
         mobile: Number(vp.width) <= 600,
       });
-      return vp;
+      if (applied) return vp;
     }
   } catch (err) {
     console.warn(
@@ -219,9 +217,17 @@ try {
     const relPath = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
     console.log(JSON.stringify({ ok: true, path: relPath }));
   } else if (cmd === 'viewport') {
-    const cdp = await page.context().newCDPSession(page);
+    const ctx = typeof page.context === 'function' ? page.context() : null;
+    const cdp =
+      ctx && typeof ctx.newCDPSession === 'function'
+        ? await ctx.newCDPSession(page).catch(() => null)
+        : null;
     if (args[0] === 'reset') {
-      await cdp.send('Emulation.clearDeviceMetricsOverride');
+      if (cdp) {
+        await cdp.send('Emulation.clearDeviceMetricsOverride');
+      } else if (typeof page.setViewportSize === 'function') {
+        await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT);
+      }
       if (fs.existsSync(VIEWPORT_FILE)) fs.unlinkSync(VIEWPORT_FILE);
       console.log(JSON.stringify({ ok: true, mode: 'reset' }));
     } else {
@@ -230,12 +236,18 @@ try {
       if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
         throw new Error('viewport requires <width> <height> or reset');
       }
-      await cdp.send('Emulation.setDeviceMetricsOverride', {
-        width,
-        height,
-        deviceScaleFactor: 1,
-        mobile: width <= 600,
-      });
+      if (cdp) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width,
+          height,
+          deviceScaleFactor: 1,
+          mobile: width <= 600,
+        });
+      } else if (typeof page.setViewportSize === 'function') {
+        await page.setViewportSize({ width, height });
+      } else {
+        throw new Error('Viewport resize is unsupported on this driver');
+      }
       writeFileAtomic(VIEWPORT_FILE, JSON.stringify({ width, height }), 'utf8');
       await page.waitForTimeout(200);
       console.log(JSON.stringify({ ok: true, width, height }));
