@@ -722,6 +722,12 @@ impl OsKeyringBackend for LinuxSecretServiceBackend {
         account_id: &str,
         _db_path: &std::path::Path,
     ) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+        type SecretStruct = (
+            zbus::zvariant::OwnedObjectPath,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+        );
         let conn = zbus::blocking::Connection::session()
             .map_err(|e| format!("D-Bus session unavailable: {e}"))?;
         let session = Self::open_plain_session(&conn)?;
@@ -785,12 +791,6 @@ impl OsKeyringBackend for LinuxSecretServiceBackend {
         );
         Self::close_session(&conn, &session);
 
-        type SecretStruct = (
-            zbus::zvariant::OwnedObjectPath,
-            Vec<u8>,
-            Vec<u8>,
-            String,
-        );
         let map: std::collections::HashMap<zbus::zvariant::OwnedObjectPath, SecretStruct> =
             secrets_res
                 .and_then(|m| m.body().deserialize())
@@ -810,6 +810,12 @@ impl OsKeyringBackend for LinuxSecretServiceBackend {
         _db_path: &std::path::Path,
         key: &[u8; 32],
     ) -> Result<(), String> {
+        type SecretStruct = (
+            zbus::zvariant::OwnedObjectPath,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+        );
         let conn = zbus::blocking::Connection::session()
             .map_err(|e| format!("D-Bus session unavailable: {e}"))?;
         let session = Self::open_plain_session(&conn)?;
@@ -830,7 +836,7 @@ impl OsKeyringBackend for LinuxSecretServiceBackend {
             zbus::zvariant::Value::from(attrs),
         );
 
-        let secret: (&zbus::zvariant::ObjectPath<'_>, &[u8], &[u8], &str) = (
+        let secret: (zbus::zvariant::ObjectPath<'_>, &[u8], &[u8], &str) = (
             session.as_ref(),
             &[],
             encoded.as_bytes(),
