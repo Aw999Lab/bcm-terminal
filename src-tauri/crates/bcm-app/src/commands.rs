@@ -1544,7 +1544,10 @@ impl AppCoreState {
                     .map(RiskGuard::sanitize_config);
                 let port_res = serde_json::from_str::<PaperPortfolio>(&port_raw);
                 match (cfg_res, port_res) {
-                    (Ok(c), Ok(p)) if PaperPortfolio::is_sane(&p) => (c, p, false, None),
+                    (Ok(c), Ok(mut p)) if PaperPortfolio::is_sane(&p) => {
+                        p.refresh_all_cross_liq_prices();
+                        (c, p, false, None)
+                    }
                     (cfg_r, port_r) => {
                         let reason = match (&cfg_r, &port_r) {
                             (Err(e), _) => format!("策略配置 JSON 损坏: {e}"),
@@ -7964,12 +7967,18 @@ impl AppCoreState {
                             } else {
                                 next_paper.circuit_breaker_reason.clone()
                             },
+                            persistent_breaker_lock: !next_paper.kill_switch_triggered
+                                && next_paper.has_persistent_breaker_lock(),
                         });
                         if let Some(saved_tn) = next_paper
                             .testnet_saved_ledger
                             .as_ref()
                             .filter(|s| {
-                                s.day_bucket >= now_day
+                                let s_persistent = s.persistent_breaker_lock
+                                    || s.circuit_breaker_reason.as_deref().is_some_and(
+                                        PaperPortfolio::is_persistent_system_breaker_reason,
+                                    );
+                                (s.day_bucket >= now_day || s_persistent)
                                     && s.daily_anchor_equity_usdt.is_finite()
                                     && s.daily_anchor_equity_usdt > 0.0
                             })
@@ -7992,12 +8001,22 @@ impl AppCoreState {
                                     next_paper
                                         .testnet_saved_ledger
                                         .as_ref()
-                                        .filter(|s| s.day_bucket >= now_day)
+                                        .filter(|s| {
+                                            s.day_bucket >= now_day
+                                                || s.persistent_breaker_lock
+                                                || s.circuit_breaker_reason.as_deref().is_some_and(
+                                                    PaperPortfolio::is_persistent_system_breaker_reason,
+                                                )
+                                        })
                                         .and_then(|s| s.circuit_breaker_reason.clone())
                                 });
                             next_paper.persistent_breaker_lock =
                                 next_paper.circuit_breaker_reason.is_some()
                                     && (next_paper.testnet_saved_breaker_persistent
+                                        || next_paper
+                                            .testnet_saved_ledger
+                                            .as_ref()
+                                            .is_some_and(|s| s.persistent_breaker_lock)
                                         || next_paper
                                             .circuit_breaker_reason
                                             .as_deref()
@@ -8020,6 +8039,8 @@ impl AppCoreState {
                                 } else {
                                     next_paper.circuit_breaker_reason.clone()
                                 },
+                                persistent_breaker_lock: !next_paper.kill_switch_triggered
+                                    && next_paper.has_persistent_breaker_lock(),
                             });
                         }
                         if !next_paper.kill_switch_triggered {
@@ -8036,13 +8057,21 @@ impl AppCoreState {
                         }
                         if let Some(saved) = next_paper.paper_saved_ledger.clone() {
                             next_paper.available_margin_usdt = saved.available_margin_usdt;
-                            if saved.day_bucket >= now_day {
+                            let saved_persistent = saved.persistent_breaker_lock
+                                || saved
+                                    .circuit_breaker_reason
+                                    .as_deref()
+                                    .is_some_and(PaperPortfolio::is_persistent_system_breaker_reason);
+                            if saved.day_bucket >= now_day || saved_persistent {
                                 next_paper.last_day_bucket = saved.day_bucket;
                                 next_paper.daily_anchor_equity_usdt =
                                     saved.daily_anchor_equity_usdt;
                                 if !next_paper.kill_switch_triggered {
                                     next_paper.circuit_breaker_reason =
                                         saved.circuit_breaker_reason;
+                                    next_paper.persistent_breaker_lock =
+                                        next_paper.circuit_breaker_reason.is_some()
+                                            && saved_persistent;
                                     next_paper.last_breaker_day_bucket = next_paper
                                         .circuit_breaker_reason
                                         .as_ref()
@@ -8053,6 +8082,7 @@ impl AppCoreState {
                                 next_paper.daily_anchor_equity_usdt = saved.available_margin_usdt;
                                 if !next_paper.kill_switch_triggered {
                                     next_paper.circuit_breaker_reason = None;
+                                    next_paper.persistent_breaker_lock = false;
                                     next_paper.last_breaker_day_bucket = None;
                                 }
                             }
@@ -8061,6 +8091,7 @@ impl AppCoreState {
                             next_paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
                             if !next_paper.kill_switch_triggered {
                                 next_paper.circuit_breaker_reason = None;
+                                next_paper.persistent_breaker_lock = false;
                                 next_paper.last_breaker_day_bucket = None;
                             }
                         }
@@ -16164,5 +16195,89 @@ mod tests {
             "overflow summary must NOT be swallowed by TextBurstLimiter under default text_cooldown_secs=30"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue606_paper_persistent_breaker_across_midnight_mode_switch_and_hydrate_liq_refresh() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        let day100_ms = 100_i64 * 86_400_000 + 3_600_000;
+        let day101_ms = 101_i64 * 86_400_000 + 3_600_000;
+
+        // 1) Paper mode with persistent system breaker on day 100
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.last_day_bucket = 100;
+            paper.trigger_persistent_circuit_breaker("系统持久异常锁: 测试恢复".into());
+        }
+        // Switch Paper -> BinanceTestnet on day 100
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                ..Default::default()
+            })
+            .await
+            .expect("paper -> testnet");
+        // Cross UTC midnight in Testnet mode (rollover runs on Testnet)
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            let _ = paper.sync_testnet_account_with_info(
+                bcm_strategy::TestnetBalanceInfo {
+                    wallet_balance: 1_000.0,
+                    available_balance: 1_000.0,
+                    cross_un_pnl: Some(0.0),
+                },
+                &[],
+                day101_ms,
+            );
+        }
+        // Switch BinanceTestnet -> Paper on day 101: Paper's persistent_breaker_lock must survive!
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::Paper,
+                ..Default::default()
+            })
+            .await
+            .expect("testnet -> paper");
+        {
+            let paper = state.paper_portfolio.read().await;
+            assert!(
+                paper.has_persistent_breaker_lock(),
+                "Paper persistent_breaker_lock must survive Paper -> Testnet -> Paper across UTC midnight"
+            );
+            assert!(
+                paper.circuit_breaker_reason.is_some(),
+                "Paper persistent circuit_breaker_reason must remain active after switching back across midnight"
+            );
+        }
+
+        // 2) Startup hydrate_strategy_state must refresh stale cross-margin liquidation prices
+        let storage = state.active_storage();
+        let mut legacy_port = PaperPortfolio::new(1_000.0, day100_ms);
+        legacy_port.available_margin_usdt = 500.0;
+        legacy_port.open_positions.push(bcm_strategy::AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: bcm_core::PositionSideLabel::Long,
+            qty: 0.1,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 49_000.0,
+            stop_price: 49_000.0,
+            liquidation_price: 999_999.0, // corrupted/stale legacy liq price
+            leverage: 10,
+            margin_used_usdt: 500.0,
+            ..Default::default()
+        });
+        let cfg_json = serde_json::to_string(&StrategyConfig::default()).expect("cfg");
+        let port_json = serde_json::to_string(&legacy_port).expect("port");
+        storage
+            .save_strategy_state(&cfg_json, &port_json)
+            .expect("save legacy state");
+        let (_c, hydrated_p, locked, _warn) = AppCoreState::hydrate_strategy_state(&storage, day100_ms);
+        assert!(!locked);
+        assert!(
+            hydrated_p.open_positions[0].liquidation_price < 50_000.0,
+            "hydrate_strategy_state must refresh stale cross-margin liquidation_price, got {}",
+            hydrated_p.open_positions[0].liquidation_price
+        );
     }
 }

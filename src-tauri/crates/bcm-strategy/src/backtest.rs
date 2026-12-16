@@ -127,7 +127,7 @@ pub fn apply_fill_slippage(raw_price: f64, is_buy: bool) -> f64 {
     }
 }
 
-pub(crate) fn compute_2r_target(
+pub fn compute_2r_target(
     side: PositionSideLabel,
     entry_price: f64,
     initial_stop: f64,

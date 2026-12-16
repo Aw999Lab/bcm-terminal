@@ -413,4 +413,55 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it('removes install-portable.lock on completion and aborts hanging gh download within timeout (#625)', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-install-lock-timeout-'));
+    try {
+      const { repoDir, binDir, scriptPath } = createFakeRepoWithMockGh(tmpBase);
+      const pathSep = process.platform === 'win32' ? ';' : ':';
+      const okRes = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', scriptPath, '-Tag', 'v0.5.28', '-Portable', '-Json'],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: `${binDir}${pathSep}${process.env.PATH || ''}` },
+          timeout: 30000,
+        },
+      );
+      expect(okRes.status, okRes.stderr || okRes.stdout).toBe(0);
+      const lockPath = path.join(repoDir, 'dogfood-runs', 'tmp', 'install-portable.lock');
+      expect(fs.existsSync(lockPath)).toBe(false);
+
+      // Now test hanging gh release download gets killed within configured timeout
+      const hangBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-install-hang-'));
+      try {
+        const hangSetup = createFakeRepoWithMockGh(hangBase, { delayMs: 15000 });
+        const started = Date.now();
+        const hangRes = spawnSync(
+          PWSH_BIN,
+          ['-NoProfile', '-File', hangSetup.scriptPath, '-Tag', 'v0.5.28', '-Portable'],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              PATH: `${hangSetup.binDir}${pathSep}${process.env.PATH || ''}`,
+              BCM_GH_DOWNLOAD_TIMEOUT_SECONDS: '2',
+            },
+            timeout: 12000,
+          },
+        );
+        const elapsedMs = Date.now() - started;
+        expect(hangRes.status).not.toBe(0);
+        expect(elapsedMs).toBeLessThan(10000);
+        expect(`${hangRes.stdout || ''}\n${hangRes.stderr || ''}`).toMatch(/timed out|超时/i);
+        expect(
+          fs.existsSync(path.join(hangSetup.repoDir, 'dogfood-runs', 'tmp', 'install-portable.lock')),
+        ).toBe(false);
+      } finally {
+        fs.rmSync(hangBase, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 45000);
 });

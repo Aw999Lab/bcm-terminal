@@ -539,7 +539,7 @@ function Get-RecentCrashEvents {
                     $matched = $false
                     foreach ($cand in $candidates) {
                         if (
-                            $cand -match '(?i)^(?:binance-copy-monitor|BCM Terminal|com\.apple\.WebKit\.WebContent|WebKit\.WebContent|pwsh)(?:[-_.]|$)' -or
+                            $cand -match '(?i)^(?:binance-copy-monitor|BCM Terminal|com\.apple\.WebKit\.WebContent|WebKit\.WebContent)(?:[-_.]|$)' -or
                             ($targetStem -and $cand -match ("(?i)^" + [regex]::Escape($targetStem) + "(?:[-_.]|$)"))
                         ) {
                             $matched = $true

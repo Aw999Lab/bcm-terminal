@@ -998,6 +998,9 @@ sleep 30
       const otherIps = path.join(tmpDiag, 'Spotlight-2026-12-11-120200.ips');
       fs.writeFileSync(otherIps, makeIps('Spotlight', recentTs, 'SIGTERM', '/System/Spotlight'), 'utf8');
 
+      const pwshIps = path.join(tmpDiag, 'pwsh-2026-12-16-120300.ips');
+      fs.writeFileSync(pwshIps, makeIps('pwsh', recentTs, 'SIGABRT', '/opt/homebrew/bin/pwsh'), 'utf8');
+
       const psCmd = `
         $ErrorActionPreference = 'Stop';
         . '${escapePsSingleQuote(scriptPath)}';
@@ -1019,6 +1022,7 @@ sleep 30
       expect(joined).toContain('WebKit.WebContent');
       expect(joined).not.toContain('alice');
       expect(joined).not.toContain('Spotlight');
+      expect(joined).not.toContain('pwsh');
       expect(joined).not.toContain('SIGSEGV');
     } finally {
       fs.rmSync(tmpDiag, { recursive: true, force: true });

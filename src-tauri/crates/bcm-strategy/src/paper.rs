@@ -104,6 +104,7 @@ pub struct PaperLedgerSnapshot {
     pub available_margin_usdt: f64,
     pub daily_anchor_equity_usdt: f64,
     pub circuit_breaker_reason: Option<String>,
+    pub persistent_breaker_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -984,7 +985,7 @@ impl PaperPortfolio {
         }
     }
 
-    fn rollover_day_if_needed(&mut self, day_bucket: i64) {
+    pub fn rollover_day_if_needed(&mut self, day_bucket: i64) {
         if day_bucket > self.last_day_bucket {
             if self.circuit_breaker_reason.is_some()
                 && (!self.open_positions.is_empty()
@@ -1006,15 +1007,22 @@ impl PaperPortfolio {
                 self.last_breaker_day_bucket = None;
             }
             if let Some(saved) = self.paper_saved_ledger.as_mut() {
-                if saved.day_bucket < day_bucket {
+                let saved_persistent = saved.persistent_breaker_lock
+                    || saved
+                        .circuit_breaker_reason
+                        .as_deref()
+                        .is_some_and(Self::is_persistent_system_breaker_reason);
+                if saved.day_bucket < day_bucket && !saved_persistent {
                     saved.circuit_breaker_reason = None;
                 }
             }
-            if self
-                .testnet_saved_ledger
-                .as_ref()
-                .is_some_and(|s| s.day_bucket < day_bucket)
-            {
+            if self.testnet_saved_ledger.as_ref().is_some_and(|s| {
+                let s_persistent = s.persistent_breaker_lock
+                    || s.circuit_breaker_reason
+                        .as_deref()
+                        .is_some_and(Self::is_persistent_system_breaker_reason);
+                s.day_bucket < day_bucket && !s_persistent
+            }) {
                 self.testnet_saved_ledger = None;
             }
             if self.testnet_saved_breaker.as_ref().is_some_and(|(d, reason)| {
@@ -1100,7 +1108,9 @@ impl PaperPortfolio {
                 pre_breaker_msg = Some(reason);
             }
         }
-        if now_ms > 0 {
+        if now_ms > 0
+            && !(cfg.mode == crate::risk::ExecutionMode::BinanceTestnet && pre_breaker_msg.is_some())
+        {
             self.rollover_day_if_needed(now_ms / 86_400_000);
         }
         if pre_breaker_msg.is_some() {
@@ -1243,11 +1253,14 @@ impl PaperPortfolio {
         }
         // If the closed candle itself already belongs to the new day, anchor before applying its close;
         // if the candle is the final bar of the previous day (crossing midnight at close), mark it first.
-        if bar_day > self.last_day_bucket {
+        let is_testnet_mode = cfg.mode == crate::risk::ExecutionMode::BinanceTestnet;
+        if bar_day > self.last_day_bucket && !(is_testnet_mode && pre_breaker_msg.is_some()) {
             self.rollover_day_if_needed(bar_day);
         }
         if pre_breaker_msg.is_some() {
-            self.rollover_day_if_needed(effective_day);
+            if !is_testnet_mode {
+                self.rollover_day_if_needed(effective_day);
+            }
             return pre_breaker_msg;
         }
 
@@ -1309,7 +1322,9 @@ impl PaperPortfolio {
                             }
                         }
                     }
-                    self.rollover_day_if_needed(effective_day);
+                    if !(is_testnet_mode && self.circuit_breaker_reason.is_some()) {
+                        self.rollover_day_if_needed(effective_day);
+                    }
                     return Some(full_msg);
                 }
                 PriceTriggerOutcome::Partial2R(msg) => Some(msg),
@@ -1324,7 +1339,9 @@ impl PaperPortfolio {
         if let Some(reason) = self.circuit_breaker_reason.clone() {
             let closed_any =
                 self.close_all_open_positions_for_breaker(symbol, last_bar.close, &reason, now_ms);
-            self.rollover_day_if_needed(effective_day);
+            if !(is_testnet_mode && closed_any) {
+                self.rollover_day_if_needed(effective_day);
+            }
             if closed_any {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
@@ -1341,7 +1358,9 @@ impl PaperPortfolio {
             self.trigger_circuit_breaker(reason.clone());
             let closed_any =
                 self.close_all_open_positions_for_breaker(symbol, last_bar.close, &reason, now_ms);
-            self.rollover_day_if_needed(effective_day);
+            if !(is_testnet_mode && closed_any) {
+                self.rollover_day_if_needed(effective_day);
+            }
             if closed_any {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
@@ -1909,6 +1928,23 @@ impl PaperPortfolio {
         closed_fill_prices: &HashMap<String, f64>,
         now_ms: i64,
     ) -> (bool, Vec<String>) {
+        self.sync_testnet_account_with_info_and_evidence(
+            balance_info,
+            tn_positions,
+            closed_fill_prices,
+            &HashMap::new(),
+            now_ms,
+        )
+    }
+
+    pub fn sync_testnet_account_with_info_and_evidence(
+        &mut self,
+        balance_info: TestnetBalanceInfo,
+        tn_positions: &[TestnetPosition],
+        closed_fill_prices: &HashMap<String, f64>,
+        partial_2r_evidence: &HashMap<String, Option<f64>>,
+        now_ms: i64,
+    ) -> (bool, Vec<String>) {
         let mut changed = false;
         let mut logs = Vec::new();
         let mut to_close: Vec<(String, f64, bool, &'static str)> = Vec::new();
@@ -1987,6 +2023,41 @@ impl PaperPortfolio {
                 changed = true;
             }
             if tp.qty.is_finite() && tp.qty > 0.0 {
+                let local_qty = pos.qty;
+                if !pos.partial_taken
+                    && local_qty.is_finite()
+                    && local_qty > tp.qty + 1e-9
+                    && tp.qty <= local_qty * 0.75
+                {
+                    if let Some(tn_stop_opt) = partial_2r_evidence.get(&pos.symbol.to_ascii_uppercase()) {
+                        let target_2r = compute_2r_target(
+                            pos.side,
+                            pos.entry_price,
+                            pos.effective_initial_stop(),
+                        );
+                        let mut new_stop = ratchet_breakeven_stop_with_funding(
+                            pos.side,
+                            pos.stop_price,
+                            pos.entry_price,
+                            local_qty,
+                            pos.funding_fee_usdt,
+                            Some(target_2r),
+                        );
+                        if let Some(tn_stop) = tn_stop_opt.filter(|p| p.is_finite() && *p > 0.0) {
+                            new_stop = match pos.side {
+                                PositionSideLabel::Long => new_stop.max(tn_stop),
+                                PositionSideLabel::Short => new_stop.min(tn_stop),
+                            };
+                        }
+                        pos.partial_taken = true;
+                        pos.stop_price = new_stop;
+                        changed = true;
+                        logs.push(format!(
+                            "{} 检测到 Testnet 仓位已减半 ({local_qty} -> {}) 且保本/成交记录已生效，已补标 partial_taken=true 防止重复减半",
+                            pos.symbol, tp.qty
+                        ));
+                    }
+                }
                 pos.qty = tp.qty;
             }
             if tp.entry_price.is_finite() && tp.entry_price > 0.0 {
@@ -2404,6 +2475,104 @@ impl PaperPortfolio {
         };
         self.record_closed_trade(trade);
         self.refresh_all_cross_liq_prices();
+    }
+
+    /// Updates a recently recorded full-close `SimulatedTrade` at `now_ms` with Testnet's
+    /// authoritative weighted fill price (without applying double slippage).
+    pub fn apply_testnet_close_fill(
+        &mut self,
+        symbol: &str,
+        prev_pos: &AutoPosition,
+        exact_exit_price: f64,
+        now_ms: i64,
+    ) {
+        if !exact_exit_price.is_finite() || exact_exit_price <= 0.0 {
+            return;
+        }
+        let Some(trade_idx) = self.closed_trades.iter().position(|t| {
+            t.symbol.eq_ignore_ascii_case(symbol)
+                && t.closed_at_ms == now_ms
+                && t.close_reason != "2R 减半保本"
+        }) else {
+            return;
+        };
+        let prev_exit_price = self.closed_trades[trade_idx].exit_price;
+        let trade_qty = self.closed_trades[trade_idx].qty;
+        if (prev_exit_price - exact_exit_price).abs() <= 1e-9 {
+            return;
+        }
+        let frac = if prev_pos.qty.is_finite() && prev_pos.qty > 1e-12 {
+            (trade_qty / prev_pos.qty).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let entry_fee_share =
+            if prev_pos.entry_fee_usdt.is_finite() && prev_pos.entry_fee_usdt >= 0.0 {
+                prev_pos.entry_fee_usdt * frac
+            } else {
+                0.0
+            };
+        let safe_funding = if prev_pos.funding_fee_usdt.is_finite() {
+            prev_pos.funding_fee_usdt * frac
+        } else {
+            0.0
+        };
+        let old_settlement = compute_trade_settlement_with_funding(
+            prev_pos.side,
+            prev_pos.entry_price,
+            prev_exit_price,
+            trade_qty,
+            entry_fee_share,
+            safe_funding,
+        );
+        let new_settlement = compute_trade_settlement_with_funding(
+            prev_pos.side,
+            prev_pos.entry_price,
+            exact_exit_price,
+            trade_qty,
+            entry_fee_share,
+            safe_funding,
+        );
+        let old_cash = if old_settlement.cash_delta_pnl_usdt.is_finite() {
+            old_settlement.cash_delta_pnl_usdt
+        } else {
+            0.0
+        };
+        let new_cash = if new_settlement.cash_delta_pnl_usdt.is_finite() {
+            new_settlement.cash_delta_pnl_usdt
+        } else {
+            0.0
+        };
+        let cash_diff = new_cash - old_cash;
+        let margin_released = if prev_pos.margin_used_usdt.is_finite() {
+            prev_pos.margin_used_usdt * frac
+        } else {
+            0.0
+        };
+        let roe_basis = compute_roe_margin_basis(
+            prev_pos.entry_price,
+            trade_qty,
+            prev_pos.leverage,
+            margin_released,
+        );
+        let safe_net_pnl = if new_settlement.net_pnl_usdt.is_finite() {
+            new_settlement.net_pnl_usdt
+        } else {
+            0.0
+        };
+        let safe_fee = if new_settlement.total_fee_usdt.is_finite() {
+            new_settlement.total_fee_usdt
+        } else {
+            0.0
+        };
+        let clamped_relief = self.apply_settled_margin_and_unpnl(0.0, cash_diff);
+        let actual_net_pnl = safe_net_pnl + clamped_relief;
+        let trade = &mut self.closed_trades[trade_idx];
+        trade.exit_price = exact_exit_price;
+        trade.fee_usdt = safe_fee;
+        trade.pnl_usdt = actual_net_pnl;
+        trade.pnl_pct = (actual_net_pnl / roe_basis) * 100.0;
+        self.refresh_equity();
     }
 
     pub fn emergency_close_all(&mut self, reason: &str, now_ms: i64) -> usize {
@@ -4906,5 +5075,64 @@ mod tests {
         let m_tp = m_pos.take_profit_price.expect("micro-price Short TP must NOT be cleared to None");
         let m_t2r = compute_2r_target(PositionSideLabel::Short, m_pos.entry_price, m_pos.effective_initial_stop());
         assert!(m_tp > 0.0 && m_tp < m_t2r, "recalibrated micro TP ({m_tp}) must stay positive and < 2R ({m_t2r})");
+    }
+
+    #[test]
+    fn test_issue606_testnet_midnight_breaker_must_not_clear_before_testnet_close_sync() {
+        let day100 = 100_i64;
+        let day100_base = day100 * 86_400_000;
+        let day101_ms = (day100 + 1) * 86_400_000 + 5_000;
+        let mut paper = PaperPortfolio::new(1_000.0, day100_base + 1_000);
+        paper.last_day_bucket = day100;
+        paper.daily_anchor_equity_usdt = 1_000.0;
+        paper.testnet_balance_synced = true;
+        paper.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.1,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 49_000.0,
+            stop_price: 49_000.0,
+            liquidation_price: 40_000.0,
+            leverage: 10,
+            margin_used_usdt: 500.0,
+            unrealized_pnl_usdt: 0.0,
+            opened_at_ms: day100_base + 1_000,
+            opened_bar_open_time_ms: Some(day100_base),
+            ..Default::default()
+        });
+        paper.available_margin_usdt = 500.0;
+        paper.refresh_equity();
+
+        // Build 55 bars ending with day100 23:45 bar dropping -4% equity (triggers daily breaker)
+        let mut bars = Vec::new();
+        for i in 0..55_i64 {
+            let open_ms = day100_base + (40 + i) * 900_000;
+            bars.push(make_bar(open_ms, 50_000.0, 50_100.0, 49_900.0, 50_000.0));
+        }
+        // Final 23:45 bar closes at 49_500 (-50 USDT = -5% equity -> hits -3% daily breaker without hitting 49_000 SL)
+        bars.push(make_bar(
+            day100_base + 95 * 900_000,
+            50_000.0,
+            50_050.0,
+            49_450.0,
+            49_500.0,
+        ));
+        let cfg = StrategyConfig {
+            mode: crate::ExecutionMode::BinanceTestnet,
+            ..Default::default()
+        };
+
+        let msg = paper.step_bar_with_options("BTCUSDT", &bars, &cfg, None, 1.0, day101_ms, true);
+        assert!(msg.is_some(), "expected breaker close message, got None");
+        assert!(
+            paper.open_positions.is_empty(),
+            "memory open_positions should be marked closed for Testnet sync"
+        );
+        assert!(
+            paper.circuit_breaker_reason.is_some(),
+            "BinanceTestnet mode must NOT clear circuit_breaker_reason via rollover_day_if_needed before Testnet HTTP close completes"
+        );
     }
 }

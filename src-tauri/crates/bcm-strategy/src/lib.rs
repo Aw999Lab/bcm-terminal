@@ -14,7 +14,7 @@ pub use ai_filter::{
     MarketMicrostructureContext,
 };
 pub use backtest::{
-    compute_partial_2r_split, run_backtest, run_backtest_with_spec,
+    compute_2r_target, compute_partial_2r_split, run_backtest, run_backtest_with_spec,
     run_backtest_with_spec_and_event, BacktestReport, EquityPoint, SimulatedTrade,
 };
 pub use onchain::{
@@ -40,6 +40,6 @@ pub use strategies::{
     PrecomputedIndicators, SignalAction, StrategySignal,
 };
 pub use testnet::{
-    CloseSymbolsError, TestnetBalanceInfo, TestnetExecutor, TestnetOrderError,
+    CloseSymbolsError, ClosedSymbolFill, TestnetBalanceInfo, TestnetExecutor, TestnetOrderError,
     TestnetOrderReceipt, TestnetOrderRequest, TestnetPosition, BINANCE_FUTURES_TESTNET_URL,
 };
