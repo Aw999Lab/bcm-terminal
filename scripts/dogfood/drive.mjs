@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connectMainPage } from './lib/cdp.mjs';
-import { readJsonSafe, writeFileAtomic } from '../lib/atomic-fs.mjs';
+import { readJsonSafe, screenshotAtomic, writeFileAtomic } from '../lib/atomic-fs.mjs';
 import { parseCliArgs } from '../lib/cli-args.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -215,7 +215,7 @@ try {
     const dayDir = path.join(AI_USER_DIR, day);
     fs.mkdirSync(dayDir, { recursive: true });
     const absPath = path.join(dayDir, `${time}-${rawLabel}.png`);
-    await page.screenshot({ path: absPath, fullPage: false, timeout: 10000 });
+    await screenshotAtomic(page, absPath, { fullPage: false, timeout: 10000 });
     const relPath = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
     console.log(JSON.stringify({ ok: true, path: relPath }));
   } else if (cmd === 'viewport') {

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { isCliEntrypoint } from './lib/cli-args.mjs';
 
 export function resolveLockedPackageVersion(repoRoot, pkgName) {
   const lockPath = path.join(repoRoot, 'package-lock.json');
@@ -14,7 +14,7 @@ export function resolveLockedPackageVersion(repoRoot, pkgName) {
   return version;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]))) {
   const repoRoot = process.cwd();
   const cliVer = resolveLockedPackageVersion(repoRoot, '@tauri-apps/cli');
   const installArgs = [

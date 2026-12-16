@@ -1,4 +1,6 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -251,5 +253,174 @@ describe('ui-parity runner isolation and error classification (#316)', () => {
     expect(memePage).toBeDefined();
     expect(memePage.oursTabs.desktop).toBe('AI 策略');
     expect(memePage.oursSubTab).toBe('链上 P 小将 · 枯坐抓金狗');
+  });
+
+  it('does not create outDir before arg/target validation succeeds (#622)', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-uiparity-out-'));
+    const outDir = path.join(tmpBase, 'nested-run-dir');
+    try {
+      const res = spawnSync(
+        process.execPath,
+        [RUN_MJS_PATH, '--pages', 'futures', '--viewport', 'nonexistent', '--out', outDir],
+        { encoding: 'utf8' },
+      );
+      expect(res.status).not.toBe(0);
+      expect(fs.existsSync(outDir)).toBe(false);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans up partial outDir without report.json, writes screenshots atomically, and isolates dist snapshots under lock (#622)', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-uiparity-helpers-'));
+    try {
+      // 1. cleanupIncompleteOutDir removes partial new dir without report.json, preserves completed dir & pre-existing files
+      const partialDir = path.join(tmpBase, 'partial');
+      fs.mkdirSync(partialDir, { recursive: true });
+      fs.writeFileSync(path.join(partialDir, 'ours-futures-desktop.png'), 'partial');
+      expect(uiParity.cleanupIncompleteOutDir(partialDir, { existedBefore: false })).toEqual({ cleaned: true });
+      expect(fs.existsSync(partialDir)).toBe(false);
+
+      const completedDir = path.join(tmpBase, 'completed');
+      fs.mkdirSync(completedDir, { recursive: true });
+      fs.writeFileSync(path.join(completedDir, 'report.json'), '{}');
+      expect(uiParity.cleanupIncompleteOutDir(completedDir, { existedBefore: false })).toEqual({ cleaned: false });
+      expect(fs.existsSync(completedDir)).toBe(true);
+
+      const existingDir = path.join(tmpBase, 'existing');
+      fs.mkdirSync(existingDir, { recursive: true });
+      const keepFile = path.join(existingDir, 'keep.txt');
+      const createdShot = path.join(existingDir, 'ours.png');
+      fs.writeFileSync(keepFile, 'keep');
+      fs.writeFileSync(createdShot, 'shot');
+      uiParity.cleanupIncompleteOutDir(existingDir, { existedBefore: true, createdFiles: [createdShot] });
+      expect(fs.existsSync(keepFile)).toBe(true);
+      expect(fs.existsSync(createdShot)).toBe(false);
+
+      // 2. screenshotAtomic writes via buffer + atomic rename without leaving .tmp files
+      const shotPath = path.join(tmpBase, 'shots', 'test.png');
+      await uiParity.screenshotAtomic(
+        { screenshot: async () => Buffer.from('PNG_BYTES') },
+        shotPath,
+        { fullPage: false },
+      );
+      expect(fs.readFileSync(shotPath, 'utf8')).toBe('PNG_BYTES');
+      expect(fs.readdirSync(path.dirname(shotPath))).toEqual(['test.png']);
+
+      const failedShotPath = path.join(tmpBase, 'shots', 'failed.png');
+      await expect(
+        uiParity.screenshotAtomic(
+          {
+            screenshot: async () => {
+              throw new Error('browser crashed');
+            },
+          },
+          failedShotPath,
+        ),
+      ).rejects.toThrow('browser crashed');
+      expect(fs.existsSync(failedShotPath)).toBe(false);
+      expect(fs.readdirSync(path.dirname(failedShotPath))).toEqual(['test.png']);
+
+      // 3. withDistBuildLock serializes concurrent runs & recovers stale dead-PID locks
+      const fakeRepo = path.join(tmpBase, 'repo');
+      const lockRoot = path.join(tmpBase, 'locks');
+      fs.mkdirSync(path.join(fakeRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(fakeRepo, 'src', 'App.tsx'), 'export const App = () => null;');
+      const events = [];
+      await Promise.all([
+        uiParity.withDistBuildLock(
+          fakeRepo,
+          async () => {
+            events.push('enter-1');
+            await new Promise((r) => setTimeout(r, 40));
+            events.push('exit-1');
+          },
+          { lockRoot, pollMs: 10 },
+        ),
+        uiParity.withDistBuildLock(
+          fakeRepo,
+          async () => {
+            events.push('enter-2');
+            events.push('exit-2');
+          },
+          { lockRoot, pollMs: 10 },
+        ),
+      ]);
+      expect(events).toEqual(['enter-1', 'exit-1', 'enter-2', 'exit-2']);
+
+      // 4. prepareIsolatedDistSnapshot isolates preview dist from concurrent mutations/deletes
+      const snapshotParent = path.join(tmpBase, 'snapshots');
+      fs.mkdirSync(snapshotParent, { recursive: true });
+      let buildCalls = 0;
+      const snap = await uiParity.prepareIsolatedDistSnapshot(fakeRepo, {
+        lockOptions: { lockRoot, pollMs: 10 },
+        snapshotParent,
+        runBuild: () => {
+          buildCalls += 1;
+          fs.mkdirSync(path.join(fakeRepo, 'dist', 'assets'), { recursive: true });
+          fs.writeFileSync(
+            path.join(fakeRepo, 'dist', 'index.html'),
+            '<html><script src="/assets/index-abc.js"></script></html>',
+          );
+          fs.writeFileSync(path.join(fakeRepo, 'dist', 'assets', 'index-abc.js'), 'console.log(1);');
+        },
+      });
+      expect(buildCalls).toBe(1);
+      expect(uiParity.verifyDistSnapshot(snap)).toEqual({ ok: true, missing: [] });
+      expect(uiParity.buildPreviewArgs(4179, snap)).toContain('--outDir');
+      expect(uiParity.buildPreviewArgs(4179, snap)).toContain(snap);
+
+      // Simulate concurrent vite build wiping repo/dist
+      fs.rmSync(path.join(fakeRepo, 'dist'), { recursive: true, force: true });
+      expect(uiParity.verifyDistSnapshot(snap)).toEqual({ ok: true, missing: [] });
+      expect(fs.existsSync(path.join(snap, 'assets', 'index-abc.js'))).toBe(true);
+
+      // Missing referenced asset is detected by verifyDistSnapshot
+      fs.rmSync(path.join(snap, 'assets', 'index-abc.js'));
+      expect(uiParity.verifyDistSnapshot(snap)).toEqual({
+        ok: false,
+        missing: ['assets/index-abc.js'],
+      });
+
+      // 5. Stale-lock owner does not delete a newly reclaimed active lock in finally
+      const lockOwnerRepo = path.join(tmpBase, 'lock-owner-repo');
+      fs.mkdirSync(lockOwnerRepo, { recursive: true });
+      let secondEntered = false;
+      let secondLockStillPresentAfterFirstExit = false;
+      let releaseSecond;
+      const secondGate = new Promise((resolve) => {
+        releaseSecond = resolve;
+      });
+      const firstRun = uiParity.withDistBuildLock(
+        lockOwnerRepo,
+        async () => {
+          while (!secondEntered) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        },
+        { lockRoot, pollMs: 10, staleMs: 15 },
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      const secondRun = uiParity.withDistBuildLock(
+        lockOwnerRepo,
+        async () => {
+          secondEntered = true;
+          await firstRun;
+          const hash = (await import('node:crypto'))
+            .createHash('sha256')
+            .update(process.platform === 'win32' ? path.resolve(lockOwnerRepo).toLowerCase() : path.resolve(lockOwnerRepo))
+            .digest('hex')
+            .slice(0, 12);
+          secondLockStillPresentAfterFirstExit = fs.existsSync(path.join(lockRoot, `bcm-dist-lock-${hash}`, 'owner.json'));
+          releaseSecond();
+        },
+        { lockRoot, pollMs: 10, staleMs: 15 },
+      );
+      await secondGate;
+      await secondRun;
+      expect(secondLockStillPresentAfterFirstExit).toBe(true);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

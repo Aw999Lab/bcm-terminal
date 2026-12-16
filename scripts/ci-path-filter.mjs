@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import { parseCliArgs } from './lib/cli-args.mjs';
+import path from 'node:path';
+import { isCliEntrypoint, parseCliArgs } from './lib/cli-args.mjs';
 
 const RUST_OR_INFRA_PATTERNS = [
   /^src-tauri\//,
@@ -141,7 +141,7 @@ export function readChangedFilesFromGit({ base, head, eventName = '' }) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]))) {
   const { values: args } = parseCliArgs(process.argv.slice(2));
   const eventName = args.event || process.env.GITHUB_EVENT_NAME || '';
   const files = args['files-file']

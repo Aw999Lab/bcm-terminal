@@ -86,12 +86,10 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     const genManifestIdx = releaseYml.indexOf('scripts/generate-updater-manifest.mjs');
     expect(genNotesIdx).toBeGreaterThan(-1);
     expect(genManifestIdx).toBeGreaterThan(genNotesIdx);
-    expect(releaseYml).toContain('body_path: release-notes.md');
+    expect(releaseYml).toContain('--notes-file release-notes.md');
     expect(releaseYml).toContain('fetch-depth: 0');
-    expect(releaseYml).toContain('tag_name:');
-    expect(releaseYml).toMatch(
-      /uses:\s*softprops\/action-gh-release@[0-9a-f]{40}[\s\S]*?release-assets\/SHA256SUMS\n\s+release-assets\/latest\.json\b/,
-    );
+    expect(releaseYml).toContain('node scripts/publish-release.mjs');
+    expect(releaseYml).toContain('--assets-dir release-assets');
     expect(releaseYml).toMatch(
       /publish-release:\n[\s\S]*?\n\s+permissions:\n\s+contents:\s*write\n\s+issues:\s*write\b/,
     );
@@ -1054,5 +1052,15 @@ describe('Tauri CSP & NSIS installer-hooks security hardening (#543)', () => {
     expect(ciYml).toMatch(/verify-windows-scripts:[\s\S]*?npm ci\s*\r?\n\s*if \(\$LASTEXITCODE -ne 0\)/);
     expect(ciYml).toContain('Remove-Item -Force');
     expect((ciYml.match(/find src-tauri\/crates -path '\*\/bindings\/\*\.ts' -type f -delete/g) || [])).toHaveLength(2);
+  });
+
+  it('publishes GitHub releases via scripts/publish-release.mjs with retry, diagnostics, and GH_RELEASE_TOKEN fallback (#623)', () => {
+    const releaseYml = fs
+      .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .replace(/\r\n/g, '\n');
+
+    expect(releaseYml).toContain('node scripts/publish-release.mjs');
+    expect(releaseYml).toContain('GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}');
+    expect(releaseYml).not.toMatch(/uses:\s*softprops\/action-gh-release/);
   });
 });

@@ -658,17 +658,28 @@ jobs:
           fi
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          prerelease: ${{ github.event_name == 'workflow_dispatch' }}
-          body_path: release-notes.md
-          generate_release_notes: false
-          files: |
-            release-assets/BinanceCopyMonitor-v2-*
-            release-assets/SHA256SUMS
-            release-assets/latest.json
+        env:
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          else
+            EXTRA_ARGS+=(--verify-tag)
+          fi
+          node scripts/publish-release.mjs \
+            --tag "$RESOLVED_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --notes-file release-notes.md \
+            --assets-dir release-assets \
+            "${EXTRA_ARGS[@]}"
 
       - name: Close Shipped Issues for Stable Release
         if: success() && steps.meta.outputs.tag != '' && github.event_name != 'workflow_dispatch'

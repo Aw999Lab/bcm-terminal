@@ -1,3 +1,38 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+/**
+ * Determine whether the current ES module is being executed as the CLI entrypoint,
+ * resolving relative paths and symlinks cleanly across platforms.
+ * @param {string} metaUrl
+ * @param {string} [argv1]
+ * @returns {boolean}
+ */
+export function isCliEntrypoint(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const normalizeHref = (p) => {
+    const href = pathToFileURL(p).href;
+    return process.platform === 'win32'
+      ? href.replace(/^file:\/\/\/([a-z]):\//i, (_, d) => `file:///${d.toUpperCase()}:/`)
+      : href;
+  };
+  const normMeta =
+    process.platform === 'win32'
+      ? metaUrl.replace(/^file:\/\/\/([a-z]):\//i, (_, d) => `file:///${d.toUpperCase()}:/`)
+      : metaUrl;
+  const resolved = path.resolve(argv1);
+  if (normMeta === normalizeHref(resolved)) return true;
+  try {
+    const real = typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native(resolved)
+      : fs.realpathSync(resolved);
+    return normMeta === normalizeHref(real);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Parse CLI arguments supporting `--key value`, `--key=value`, boolean `--flag`, and `--` positional separator.
  * @param {string[]} argv

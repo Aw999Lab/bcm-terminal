@@ -1,12 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { redactHomePaths } from './dogfood/lib/redact.mjs';
 import { findPreviousTag } from './generate-release-notes.mjs';
 import { DEFAULT_REPO, normalizeTagAndVersion } from './generate-updater-manifest.mjs';
 import { writeFileAtomic } from './lib/atomic-fs.mjs';
-import { parseCliArgs } from './lib/cli-args.mjs';
+import { isCliEntrypoint, parseCliArgs } from './lib/cli-args.mjs';
 
 const ISSUE_REF_RE = /(?:^|[^\w&])#([1-9]\d*)(?![0-9a-fA-F])/g;
 const TRAILING_PR_SUFFIX_RE = /\s*\(\s*#([1-9]\d*)\s*\)\s*$/;
@@ -493,7 +492,7 @@ export function formatPendingIssuesMarkdown({
   return `${lines.join('\n')}\n`;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]))) {
   const { values: args } = parseCliArgs(process.argv.slice(2), {
     flags: ['query-gh', 'allow-head-fallback', 'close-shipped', 'dry-run'],
   });

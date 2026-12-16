@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { collectInvariantViolations } from './check-invariants.mjs';
+import { collectInvariantViolations, computePngMeanLuminance } from './check-invariants.mjs';
 
 function makeTmpRepo(files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-invariants-'));
@@ -51,6 +51,68 @@ function makeSolidPng(r, g, b) {
     chunk('IDAT', idat),
     chunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+function makeIndexedPng(paletteRgb, pixelIndices, { width = 2, height = 2, bitDepth = 8 } = {}) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = bitDepth;
+  ihdr[9] = 3; // indexed color
+
+  const plte = Buffer.alloc(paletteRgb.length * 3);
+  for (let i = 0; i < paletteRgb.length; i++) {
+    plte[i * 3] = paletteRgb[i][0];
+    plte[i * 3 + 1] = paletteRgb[i][1];
+    plte[i * 3 + 2] = paletteRgb[i][2];
+  }
+
+  const samplesPerByte = Math.floor(8 / bitDepth);
+  const stride = Math.ceil((width * bitDepth) / 8);
+  const raw = Buffer.alloc(height * (1 + stride));
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (1 + stride);
+    raw[rowOff] = 0; // filter None
+    for (let x = 0; x < width; x++) {
+      const idxVal = pixelIndices[y * width + x] ?? 0;
+      if (bitDepth === 8) {
+        raw[rowOff + 1 + x] = idxVal & 0xff;
+      } else {
+        const byteIdx = Math.floor(x / samplesPerByte);
+        const shift = 8 - bitDepth * (1 + (x % samplesPerByte));
+        raw[rowOff + 1 + byteIdx] |= (idxVal & ((1 << bitDepth) - 1)) << shift;
+      }
+    }
+  }
+  const idat = zlib.deflateSync(raw);
+  const chunks = [
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+  ];
+  if (paletteRgb.length > 0) {
+    chunks.push(chunk('PLTE', plte));
+  }
+  chunks.push(chunk('IDAT', idat), chunk('IEND', Buffer.alloc(0)));
+  return Buffer.concat(chunks);
 }
 
 describe('scripts/check-invariants.mjs', () => {
@@ -547,6 +609,91 @@ describe('scripts/check-invariants.mjs', () => {
       expect(readmeThemeViolations.length).toBeGreaterThanOrEqual(1);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('decodes colorType=3 indexed PNG PLTE palette luminance accurately instead of reading palette indices as grayscale (#622)', () => {
+    // Palette: index 0 is bright white [250, 250, 250], index 200 is dark [20, 22, 28].
+    // Without PLTE decoding, index 200 is treated as luminance 200 (light) and index 0 as luminance 0 (dark).
+    const palette = Array.from({ length: 201 }, () => [0, 0, 0]);
+    palette[0] = [250, 250, 250];
+    palette[200] = [20, 22, 28];
+
+    const rootAllDark = makeTmpRepo({
+      'README.md': [
+        '![dark1](docs/screenshots/dark-rgb.png)',
+        '![dark2](docs/screenshots/dark-indexed.png)',
+      ].join('\n'),
+      'docs/subsystems/README.md': '| **Core** | `bcm-core` | ok |\n',
+    });
+    fs.mkdirSync(path.join(rootAllDark, 'docs', 'screenshots'), { recursive: true });
+    fs.writeFileSync(path.join(rootAllDark, 'docs', 'screenshots', 'dark-rgb.png'), makeSolidPng(24, 26, 32));
+    fs.writeFileSync(
+      path.join(rootAllDark, 'docs', 'screenshots', 'dark-indexed.png'),
+      makeIndexedPng(palette, [200, 200, 200, 200]),
+    );
+    try {
+      const violations = collectInvariantViolations(rootAllDark);
+      expect(violations.filter((v) => v.rule === 'readme-screenshot-theme-consistency')).toEqual([]);
+    } finally {
+      fs.rmSync(rootAllDark, { recursive: true, force: true });
+    }
+
+    const rootMixed = makeTmpRepo({
+      'README.md': [
+        '![dark](docs/screenshots/dark-rgb.png)',
+        '![light](docs/screenshots/light-indexed.png)',
+      ].join('\n'),
+      'docs/subsystems/README.md': '| **Core** | `bcm-core` | ok |\n',
+    });
+    fs.mkdirSync(path.join(rootMixed, 'docs', 'screenshots'), { recursive: true });
+    fs.writeFileSync(path.join(rootMixed, 'docs', 'screenshots', 'dark-rgb.png'), makeSolidPng(24, 26, 32));
+    fs.writeFileSync(
+      path.join(rootMixed, 'docs', 'screenshots', 'light-indexed.png'),
+      makeIndexedPng(palette, [0, 0, 0, 0]),
+    );
+    try {
+      const violations = collectInvariantViolations(rootMixed);
+      expect(violations.filter((v) => v.rule === 'readme-screenshot-theme-consistency')).toHaveLength(1);
+    } finally {
+      fs.rmSync(rootMixed, { recursive: true, force: true });
+    }
+  });
+
+  it('computes computePngMeanLuminance directly for 1-bit/4-bit/8-bit indexed PNGs and rejects missing/corrupt PLTE (#622)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-png-lum-'));
+    try {
+      const palette = [
+        [240, 240, 240], // index 0: light
+        [18, 20, 24], // index 1: dark
+        [255, 0, 0], // index 2: red
+      ];
+
+      const p8 = path.join(tmpDir, 'idx8.png');
+      fs.writeFileSync(p8, makeIndexedPng(palette, [1, 1, 1, 1], { width: 2, height: 2, bitDepth: 8 }));
+      const lum8 = computePngMeanLuminance(p8);
+      expect(lum8).not.toBeNull();
+      expect(lum8).toBeCloseTo(0.299 * 18 + 0.587 * 20 + 0.114 * 24, 2);
+
+      const p4 = path.join(tmpDir, 'idx4.png');
+      fs.writeFileSync(p4, makeIndexedPng(palette, [0, 0, 0, 0], { width: 2, height: 2, bitDepth: 4 }));
+      const lum4 = computePngMeanLuminance(p4);
+      expect(lum4).toBeCloseTo(240, 2);
+
+      const p1 = path.join(tmpDir, 'idx1.png');
+      fs.writeFileSync(p1, makeIndexedPng(palette.slice(0, 2), [1, 0, 1, 0], { width: 2, height: 2, bitDepth: 1 }));
+      const lum1 = computePngMeanLuminance(p1);
+      expect(lum1).toBeCloseTo((240 + (0.299 * 18 + 0.587 * 20 + 0.114 * 24)) / 2, 2);
+
+      const pNoPlte = path.join(tmpDir, 'no-plte.png');
+      fs.writeFileSync(pNoPlte, makeIndexedPng([], [0, 0, 0, 0], { width: 2, height: 2, bitDepth: 8 }));
+      expect(computePngMeanLuminance(pNoPlte)).toBeNull();
+
+      const pOob = path.join(tmpDir, 'oob-idx.png');
+      fs.writeFileSync(pOob, makeIndexedPng(palette, [9, 9, 9, 9], { width: 2, height: 2, bitDepth: 8 }));
+      expect(computePngMeanLuminance(pOob)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

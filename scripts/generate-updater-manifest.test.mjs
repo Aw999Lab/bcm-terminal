@@ -114,4 +114,37 @@ describe('generate-updater-manifest', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('executes CLI entrypoint when invoked via relative path or symlink (#622)', () => {
+    const repoRoot = path.resolve(SCRIPTS_DIR, '..');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-updater-entry-'));
+    try {
+      const assetDir = path.join(tmpDir, 'assets');
+      fs.mkdirSync(assetDir, { recursive: true });
+      fs.writeFileSync(path.join(assetDir, 'BinanceCopyMonitor-v2-windows-amd64-setup.exe'), 'exe-bin');
+      fs.writeFileSync(path.join(assetDir, 'BinanceCopyMonitor-v2-windows-amd64-setup.exe.sig'), 'sig-win-x64\n');
+
+      const outRel = path.join(tmpDir, 'latest-rel.json');
+      execFileSync(
+        process.execPath,
+        ['./scripts/generate-updater-manifest.mjs', '--dir', assetDir, '--tag', 'v0.5.37', '--out', outRel],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      expect(JSON.parse(fs.readFileSync(outRel, 'utf8')).version).toBe('0.5.37');
+
+      if (process.platform !== 'win32') {
+        const linkPath = path.join(tmpDir, 'generate-updater-manifest-link.mjs');
+        fs.symlinkSync(path.join(SCRIPTS_DIR, 'generate-updater-manifest.mjs'), linkPath);
+        const outLink = path.join(tmpDir, 'latest-link.json');
+        execFileSync(
+          process.execPath,
+          [linkPath, '--dir', assetDir, '--tag', 'v0.5.37', '--out', outLink],
+          { cwd: repoRoot, encoding: 'utf8' },
+        );
+        expect(JSON.parse(fs.readFileSync(outLink, 'utf8')).version).toBe('0.5.37');
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
