@@ -222,10 +222,16 @@ try {
     }
     try {
         Write-Host "==> Launching $ExePath (sandbox=$Sandbox) with CDP port $Port (observing ${Seconds}s)..." -ForegroundColor Cyan
-        $proc = Start-Process -FilePath $ExePath `
-            -RedirectStandardOutput $stdoutFile `
-            -RedirectStandardError $stderrFile `
-            -PassThru
+        $launchStart = @{
+            FilePath = $ExePath
+            RedirectStandardOutput = $stdoutFile
+            RedirectStandardError = $stderrFile
+            PassThru = $true
+        }
+        if (-not (Test-IsWindowsHost)) {
+            $launchStart["RedirectStandardInput"] = "/dev/null"
+        }
+        $proc = Start-Process @launchStart
         if ($Sandbox -and -not $StopAfterSmoke -and $proc) {
             Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath -StdoutLog $stdoutFile -StderrLog $stderrFile
         }

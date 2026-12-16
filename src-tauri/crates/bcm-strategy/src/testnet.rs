@@ -191,6 +191,33 @@ pub enum TestnetOrderError {
         stop_error: String,
         close_error: String,
     },
+    PartialReduceIncomplete {
+        last_order_id: i64,
+        executed_qty: String,
+        avg_price: Option<String>,
+        cause: String,
+    },
+}
+
+impl TestnetOrderError {
+    pub fn partial_reduce_fill(&self) -> Option<(f64, f64)> {
+        if let Self::PartialReduceIncomplete {
+            executed_qty,
+            avg_price,
+            ..
+        } = self
+        {
+            let qty = executed_qty.parse::<f64>().ok().filter(|q| q.is_finite() && *q > 0.0)?;
+            let px = avg_price
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(0.0);
+            Some((qty, px))
+        } else {
+            None
+        }
+    }
 }
 
 impl fmt::Display for TestnetOrderError {
@@ -220,6 +247,21 @@ impl fmt::Display for TestnetOrderError {
                 f,
                 "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error}) 且补偿平仓失败 ({close_error})，请立即人工检查裸奔持仓（开仓单号 {entry_order_id}）"
             ),
+            Self::PartialReduceIncomplete {
+                executed_qty,
+                avg_price,
+                cause,
+                ..
+            } => {
+                let px_label = avg_price
+                    .as_deref()
+                    .map(|p| format!("，均价 {p}"))
+                    .unwrap_or_default();
+                write!(
+                    f,
+                    "Testnet 分片减仓部分成交后中断（已成交 qty={executed_qty}{px_label}）: {cause}"
+                )
+            }
         }
     }
 }
@@ -789,11 +831,15 @@ impl TestnetExecutor {
         }
     }
 
-    async fn fetch_is_hedge_mode(&self, api_key: &str, api_secret: &str) -> bool {
+    async fn fetch_is_hedge_mode(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<bool, TestnetOrderError> {
         let mode_slot = shared_position_mode(&self.base_url, api_key);
         match mode_slot.load(Ordering::Acquire) {
-            1 => return false,
-            2 => return true,
+            1 => return Ok(false),
+            2 => return Ok(true),
             _ => {}
         }
         match self
@@ -812,9 +858,11 @@ impl TestnetExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 mode_slot.store(if is_hedge { 2 } else { 1 }, Ordering::Release);
-                is_hedge
+                Ok(is_hedge)
             }
-            Err(_) => false,
+            Err(err) => Err(TestnetOrderError::EntryRejected(format!(
+                "查询 Testnet 持仓模式 (/fapi/v1/positionSide/dual) 失败: {err}"
+            ))),
         }
     }
 
@@ -1139,7 +1187,7 @@ impl TestnetExecutor {
         slice_qty: f64,
         client_order_id: &str,
     ) -> Result<(i64, f64, f64), TestnetOrderError> {
-        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
+        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await?;
         let safe_cid = sanitize_client_order_id(client_order_id);
         let mut params = vec![
             ("symbol", prep.sym_upper.clone()),
@@ -1266,6 +1314,73 @@ impl TestnetExecutor {
         Ok((entry_order_id, executed_qty, avg_price))
     }
 
+    async fn cancel_symbol_open_orders_for_side(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbol: &str,
+        side: Option<PositionSideLabel>,
+        is_hedge: bool,
+    ) -> Result<(), String> {
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        if sym_upper.is_empty() {
+            return Ok(());
+        }
+        let Some(target_side) = side.filter(|_| is_hedge) else {
+            self.signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/allOpenOrders",
+                &[("symbol", sym_upper)],
+                api_key,
+                api_secret,
+            )
+            .await?;
+            return Ok(());
+        };
+        let expected_pos_side = match target_side {
+            PositionSideLabel::Long => "LONG",
+            PositionSideLabel::Short => "SHORT",
+        };
+        let open_val = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/openOrders",
+                &[("symbol", sym_upper.clone())],
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let rows = open_val
+            .as_array()
+            .ok_or_else(|| "Testnet /fapi/v1/openOrders 返回非数组".to_string())?;
+        for row in rows {
+            let pos_side = row
+                .get("positionSide")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if !pos_side.is_empty() && pos_side != "BOTH" && pos_side != expected_pos_side {
+                continue;
+            }
+            let Some(order_id) = row.get("orderId").and_then(|v| v.as_i64()).filter(|&id| id > 0) else {
+                continue;
+            };
+            self.signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/order",
+                &[
+                    ("symbol", sym_upper.clone()),
+                    ("orderId", order_id.to_string()),
+                ],
+                api_key,
+                api_secret,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn replace_symbol_stop_or_compensate(
         &self,
         api_key: &str,
@@ -1274,19 +1389,23 @@ impl TestnetExecutor {
         entry_order_id: i64,
         fallback_close_qty: f64,
     ) -> Result<(i64, Option<i64>, Option<String>), TestnetOrderError> {
-        let cancel_res = self
-            .signed_request(
-                reqwest::Method::DELETE,
-                "/fapi/v1/allOpenOrders",
-                &[("symbol", prep.sym_upper.clone())],
-                api_key,
-                api_secret,
-            )
-            .await;
+        let cancel_res = match self.fetch_is_hedge_mode(api_key, api_secret).await {
+            Ok(is_hedge) => self
+                .cancel_symbol_open_orders_for_side(
+                    api_key,
+                    api_secret,
+                    &prep.sym_upper,
+                    Some(prep.side),
+                    is_hedge,
+                )
+                .await
+                .map_err(|e| format!("撤销旧止损挂单失败: {e}")),
+            Err(err) => Err(err.to_string()),
+        };
 
         let stop_res = match cancel_res {
             Ok(_) => self.submit_protective_stop(api_key, api_secret, prep).await,
-            Err(cancel_err) => Err(format!("撤销旧止损挂单失败: {cancel_err}")),
+            Err(cancel_err) => Err(cancel_err),
         };
 
         match stop_res {
@@ -1303,21 +1422,29 @@ impl TestnetExecutor {
                 } else {
                     specs.insert(prep.sym_upper.clone(), prep.spec.clone());
                 }
+                let target = [(prep.sym_upper.clone(), Some(prep.side))];
                 match self
-                    .close_symbols(
+                    .close_positions_with_fills_internal(
                         api_key,
                         api_secret,
-                        std::slice::from_ref(&prep.sym_upper),
+                        Some(&target),
+                        &[],
                         &specs,
+                        "平仓",
                     )
                     .await
                 {
-                    Ok(actions) if !actions.is_empty() => {
+                    Ok((actions, fills)) if !actions.is_empty() => {
+                        let first_fill = fills.first();
+                        let close_order_id = first_fill.and_then(|f| f.last_order_id);
+                        let close_avg_price = first_fill
+                            .filter(|f| f.avg_price.is_finite() && f.avg_price > 0.0)
+                            .map(|f| f.avg_price.to_string());
                         Err(TestnetOrderError::StopRejectedCompensated {
                             entry_order_id,
                             stop_error,
-                            close_order_id: None,
-                            close_avg_price: None,
+                            close_order_id,
+                            close_avg_price,
                         })
                     }
                     Ok(_) => Err(self
@@ -1337,7 +1464,7 @@ impl TestnetExecutor {
                             prep,
                             entry_order_id,
                             fallback_close_qty,
-                            format!("{stop_error}; close_symbols: {close_err}"),
+                            format!("{stop_error}; close_symbols: {}", close_err.message),
                         )
                         .await),
                 }
@@ -1351,7 +1478,10 @@ impl TestnetExecutor {
         api_secret: &str,
         prep: &PreparedOrderParams<'_>,
     ) -> Result<i64, String> {
-        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
+        let is_hedge = self
+            .fetch_is_hedge_mode(api_key, api_secret)
+            .await
+            .map_err(|e| e.to_string())?;
         let stop_cid = derive_child_client_order_id(&prep.client_order_id, "sl");
         let mut params = vec![
             ("symbol", prep.sym_upper.clone()),
@@ -1429,7 +1559,10 @@ impl TestnetExecutor {
         let Some(ref tp_str) = prep.tp_price_str else {
             return Err("未配置止盈触发价".into());
         };
-        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
+        let is_hedge = self
+            .fetch_is_hedge_mode(api_key, api_secret)
+            .await
+            .map_err(|e| e.to_string())?;
         let tp_cid = derive_child_client_order_id(&prep.client_order_id, "tp");
         let mut params = vec![
             ("symbol", prep.sym_upper.clone()),
@@ -1486,7 +1619,16 @@ impl TestnetExecutor {
         close_qty: f64,
         stop_error: String,
     ) -> TestnetOrderError {
-        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
+        let is_hedge = match self.fetch_is_hedge_mode(api_key, api_secret).await {
+            Ok(v) => v,
+            Err(err) => {
+                return TestnetOrderError::StopRejectedCompensationFailed {
+                    entry_order_id,
+                    stop_error,
+                    close_error: err.to_string(),
+                };
+            }
+        };
         let chunks = split_market_close_chunks(close_qty, prep.authoritative_spec);
         let multi = chunks.len() > 1;
         let mut last_close_order_id: Option<i64> = None;
@@ -1593,24 +1735,27 @@ impl TestnetExecutor {
 
         // Clear any lingering closePosition=true STOP_MARKET/TAKE_PROFIT_MARKET orders from a prior
         // external close so Binance does not reject new protective stops with -4130.
-        let pre_clear_err = match self
-            .signed_request(
-                reqwest::Method::DELETE,
-                "/fapi/v1/allOpenOrders",
-                &[("symbol", prep.sym_upper.clone())],
-                api_key,
-                api_secret,
-            )
-            .await
-        {
-            Ok(_) => None,
-            Err(clear_err) => {
-                eprintln!(
-                    "[bcm-strategy] testnet pre-stop allOpenOrders cleanup failed (symbol={}): {clear_err}",
-                    prep.sym_upper
-                );
-                Some(clear_err)
-            }
+        let pre_clear_err = match self.fetch_is_hedge_mode(api_key, api_secret).await {
+            Ok(is_hedge) => match self
+                .cancel_symbol_open_orders_for_side(
+                    api_key,
+                    api_secret,
+                    &prep.sym_upper,
+                    Some(prep.side),
+                    is_hedge,
+                )
+                .await
+            {
+                Ok(_) => None,
+                Err(clear_err) => {
+                    eprintln!(
+                        "[bcm-strategy] testnet pre-stop openOrders cleanup failed (symbol={}): {clear_err}",
+                        prep.sym_upper
+                    );
+                    Some(clear_err)
+                }
+            },
+            Err(err) => Some(err.to_string()),
         };
 
         let stop_order_id = match self.submit_protective_stop(api_key, api_secret, &prep).await {
@@ -1713,7 +1858,7 @@ impl TestnetExecutor {
             let mut total_notional = 0.0_f64;
             for (cidx, (slice_qty, slice_qty_str)) in chunks.into_iter().enumerate() {
                 let cid = derive_child_client_order_id(req.client_order_id, &format!("r{cidx}"));
-                let (oid, eqty, apx) = self
+                let slice_res = self
                     .submit_market_order_slice(
                         api_key,
                         api_secret,
@@ -1723,7 +1868,23 @@ impl TestnetExecutor {
                         slice_qty,
                         &cid,
                     )
-                    .await?;
+                    .await;
+                let (oid, eqty, apx) = match slice_res {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if total_qty > 0.0 {
+                            let avg_price = (total_notional > 0.0)
+                                .then(|| (total_notional / total_qty).to_string());
+                            return Err(TestnetOrderError::PartialReduceIncomplete {
+                                last_order_id: last_id,
+                                executed_qty: total_qty.to_string(),
+                                avg_price,
+                                cause: err.to_string(),
+                            });
+                        }
+                        return Err(err);
+                    }
+                };
                 if oid > 0 {
                     last_id = oid;
                 }
@@ -1841,6 +2002,88 @@ impl TestnetExecutor {
         Ok(cancelled)
     }
 
+    /// Queries `/fapi/v1/openOrders` for an active protective `STOP_MARKET` order on `symbol`
+    /// matching `side` (or `BOTH`/empty) and returns its trigger `stopPrice`.
+    pub async fn fetch_protective_stop_price(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbol: &str,
+        side: PositionSideLabel,
+    ) -> Result<Option<f64>, String> {
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        if sym_upper.is_empty() {
+            return Ok(None);
+        }
+        let open_val = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/openOrders",
+                &[("symbol", sym_upper)],
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let Some(rows) = open_val.as_array() else {
+            return Ok(None);
+        };
+        let expected_pos_side = match side {
+            PositionSideLabel::Long => "LONG",
+            PositionSideLabel::Short => "SHORT",
+        };
+        let expected_close_side = match side {
+            PositionSideLabel::Long => "SELL",
+            PositionSideLabel::Short => "BUY",
+        };
+        let mut best: Option<f64> = None;
+        for row in rows {
+            let order_type = row
+                .get("type")
+                .or_else(|| row.get("origType"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if order_type != "STOP_MARKET" {
+                continue;
+            }
+            let pos_side_str = row
+                .get("positionSide")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if !pos_side_str.is_empty()
+                && pos_side_str != "BOTH"
+                && pos_side_str != expected_pos_side
+            {
+                continue;
+            }
+            let row_side = row
+                .get("side")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if !row_side.is_empty() && row_side != expected_close_side {
+                continue;
+            }
+            let Some(stop_px) = row
+                .get("stopPrice")
+                .and_then(parse_num)
+                .filter(|&p| p.is_finite() && p > 0.0)
+            else {
+                continue;
+            };
+            best = Some(match (best, side) {
+                (None, _) => stop_px,
+                (Some(prev), PositionSideLabel::Long) => prev.max(stop_px),
+                (Some(prev), PositionSideLabel::Short) => prev.min(stop_px),
+            });
+        }
+        Ok(best)
+    }
+
     /// Queries `/fapi/v1/userTrades` for recent closing fills matching `closed_side`
     /// to obtain the authoritative volume-weighted average exit price after exchange SL/TP/liquidation.
     pub async fn fetch_recent_close_fill_price(
@@ -1947,11 +2190,13 @@ impl TestnetExecutor {
         } else {
             after_open
         };
-        let latest = pool
+        let Some(latest) = pool
             .iter()
             .copied()
             .max_by_key(|c| (c.time, c.id))
-            .expect("non-empty pool");
+        else {
+            return Ok(None);
+        };
         let (sum_notional, sum_qty) = if latest.order_id > 0 {
             pool.iter()
                 .filter(|c| c.order_id == latest.order_id)
@@ -1980,6 +2225,32 @@ impl TestnetExecutor {
             .map_err(|err| err.message)
     }
 
+    /// Cancels open orders and closes active Testnet positions strictly for `(symbol, Option<PositionSideLabel>)`,
+    /// returning both log lines and weighted actual execution fills.
+    pub async fn close_symbol_side_with_fills(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbol: &str,
+        side: Option<PositionSideLabel>,
+        specs: &HashMap<String, SymbolTradeSpec>,
+    ) -> Result<(Vec<String>, Vec<ClosedSymbolFill>), CloseSymbolsError> {
+        let sym = symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let targets = [(sym, side)];
+        self.close_positions_with_fills_internal(
+            api_key,
+            api_secret,
+            Some(&targets),
+            &[],
+            specs,
+            "平仓",
+        )
+        .await
+    }
+
     /// Cancels open orders and closes active Testnet positions strictly for `symbols`,
     /// preserving partial `actions` and exact `failed_symbols` on partial or full errors.
     pub async fn close_symbols_detailed(
@@ -1992,15 +2263,18 @@ impl TestnetExecutor {
         if symbols.is_empty() {
             return Ok(Vec::new());
         }
-        self.close_positions_internal_detailed(
+        let targets: Vec<(String, Option<PositionSideLabel>)> =
+            symbols.iter().map(|s| (s.clone(), None)).collect();
+        self.close_positions_with_fills_internal(
             api_key,
             api_secret,
-            Some(symbols),
+            Some(&targets),
             &[],
             specs,
             "平仓",
         )
         .await
+        .map(|(actions, _)| actions)
     }
 
     /// Emergency Kill Switch: cancels open orders and market-closes ALL active Testnet positions.
@@ -2011,31 +2285,40 @@ impl TestnetExecutor {
         symbols: &[String],
         specs: &HashMap<String, SymbolTradeSpec>,
     ) -> Result<Vec<String>, String> {
-        self.close_positions_internal_detailed(api_key, api_secret, None, symbols, specs, "强平")
+        self.close_positions_with_fills_internal(api_key, api_secret, None, symbols, specs, "强平")
             .await
+            .map(|(actions, _)| actions)
             .map_err(|err| err.message)
     }
 
-    async fn close_positions_internal_detailed(
+    async fn close_positions_with_fills_internal(
         &self,
         api_key: &str,
         api_secret: &str,
-        target_symbols: Option<&[String]>,
+        target_positions: Option<&[(String, Option<PositionSideLabel>)]>,
         extra_cancel_symbols: &[String],
         specs: &HashMap<String, SymbolTradeSpec>,
         action_verb: &str,
-    ) -> Result<Vec<String>, CloseSymbolsError> {
-        let mut seen_target = HashSet::new();
-        let mut normalized_targets = Vec::new();
-        if let Some(syms) = target_symbols {
-            for raw in syms {
+    ) -> Result<(Vec<String>, Vec<ClosedSymbolFill>), CloseSymbolsError> {
+        let mut seen_target: HashSet<(String, Option<PositionSideLabel>)> = HashSet::new();
+        let mut normalized_targets: Vec<(String, Option<PositionSideLabel>)> = Vec::new();
+        let mut normalized_target_syms: Vec<String> = Vec::new();
+        let mut seen_target_sym = HashSet::new();
+        if let Some(targets) = target_positions {
+            for (raw, side) in targets {
                 let sym = raw.trim().to_ascii_uppercase();
-                if !sym.is_empty() && seen_target.insert(sym.clone()) {
-                    normalized_targets.push(sym);
+                if sym.is_empty() {
+                    continue;
+                }
+                if seen_target.insert((sym.clone(), *side)) {
+                    normalized_targets.push((sym.clone(), *side));
+                }
+                if seen_target_sym.insert(sym.clone()) {
+                    normalized_target_syms.push(sym);
                 }
             }
             if normalized_targets.is_empty() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
         }
 
@@ -2044,30 +2327,33 @@ impl TestnetExecutor {
             .await
             .map_err(|err| CloseSymbolsError {
                 actions: Vec::new(),
-                failed_symbols: normalized_targets.clone(),
+                failed_symbols: normalized_target_syms.clone(),
                 message: err,
             })?;
 
-        let target_set: Option<HashSet<String>> =
-            target_symbols.map(|_| normalized_targets.iter().cloned().collect());
-
-        let positions_to_close: Vec<TestnetPosition> = match target_set {
-            Some(ref set) => positions
+        let positions_to_close: Vec<TestnetPosition> = if target_positions.is_some() {
+            positions
                 .into_iter()
-                .filter(|p| set.contains(&p.symbol))
-                .collect(),
-            None => positions,
+                .filter(|p| {
+                    normalized_targets
+                        .iter()
+                        .any(|(sym, side)| sym == &p.symbol && side.is_none_or(|s| s == p.side))
+                })
+                .collect()
+        } else {
+            positions
         };
 
         let mut seen_cancel = HashSet::new();
         let mut cancel_set = Vec::new();
-        let cancel_source: Vec<String> = match target_symbols {
-            Some(_) => normalized_targets.clone(),
-            None => extra_cancel_symbols
+        let cancel_source: Vec<String> = if target_positions.is_some() {
+            normalized_target_syms.clone()
+        } else {
+            extra_cancel_symbols
                 .iter()
                 .cloned()
                 .chain(positions_to_close.iter().map(|p| p.symbol.clone()))
-                .collect(),
+                .collect()
         };
         for raw in cancel_source {
             let sym = raw.trim().to_ascii_uppercase();
@@ -2077,17 +2363,58 @@ impl TestnetExecutor {
         }
 
         let mut actions = Vec::new();
+        let mut fills = Vec::new();
         let mut errors = Vec::new();
         let mut failed_set = HashSet::new();
 
+        let needs_hedge_check = !positions_to_close.is_empty()
+            || target_positions.is_some_and(|targets| targets.iter().any(|(_, s)| s.is_some()));
+        let is_hedge = if !needs_hedge_check {
+            false
+        } else {
+            match self.fetch_is_hedge_mode(api_key, api_secret).await {
+                Ok(v) => v,
+                Err(err) => {
+                    let mut failed_symbols = Vec::new();
+                    for sym in &cancel_set {
+                        failed_symbols.push(sym.clone());
+                    }
+                    for pos in &positions_to_close {
+                        if !failed_symbols.contains(&pos.symbol) {
+                            failed_symbols.push(pos.symbol.clone());
+                        }
+                    }
+                    return Err(CloseSymbolsError {
+                        actions,
+                        failed_symbols,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        };
+
         for sym in &cancel_set {
+            let side_for_cancel = if is_hedge {
+                let mut sides = normalized_targets
+                    .iter()
+                    .filter(|(t_sym, _)| t_sym == sym)
+                    .map(|(_, s)| *s);
+                match sides.next() {
+                    Some(Some(first_side)) if sides.all(|s| s == Some(first_side)) => {
+                        Some(first_side)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             if let Err(err) = self
-                .signed_request(
-                    reqwest::Method::DELETE,
-                    "/fapi/v1/allOpenOrders",
-                    &[("symbol", sym.clone())],
+                .cancel_symbol_open_orders_for_side(
                     api_key,
                     api_secret,
+                    sym,
+                    side_for_cancel,
+                    is_hedge,
                 )
                 .await
             {
@@ -2095,12 +2422,6 @@ impl TestnetExecutor {
                 failed_set.insert(sym.clone());
             }
         }
-
-        let is_hedge = if positions_to_close.is_empty() {
-            false
-        } else {
-            self.fetch_is_hedge_mode(api_key, api_secret).await
-        };
         let close_nonce_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -2122,8 +2443,12 @@ impl TestnetExecutor {
             let multi = chunks.len() > 1;
             let mut closed_slices = Vec::with_capacity(chunks.len());
             let mut symbol_failed = false;
+            let mut total_exec_qty = 0.0_f64;
+            let mut total_notional = 0.0_f64;
+            let mut priced_qty = 0.0_f64;
+            let mut last_order_id: Option<i64> = None;
 
-            for (cidx, (_, qty_str)) in chunks.into_iter().enumerate() {
+            for (cidx, (chunk_qty, qty_str)) in chunks.into_iter().enumerate() {
                 let close_cid = if multi {
                     derive_child_client_order_id(&base_close_cid, &format!("c{cidx}"))
                 } else {
@@ -2172,6 +2497,27 @@ impl TestnetExecutor {
                             symbol_failed = true;
                             break;
                         }
+                        if let Some(id) = close_val
+                            .get("orderId")
+                            .and_then(|o| o.as_i64())
+                            .filter(|&id| id > 0)
+                        {
+                            last_order_id = Some(id);
+                        }
+                        let exec_q = close_val
+                            .get("executedQty")
+                            .and_then(parse_num)
+                            .filter(|&q| q.is_finite() && q > 0.0)
+                            .unwrap_or(chunk_qty);
+                        total_exec_qty += exec_q;
+                        if let Some(px) = close_val
+                            .get("avgPrice")
+                            .and_then(parse_num)
+                            .filter(|&p| p.is_finite() && p > 0.0)
+                        {
+                            total_notional += exec_q * px;
+                            priced_qty += exec_q;
+                        }
                         closed_slices.push(qty_str);
                     }
                     Err(err) => {
@@ -2188,6 +2534,18 @@ impl TestnetExecutor {
 
             if !symbol_failed && !closed_slices.is_empty() {
                 let qty_summary = closed_slices.join("+");
+                let avg_price = if priced_qty > 0.0 && total_notional > 0.0 {
+                    total_notional / priced_qty
+                } else {
+                    0.0
+                };
+                fills.push(ClosedSymbolFill {
+                    symbol: pos.symbol.clone(),
+                    side: pos.side,
+                    executed_qty: total_exec_qty,
+                    avg_price,
+                    last_order_id,
+                });
                 actions.push(format!(
                     "Testnet 已市价{action_verb} {} qty={qty_summary}",
                     pos.symbol
@@ -2196,7 +2554,7 @@ impl TestnetExecutor {
         }
 
         if errors.is_empty() {
-            Ok(actions)
+            Ok((actions, fills))
         } else {
             let mut failed_symbols = Vec::new();
             for sym in &cancel_set {
@@ -2219,6 +2577,15 @@ impl TestnetExecutor {
             })
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedSymbolFill {
+    pub symbol: String,
+    pub side: PositionSideLabel,
+    pub executed_qty: f64,
+    pub avg_price: f64,
+    pub last_order_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3244,6 +3611,8 @@ mod tests {
                     } else if line.contains("/fapi/v2/positionRisk") {
                         // Return empty positionRisk to exercise fallback_close_qty compensation
                         ("200 OK", "[]".to_string())
+                    } else if line.contains("/fapi/v1/openOrders") {
+                        ("200 OK", "[]".to_string())
                     } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
                         ("200 OK", r#"{"code":200,"msg":"success"}"#.to_string())
                     } else if line.contains("type=STOP_MARKET") && line.contains("stopPrice=50500") {
@@ -3355,6 +3724,8 @@ mod tests {
                     let body = if line.contains("/fapi/v1/positionSide/dual") {
                         dual_cnt.fetch_add(1, Ordering::SeqCst);
                         r#"{"dualSidePosition":true}"#.to_string()
+                    } else if line.contains("/fapi/v1/openOrders") {
+                        "[]".to_string()
                     } else if line.contains("type=STOP_MARKET") {
                         r#"{"orderId":8202}"#.to_string()
                     } else {
@@ -4305,6 +4676,279 @@ mod tests {
         assert_eq!(hits2.load(Ordering::SeqCst), 1);
 
         srv.abort();
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue606_and_625_hedge_compensate_side_isolation_and_avg_price_and_empty_fills() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("/fapi/v1/positionSide/dual") {
+                        ("200 OK", r#"{"dualSidePosition":true}"#)
+                    } else if line.contains("type=STOP_MARKET") {
+                        ("400 Bad Request", r#"{"code":-2021,"msg":"Order would immediately trigger."}"#)
+                    } else if line.contains("/fapi/v2/positionRisk") {
+                        (
+                            "200 OK",
+                            r#"[
+                                {"symbol":"BTCUSDT","positionAmt":"0.05","positionSide":"LONG","entryPrice":"50000","markPrice":"50100","unRealizedProfit":"5","leverage":"5"},
+                                {"symbol":"BTCUSDT","positionAmt":"-0.08","positionSide":"SHORT","entryPrice":"51000","markPrice":"50100","unRealizedProfit":"72","leverage":"5"}
+                            ]"#,
+                        )
+                    } else if line.contains("/fapi/v1/openOrders") {
+                        (
+                            "200 OK",
+                            r#"[
+                                {"orderId":7798,"symbol":"BTCUSDT","positionSide":"LONG","type":"STOP_MARKET"},
+                                {"orderId":7799,"symbol":"BTCUSDT","positionSide":"SHORT","type":"STOP_MARKET"}
+                            ]"#,
+                        )
+                    } else if line.contains("/fapi/v1/userTrades") {
+                        ("200 OK", "[]")
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#)
+                    } else if line.contains("POST /fapi/v1/order") && line.contains("positionSide=LONG") && line.contains("side=SELL") {
+                        ("200 OK", r#"{"orderId":7702,"status":"FILLED","executedQty":"0.05","avgPrice":"50123.4"}"#)
+                    } else {
+                        ("200 OK", r#"{"orderId":7701,"status":"FILLED","executedQty":"0.05","avgPrice":"50000.0"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        // #625: empty fills returns Ok(None) without panic
+        let empty_fill = exec
+            .fetch_recent_close_fill_price("k", "s", "BTCUSDT", PositionSideLabel::Long, 1_000)
+            .await
+            .expect("empty userTrades must return Ok(None)");
+        assert!(empty_fill.is_none());
+
+        // #606: Stop rejection compensation in Hedge mode must close ONLY LONG (not SHORT) and return close_avg_price
+        let err = exec
+            .place_market_order_with_stop(
+                "k",
+                "s",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 49_000.0,
+                    take_profit_price: None,
+                    client_order_id: "bcm_hedge_cmp_1",
+                    spec: None,
+                    reference_price: Some(50_000.0),
+                },
+            )
+            .await
+            .expect_err("stop rejection must compensate");
+        match err {
+            TestnetOrderError::StopRejectedCompensated {
+                close_order_id,
+                close_avg_price,
+                ..
+            } => {
+                assert_eq!(close_order_id, Some(7702));
+                assert_eq!(close_avg_price.as_deref(), Some("50123.4"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        {
+            let recorded = requests.lock().unwrap();
+            assert!(
+                !recorded.iter().any(|l| l.contains("POST /fapi/v1/order") && l.contains("positionSide=SHORT")),
+                "Hedge-mode LONG compensation must NEVER close opposite SHORT position: {recorded:?}"
+            );
+            assert!(
+                !recorded.iter().any(|l| l.contains("DELETE /fapi/v1/allOpenOrders")),
+                "Hedge-mode LONG compensation must NEVER call allOpenOrders: {recorded:?}"
+            );
+            assert!(
+                recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=7798")),
+                "Hedge-mode LONG compensation must cancel LONG open order 7798: {recorded:?}"
+            );
+            assert!(
+                !recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=7799")),
+                "Hedge-mode LONG compensation must NEVER cancel opposite SHORT open order 7799: {recorded:?}"
+            );
+        }
+
+        // Also verify replace_protective_stop -> replace_symbol_stop_or_compensate -> close_positions_with_fills_internal
+        // closes ONLY LONG and preserves SHORT position & SHORT open order 7799 while returning close_avg_price.
+        requests.lock().unwrap().clear();
+        let rep_err = exec
+            .replace_protective_stop(
+                "k",
+                "s",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 49_500.0,
+                    take_profit_price: None,
+                    client_order_id: "bcm_hedge_rep_1",
+                    spec: None,
+                    reference_price: None,
+                },
+            )
+            .await
+            .expect_err("stop rejection in replace_protective_stop must compensate");
+        match rep_err {
+            TestnetOrderError::StopRejectedCompensated {
+                close_order_id,
+                close_avg_price,
+                ..
+            } => {
+                assert_eq!(close_order_id, Some(7702));
+                assert_eq!(close_avg_price.as_deref(), Some("50123.4"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        let rep_recorded = requests.lock().unwrap();
+        assert!(
+            !rep_recorded.iter().any(|l| l.contains("POST /fapi/v1/order") && l.contains("positionSide=SHORT")),
+            "replace_symbol_stop_or_compensate must NEVER close opposite SHORT position: {rep_recorded:?}"
+        );
+        assert!(
+            !rep_recorded.iter().any(|l| l.contains("DELETE /fapi/v1/allOpenOrders")),
+            "replace_symbol_stop_or_compensate in Hedge mode must NEVER call allOpenOrders: {rep_recorded:?}"
+        );
+        assert!(
+            !rep_recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=7799")),
+            "replace_symbol_stop_or_compensate must NEVER cancel opposite SHORT order 7799: {rep_recorded:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue606_hedge_mode_query_error_and_partial_reduce_chunk_failure() {
+        // 1) /fapi/v1/positionSide/dual HTTP 500 must return Err (never silently assume one-way mode)
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+        let addr1 = listener1.local_addr().expect("addr1");
+        let srv1 = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener1.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":-1000,"msg":"internal error"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let exec1 = TestnetExecutor::new(Some(&format!("http://{addr1}"))).expect("exec1");
+        let mode_err = exec1
+            .place_market_order_with_stop(
+                "key_err",
+                "sec_err",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 49_000.0,
+                    take_profit_price: None,
+                    client_order_id: "bcm_mode_err",
+                    spec: None,
+                    reference_price: None,
+                },
+            )
+            .await
+            .expect_err("positionSide/dual failure must abort instead of defaulting to one-way");
+        assert!(
+            matches!(mode_err, TestnetOrderError::EntryRejected(ref m) if m.contains("positionSide/dual")),
+            "unexpected error: {mode_err:?}"
+        );
+        srv1.abort();
+
+        // 2) Multi-chunk reduce_position_with_stop failing on chunk 1 after chunk 0 filled
+        //    must return PartialReduceIncomplete with chunk 0 executed_qty & avg_price
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let chunk_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chunk_calls_c = chunk_calls.clone();
+        let srv2 = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener2.accept().await {
+                let cc = chunk_calls_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    let (status, body) = if line.contains("/fapi/v1/positionSide/dual") {
+                        ("200 OK", r#"{"dualSidePosition":false}"#)
+                    } else if line.contains("POST /fapi/v1/order") {
+                        let idx = cc.fetch_add(1, Ordering::SeqCst);
+                        if idx == 0 {
+                            ("200 OK", r#"{"orderId":8801,"status":"FILLED","executedQty":"50","avgPrice":"1.25"}"#)
+                        } else {
+                            ("400 Bad Request", r#"{"code":-1003,"msg":"too many orders"}"#)
+                        }
+                    } else {
+                        ("200 OK", "{}")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let exec2 = TestnetExecutor::new(Some(&format!("http://{addr2}"))).expect("exec2");
+        let spec = SymbolTradeSpec {
+            step_size: 1.0,
+            min_qty: 1.0,
+            max_qty: Some(50.0),
+            market_max_qty: Some(50.0),
+            min_notional: 5.0,
+            tick_size: 0.0001,
+            ..default_symbol_trade_spec("DOGEUSDT")
+        };
+        let err = exec2
+            .reduce_position_with_stop(
+                "key_chunk",
+                "sec_chunk",
+                &TestnetOrderRequest {
+                    symbol: "DOGEUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 80.0,
+                    stop_price: 1.0,
+                    take_profit_price: None,
+                    client_order_id: "bcm_chunk_2r",
+                    spec: Some(&spec),
+                    reference_price: None,
+                },
+                80.0,
+            )
+            .await
+            .expect_err("second chunk failure must return PartialReduceIncomplete");
+        assert_eq!(
+            err.partial_reduce_fill(),
+            Some((50.0, 1.25)),
+            "expected partial_reduce_fill=(50.0, 1.25), got {err:?}"
+        );
         srv2.abort();
     }
 }

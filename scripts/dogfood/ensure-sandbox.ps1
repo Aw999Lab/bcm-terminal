@@ -66,8 +66,18 @@ try {
         $smokeOut = Join-Path $TmpDir "ensure-$stamp.stdout.log"
         $smokeErr = Join-Path $TmpDir "ensure-$stamp.stderr.log"
 
-        $sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
-            -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
+        $smokeStart = @{
+            FilePath = $pwshPath
+            ArgumentList = $smokeArgs
+            RedirectStandardOutput = $smokeOut
+            RedirectStandardError = $smokeErr
+            NoNewWindow = $true
+            PassThru = $true
+        }
+        if (-not (Test-IsWindowsHost)) {
+            $smokeStart["RedirectStandardInput"] = "/dev/null"
+        }
+        $sp = Start-Process @smokeStart
         $sp.WaitForExit()
         $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
         $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }

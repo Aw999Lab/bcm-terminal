@@ -24,6 +24,81 @@ if (-not $usePortable -and -not $isWinHost) {
     throw "-Installer mode (NSIS) is only supported on Windows; omit -Installer for sandbox portable mode."
 }
 
+function Resolve-GhDownloadTimeoutSeconds {
+    $raw = $env:BCM_GH_DOWNLOAD_TIMEOUT_SECONDS
+    if (-not [string]::IsNullOrWhiteSpace($raw)) {
+        $parsed = 0
+        if ([int]::TryParse($raw.Trim(), [ref]$parsed) -and $parsed -ge 1 -and $parsed -le 3600) {
+            return $parsed
+        }
+    }
+    return 90
+}
+
+function Format-ProcessArguments {
+    param([string[]]$Arguments)
+    return ($Arguments | ForEach-Object {
+        $s = [string]$_
+        if ($s -match '[\s"]') {
+            '"' + ($s -replace '"', '\"') + '"'
+        } else {
+            $s
+        }
+    })
+}
+
+function Invoke-GhWithTimeout {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [int]$TimeoutSeconds = 0,
+        [switch]$Quiet
+    )
+    if ($TimeoutSeconds -le 0) {
+        $TimeoutSeconds = Resolve-GhDownloadTimeoutSeconds
+    }
+    $ghCmd = Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $ghExe = if ($ghCmd.Source) { $ghCmd.Source } else { $ghCmd.Path }
+    $logNonce = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $tmpRoot = [System.IO.Path]::GetTempPath()
+    $outFile = Join-Path $tmpRoot ("bcm-gh-{0}-{1}.out" -f $PID, $logNonce)
+    $errFile = Join-Path $tmpRoot ("bcm-gh-{0}-{1}.err" -f $PID, $logNonce)
+    try {
+        $startParams = @{
+            FilePath = $ghExe
+            ArgumentList = (Format-ProcessArguments -Arguments $Arguments)
+            RedirectStandardOutput = $outFile
+            RedirectStandardError = $errFile
+            PassThru = $true
+        }
+        if ($isWinHost) {
+            $startParams["NoNewWindow"] = $true
+        } else {
+            $startParams["RedirectStandardInput"] = "/dev/null"
+        }
+        $proc = Start-Process @startParams
+        $finished = $proc.WaitForExit([Math]::Max(1, $TimeoutSeconds) * 1000)
+        if (-not $finished) {
+            try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
+            throw ("gh {0} timed out after {1}s" -f ($Arguments -join ' '), $TimeoutSeconds)
+        }
+        $proc.WaitForExit()
+        $exitCode = [int]$proc.ExitCode
+        if (-not $Quiet) {
+            if (Test-Path -LiteralPath $outFile) {
+                $outText = Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrWhiteSpace($outText)) { Write-Host $outText.TrimEnd() }
+            }
+            if ($exitCode -ne 0 -and (Test-Path -LiteralPath $errFile)) {
+                $errText = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrWhiteSpace($errText)) { Write-Host $errText.TrimEnd() }
+            }
+        }
+        return $exitCode
+    } finally {
+        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Assert-ReleaseAssetSha256 {
     param(
         [Parameter(Mandatory = $true)][ValidatePattern('\A(?!\.{1,2}/)(?![^/]+/\.{1,2}\z)(?!.*\.\.)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z')][string]$Repo,
@@ -34,8 +109,8 @@ function Assert-ReleaseAssetSha256 {
         [switch]$AllowMissingChecksums
     )
     $sumsFile = Join-Path $DownloadDir "SHA256SUMS"
-    & gh release download $Tag --repo $Repo --pattern "SHA256SUMS" --dir $DownloadDir 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $sumsFile)) {
+    $sumsExit = Invoke-GhWithTimeout -Arguments @("release", "download", $Tag, "--repo", $Repo, "--pattern", "SHA256SUMS", "--dir", $DownloadDir) -Quiet
+    if ($sumsExit -ne 0 -or -not (Test-Path -LiteralPath $sumsFile)) {
         if ($AllowMissingChecksums) {
             Write-Warning "SHA256SUMS not found in release $Tag; skipping checksum verification for $AssetName (-AllowMissingChecksums)."
             return
@@ -98,7 +173,14 @@ function Invoke-WithInstallLock {
         return (& $Action)
     } finally {
         if ($null -ne $lockStream) {
-            $lockStream.Dispose()
+            if ($isWinHost) {
+                $lockStream.Dispose()
+                try { [System.IO.File]::Delete($LockPath) } catch {}
+            } else {
+                # Unlink before closing the locked descriptor on POSIX so no concurrent waiter holds an unlinked inode
+                Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+                $lockStream.Dispose()
+            }
         }
     }
 }
@@ -211,8 +293,8 @@ if ($usePortable) {
 
         try {
             Write-Host "==> Downloading $targetTag portable binary ($assetFileName)..." -ForegroundColor Cyan
-            gh release download $targetTag --repo $Repo --pattern $assetFileName --dir $dlDir | Out-Null
-            if ($LASTEXITCODE -ne 0) {
+            $dlExit = Invoke-GhWithTimeout -Arguments @("release", "download", $targetTag, "--repo", $Repo, "--pattern", $assetFileName, "--dir", $dlDir)
+            if ($dlExit -ne 0) {
                 throw "gh release download failed for $targetTag portable binary ($assetFileName)"
             }
 
@@ -358,8 +440,8 @@ $out = Invoke-WithInstallLock -LockPath $installerLockPath -Action {
     $setupName = ""
     try {
         Write-Host "==> Downloading $targetTag Windows amd64 NSIS setup..." -ForegroundColor Cyan
-        gh release download $targetTag --repo $Repo --pattern "*windows-amd64-setup.exe" --dir $dlDir | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        $setupExit = Invoke-GhWithTimeout -Arguments @("release", "download", $targetTag, "--repo", $Repo, "--pattern", "*windows-amd64-setup.exe", "--dir", $dlDir)
+        if ($setupExit -ne 0) {
             throw "gh release download failed for $targetTag"
         }
 

@@ -125,7 +125,16 @@ function Exit-FailOrBlocked {
 
 try {
     New-Item -ItemType Directory -Path $smokeTempDir | Out-Null
-    $proc = Start-Process -FilePath $resolvedExe -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    $start1 = @{
+        FilePath = $resolvedExe
+        PassThru = $true
+        RedirectStandardOutput = $outLog
+        RedirectStandardError = $errLog
+    }
+    if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+        $start1["RedirectStandardInput"] = "/dev/null"
+    }
+    $proc = Start-Process @start1
     Start-Sleep -Seconds $Seconds
     $proc.Refresh()
     $stderrText = if (Test-Path $errLog) { Get-Content -Raw -Path $errLog } else { "" }
@@ -142,7 +151,16 @@ try {
     Write-Host "PASS: $resolvedExe stayed alive for ${Seconds}s without panic (PID=$($proc.Id))." -ForegroundColor Green
 
     if ($CheckSecondInstance) {
-        $proc2 = Start-Process -FilePath $resolvedExe -PassThru -RedirectStandardOutput $out2Log -RedirectStandardError $err2Log
+        $start2 = @{
+            FilePath = $resolvedExe
+            PassThru = $true
+            RedirectStandardOutput = $out2Log
+            RedirectStandardError = $err2Log
+        }
+        if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+            $start2["RedirectStandardInput"] = "/dev/null"
+        }
+        $proc2 = Start-Process @start2
         $deadline = (Get-Date).AddSeconds(10)
         while (-not $proc2.HasExited -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 300
