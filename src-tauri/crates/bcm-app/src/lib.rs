@@ -2230,6 +2230,14 @@ mod tests {
             "alert-overlay",
             "dismiss_alert_overlay"
         ));
+        assert!(super::is_command_allowed_for_window(
+            "alert-overlay",
+            "get_feishu_alarm_state"
+        ));
+        assert!(super::is_command_allowed_for_window(
+            "alert-overlay",
+            "stop_feishu_alarm"
+        ));
 
         for forbidden_cmd in [
             "get_settings",

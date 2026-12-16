@@ -205,7 +205,7 @@ impl TextBurstLimiter {
     }
 }
 
-fn current_local_minute_of_day() -> u16 {
+pub fn current_local_minute_of_day() -> u16 {
     let now = chrono::Local::now();
     u16::try_from(now.hour() * 60 + now.minute()).unwrap_or(0)
 }

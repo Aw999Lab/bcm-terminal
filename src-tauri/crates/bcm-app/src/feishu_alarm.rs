@@ -65,6 +65,7 @@ struct FeishuAlarmInner {
 pub struct FeishuAlarmController {
     inner: StdMutex<FeishuAlarmInner>,
     wakeup: Notify,
+    config_wakeup: Notify,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -96,6 +97,7 @@ fn detect_lan_ipv4() -> Option<String> {
     // Non-routed UDP connect only asks OS routing table for preferred outbound interface; sends 0 bytes.
     if sock.connect((Ipv4Addr::new(192, 168, 1, 1), 80)).is_err()
         && sock.connect((Ipv4Addr::new(10, 0, 0, 1), 80)).is_err()
+        && sock.connect((Ipv4Addr::new(172, 16, 0, 1), 80)).is_err()
     {
         return None;
     }
@@ -160,7 +162,12 @@ impl FeishuAlarmController {
                 ack_token: generate_ack_token(),
             }),
             wakeup: Notify::new(),
+            config_wakeup: Notify::new(),
         }
+    }
+
+    pub fn notify_config_changed(&self) {
+        self.config_wakeup.notify_waiters();
     }
 
     pub fn is_active(&self) -> bool {
@@ -216,6 +223,10 @@ impl FeishuAlarmController {
                 guard.ring_count = 0;
                 guard.started_at_ms = now_epoch_ms();
                 guard.events.clear();
+                guard.ack_token = generate_ack_token();
+                if guard.ack_port.is_some() {
+                    guard.lan_ip = detect_lan_ipv4();
+                }
             }
             if !guard.events.iter().any(|e| e.id == event.id) {
                 if guard.events.len() >= MAX_UNACKED_ALARM_EVENTS {
@@ -245,10 +256,10 @@ impl FeishuAlarmController {
         snap
     }
 
-    fn prepare_next_ring(&self) -> Option<NextAlarmRing> {
+    fn prepare_next_ring(&self) -> (Option<NextAlarmRing>, bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.active || guard.events.is_empty() {
-            return None;
+            return (None, false);
         }
         let elapsed_secs = now_epoch_ms()
             .saturating_sub(guard.started_at_ms)
@@ -259,9 +270,9 @@ impl FeishuAlarmController {
             guard.session_id = guard.session_id.wrapping_add(1);
             guard.ring_count = 0;
             guard.events.clear();
-            return None;
+            return (None, true);
         }
-        guard.ring_count = guard.ring_count.saturating_add(1);
+        let display_ring_count = guard.ring_count.saturating_add(1);
         let pc_url = guard
             .ack_port
             .map(|p| format!("http://127.0.0.1:{p}/ack-alarm?token={}", guard.ack_token));
@@ -271,14 +282,26 @@ impl FeishuAlarmController {
             }
             _ => None,
         };
-        Some(NextAlarmRing {
-            session_id: guard.session_id,
-            ring_count: guard.ring_count,
-            interval_secs: guard.interval_secs.clamp(10, 120),
-            events: guard.events.iter().cloned().collect(),
-            pc_url,
-            lan_url,
-        })
+        (
+            Some(NextAlarmRing {
+                session_id: guard.session_id,
+                ring_count: display_ring_count,
+                interval_secs: guard.interval_secs.clamp(10, 120),
+                events: guard.events.iter().cloned().collect(),
+                pc_url,
+                lan_url,
+            }),
+            false,
+        )
+    }
+
+    fn confirm_ring_sent(&self, expected_session_id: u64) -> Option<FeishuAlarmStateSnapshot> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.active || guard.session_id != expected_session_id {
+            return None;
+        }
+        guard.ring_count = guard.ring_count.saturating_add(1);
+        Some(snapshot_from_inner(&guard))
     }
 
     fn current_session_and_interval(&self) -> Option<(u64, u64)> {
@@ -320,6 +343,10 @@ pub(crate) async fn run_feishu_alarm_loop(
         if state.shutdown.is_cancelled() {
             break;
         }
+        let (next_ring, timed_out) = state.feishu_alarm.prepare_next_ring();
+        if timed_out {
+            emit_alarm_state(app.as_ref(), &state.feishu_alarm.snapshot());
+        }
         let Some(NextAlarmRing {
             session_id,
             ring_count,
@@ -327,7 +354,7 @@ pub(crate) async fn run_feishu_alarm_loop(
             events,
             pc_url,
             lan_url,
-        }) = state.feishu_alarm.prepare_next_ring()
+        }) = next_ring
         else {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
@@ -347,13 +374,22 @@ pub(crate) async fn run_feishu_alarm_loop(
             continue;
         }
 
-        state.notify_bus.sync_proxy(
-            &settings.proxy_mode,
-            bcm_binance::current_system_proxy_signature(),
-        );
-        let secrets = match state.load_channel_secrets_with_errors() {
-            Ok((s, _)) => s,
-            Err(_) => {
+        let storage = state.active_storage();
+        let notify_bus = state.notify_bus.clone();
+        let proxy_mode = settings.proxy_mode.clone();
+        let secrets = match tokio::task::spawn_blocking(move || {
+            let sig = if matches!(proxy_mode, bcm_core::ProxyMode::CustomProxy { .. }) {
+                None
+            } else {
+                bcm_binance::current_system_proxy_signature()
+            };
+            notify_bus.sync_proxy(&proxy_mode, sig);
+            crate::commands::load_channel_secrets_with_errors_from_storage(&storage)
+        })
+        .await
+        {
+            Ok(Ok((s, _))) => s,
+            _ => {
                 state.feishu_alarm.stop_alarm(app.as_ref());
                 continue;
             }
@@ -376,7 +412,16 @@ pub(crate) async fn run_feishu_alarm_loop(
             lan_url.as_deref(),
         );
         let send_res = state.notify_bus.send_feishu_alarm_card(&secrets, &card).await;
-        emit_alarm_state(app.as_ref(), &state.feishu_alarm.snapshot());
+        match &send_res {
+            Ok(()) => {
+                if let Some(snap) = state.feishu_alarm.confirm_ring_sent(session_id) {
+                    emit_alarm_state(app.as_ref(), &snap);
+                }
+            }
+            Err(err) => {
+                eprintln!("[bcm-app] feishu continuous alarm send failed: {err}");
+            }
+        }
 
         let sleep_dur = if let Some(ov) = interval_override {
             ov
@@ -434,17 +479,42 @@ fn parse_ack_token_from_http_request(req_text: &str) -> Option<String> {
     None
 }
 
+async fn read_ack_http_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let res = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(4096usize.saturating_sub(buf.len()));
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                || buf.windows(2).any(|w| w == b"\n\n")
+                || buf.len() >= 4096
+            {
+                break;
+            }
+        }
+        if buf.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        }
+    })
+    .await;
+    res.ok().flatten()
+}
+
 async fn handle_ack_connection(
     mut stream: tokio::net::TcpStream,
     app: Option<AppHandle>,
     state: Arc<AppCoreState>,
 ) {
-    let mut buf = [0u8; 4096];
-    let n = match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => n,
-        _ => return,
+    let Some(req_text) = read_ack_http_request(&mut stream).await else {
+        return;
     };
-    let req_text = String::from_utf8_lossy(&buf[..n]);
     let ok = parse_ack_token_from_http_request(&req_text)
         .is_some_and(|tok| state.feishu_alarm.verify_ack_token(&tok));
 
@@ -477,6 +547,23 @@ async fn handle_ack_connection(
     let _ = stream.shutdown().await;
 }
 
+fn should_bind_ack_server(state: &AppCoreState) -> bool {
+    if state.is_sandbox() {
+        return false;
+    }
+    if state.feishu_alarm.is_active() {
+        return true;
+    }
+    let Ok(settings) = state.get_settings_sync() else {
+        return false;
+    };
+    settings.feishu_enabled
+        && settings.is_feishu_continuous_alarm_enabled()
+        && state
+            .feishu_webhook_configured
+            .load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn spawn_feishu_alarm_ack_server(app: AppHandle, state: Arc<AppCoreState>) {
     if state.is_sandbox() {
         return;
@@ -491,6 +578,13 @@ pub fn spawn_feishu_alarm_ack_server(app: AppHandle, state: Arc<AppCoreState>) {
             let app = app_s.clone();
             let state = state_s.clone();
             async move {
+                while !should_bind_ack_server(&state) {
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => return,
+                        _ = state.feishu_alarm.config_wakeup.notified() => {}
+                        _ = state.feishu_alarm.wakeup.notified() => {}
+                    }
+                }
                 let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PREFERRED_ACK_PORT)).await {
                     Ok(l) => l,
                     Err(_) => match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
@@ -505,14 +599,20 @@ pub fn spawn_feishu_alarm_ack_server(app: AppHandle, state: Arc<AppCoreState>) {
                     let lan_ip = detect_lan_ipv4();
                     state.feishu_alarm.set_ack_endpoint(addr.port(), lan_ip);
                 }
+                let conn_sem = Arc::new(tokio::sync::Semaphore::new(16));
                 loop {
                     tokio::select! {
                         _ = state.shutdown.cancelled() => break,
                         res = listener.accept() => {
                             if let Ok((stream, _peer)) = res {
+                                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let app_c = app.clone();
                                 let st_c = state.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_ack_connection(stream, Some(app_c), st_c).await;
                                 });
                             }
@@ -528,7 +628,6 @@ pub fn spawn_feishu_alarm_ack_server(app: AppHandle, state: Arc<AppCoreState>) {
 mod tests {
     use super::*;
     use bcm_core::{AlertCategory, AlertSeverity};
-    use bcm_storage::{DpapiCipher, Storage};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -560,8 +659,7 @@ mod tests {
             }
         });
 
-        let storage = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("storage");
-        let state = Arc::new(AppCoreState::from_storage(Arc::new(storage)).expect("state"));
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory state"));
         let mut settings = state.get_settings_sync().expect("settings");
         settings.feishu_enabled = true;
         settings.feishu_continuous_alarm_enabled = Some(true);
@@ -660,5 +758,95 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_task).await;
         ack_srv.abort();
         webhook_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_feishu_alarm_rotates_token_between_sessions_and_handles_fragmented_http_ack() {
+        let controller = FeishuAlarmController::new();
+        controller.set_ack_endpoint(18799, None);
+        let ev1 = AlertEvent {
+            id: "ev-1".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::CriticalPhone,
+            cooldown_key: "k1".into(),
+            title: "t1".into(),
+            summary: "s1".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 1_000,
+        };
+        controller.trigger_or_append(None, ev1, 15);
+        let (first_pc_url, _) = controller.ack_urls();
+        let first_token = first_pc_url
+            .unwrap()
+            .split("token=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        assert!(controller.verify_ack_token(&first_token));
+
+        controller.stop_alarm(None);
+        let mut ev2 = AlertEvent {
+            id: "ev-2".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::CriticalPhone,
+            cooldown_key: "k2".into(),
+            title: "t2".into(),
+            summary: "s2".into(),
+            symbol: Some("ETHUSDT".into()),
+            timestamp_ms: 2_000,
+        };
+        controller.trigger_or_append(None, ev2.clone(), 15);
+        let (second_pc_url, _) = controller.ack_urls();
+        let second_token = second_pc_url
+            .unwrap()
+            .split("token=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            first_token, second_token,
+            "new alarm session must rotate ack token"
+        );
+        assert!(
+            !controller.verify_ack_token(&first_token),
+            "prior session ack token must be rejected"
+        );
+
+        // Fragmented TCP HTTP request across two writes must still stop alarm cleanly
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory state"));
+        ev2.id = "ev-frag".into();
+        state.feishu_alarm.trigger_or_append(None, ev2, 15);
+        let ack_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ack");
+        let ack_port = ack_listener.local_addr().unwrap().port();
+        state.feishu_alarm.set_ack_endpoint(ack_port, None);
+        let st_c = state.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = ack_listener.accept().await {
+                handle_ack_connection(stream, None, st_c).await;
+            }
+        });
+        let (pc_url, _) = state.feishu_alarm.ack_urls();
+        let path_q = pc_url
+            .unwrap()
+            .split("127.0.0.1:")
+            .nth(1)
+            .unwrap()
+            .split_once('/')
+            .unwrap()
+            .1
+            .to_string();
+        let req = format!("GET /{path_q} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let mid = req.len() / 2;
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", ack_port))
+            .await
+            .expect("connect");
+        conn.write_all(&req.as_bytes()[..mid]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        conn.write_all(&req.as_bytes()[mid..]).await.unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("200 OK"), "resp={resp}");
+        assert!(!state.feishu_alarm.is_active());
+        let _ = srv.await;
     }
 }
