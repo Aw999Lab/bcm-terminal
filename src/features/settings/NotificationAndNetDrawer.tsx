@@ -2999,7 +2999,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <span>
                   跟随本机系统代理
                   <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-                    已开启 Clash / v2rayN 等代理软件时选择此项，全部请求走系统代理
+                    已开启 Clash / v2rayN 等代理软件时选择此项，全部请求走系统代理；Android 仅读取 Wi-Fi HTTP 代理（VPN 分流未设 Wi-Fi 代理时请改用上方直连模式或下方手动端口），Linux 支持 GNOME / KDE / 环境变量代理
                   </span>
                 </span>
               </label>

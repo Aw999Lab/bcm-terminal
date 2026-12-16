@@ -3,4 +3,4 @@
 /**
  * Connection and packet-reception telemetry for the full-market anomaly & liquidation WS stream.
  */
-export type AnomalyWsStatus = { connected: boolean, active_endpoint: string, using_proxy: boolean, last_error: string | null, connected_at_ms: number | null, last_frame_at_ms: number | null, last_liq_at_ms: number | null, total_frames: number, total_liq_events: number, };
+export type AnomalyWsStatus = { connected: boolean, active_endpoint: string, using_proxy: boolean, last_error: string | null, connected_at_ms: number | null, last_frame_at_ms: number | null, last_liq_at_ms: number | null, total_frames: number, total_liq_events: number, dropped_events: number, };

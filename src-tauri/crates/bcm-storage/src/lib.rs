@@ -1254,6 +1254,93 @@ impl Storage {
         Ok(())
     }
 
+    pub fn append_alerts_ignore_batch(&self, events: &[AlertEvent]) -> Result<(), StorageError> {
+        const MAX_ALERT_LOGS: usize = 1000;
+        self.ensure_writable_schema()?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut serialized: Vec<(&str, i64, String)> = Vec::with_capacity(events.len());
+        for ev in events {
+            let event_json =
+                serde_json::to_string(ev).map_err(|e| StorageError::Json(e.to_string()))?;
+            serialized.push((ev.id.as_str(), ev.timestamp_ms, event_json));
+        }
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO alert_logs (id, timestamp_ms, event_json, channels_json)
+                     VALUES (?1, ?2, ?3, '[]')",
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            for (id, ts_ms, event_json) in &serialized {
+                stmt.execute(params![id, ts_ms, event_json])
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            }
+        }
+        prune_table_if_over_cap(
+            &tx,
+            "SELECT COUNT(*) FROM alert_logs",
+            "DELETE FROM alert_logs
+             WHERE id NOT IN (
+                SELECT id FROM alert_logs ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?1
+             )",
+            MAX_ALERT_LOGS as i64,
+        )?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn update_alert_delivered_channels(
+        &self,
+        event: &AlertEvent,
+        delivered_channels: &[String],
+    ) -> Result<(), StorageError> {
+        const MAX_ALERT_LOGS: usize = 1000;
+        self.ensure_writable_schema()?;
+        let channels_json = serde_json::to_string(delivered_channels)
+            .map_err(|e| StorageError::Json(e.to_string()))?;
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let updated = tx
+            .execute(
+                "UPDATE alert_logs SET channels_json = ?2 WHERE id = ?1",
+                params![event.id, channels_json],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if updated == 0 {
+            let event_json =
+                serde_json::to_string(event).map_err(|e| StorageError::Json(e.to_string()))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO alert_logs (id, timestamp_ms, event_json, channels_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![event.id, event.timestamp_ms, event_json, channels_json],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            prune_table_if_over_cap(
+                &tx,
+                "SELECT COUNT(*) FROM alert_logs",
+                "DELETE FROM alert_logs
+                 WHERE id NOT IN (
+                    SELECT id FROM alert_logs ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?1
+                 )",
+                MAX_ALERT_LOGS as i64,
+            )?;
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn list_alerts(&self, limit: usize) -> Result<Vec<StoredAlertRecord>, StorageError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn

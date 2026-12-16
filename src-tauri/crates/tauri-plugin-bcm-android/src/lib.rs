@@ -27,6 +27,21 @@ pub struct MobileMonitoringStatus {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AndroidSystemProxyInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AndroidNativeEvent {
     #[serde(rename = "type")]
     pub event_type: String,
@@ -36,6 +51,8 @@ pub struct AndroidNativeEvent {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_service_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy: Option<AndroidSystemProxyInfo>,
 }
 
 #[cfg(target_os = "android")]
@@ -171,6 +188,31 @@ impl<R: Runtime> BcmAndroid<R> {
             sdk_int: 0,
             last_stop_reason: None,
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn get_system_proxy(&self) -> Result<AndroidSystemProxyInfo, String> {
+        self.mobile_handle
+            .run_mobile_plugin_async("getSystemProxy", serde_json::json!({}))
+            .await
+            .map_err(|e| format!("读取安卓系统代理失败: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn get_system_proxy(&self) -> Result<AndroidSystemProxyInfo, String> {
+        Ok(AndroidSystemProxyInfo::default())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn get_system_proxy_sync(&self) -> Result<AndroidSystemProxyInfo, String> {
+        self.mobile_handle
+            .run_mobile_plugin("getSystemProxy", serde_json::json!({}))
+            .map_err(|e| format!("读取安卓系统代理失败: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn get_system_proxy_sync(&self) -> Result<AndroidSystemProxyInfo, String> {
+        Ok(AndroidSystemProxyInfo::default())
     }
 
     #[cfg(target_os = "android")]
@@ -383,6 +425,10 @@ mod tests {
         assert!(kt_plugin.contains("openBatteryOptimizationSettings"));
         assert!(kt_plugin.contains("awaitNativeEvents"));
         assert!(kt_plugin.contains("NetworkCallback"));
+        assert!(kt_plugin.contains("onLinkPropertiesChanged"));
+        assert!(kt_plugin.contains("getSystemProxy"));
+        assert!(kt_plugin.contains("httpProxy"));
+        assert!(kt_plugin.contains("defaultProxy"));
         assert!(kt_plugin.contains("allocateNotificationId"));
         assert!(kt_plugin.contains("override fun onResume(activity: AppCompatActivity)"));
         assert!(kt_plugin.contains("override fun onPause(activity: AppCompatActivity)"));
@@ -444,5 +490,24 @@ mod tests {
         let enc = super::b64_encode(&sample);
         let dec = super::b64_decode(&enc).expect("decode");
         assert_eq!(dec.as_slice(), &sample);
+    }
+
+    #[test]
+    fn test_issue_627_android_native_event_parses_system_proxy_payload() {
+        let raw = r#"{
+            "type": "networkChanged",
+            "transport": "wifi",
+            "systemProxy": {
+                "httpsProxy": "http://127.0.0.1:7890",
+                "httpProxy": "http://127.0.0.1:7890",
+                "bypassRules": ["localhost", "127.0.0.1"]
+            }
+        }"#;
+        let ev: super::AndroidNativeEvent = serde_json::from_str(raw).expect("parse native event");
+        assert_eq!(ev.event_type, "networkChanged");
+        let proxy = ev.system_proxy.expect("system_proxy");
+        assert_eq!(proxy.https_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(proxy.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(proxy.bypass_rules, vec!["localhost", "127.0.0.1"]);
     }
 }

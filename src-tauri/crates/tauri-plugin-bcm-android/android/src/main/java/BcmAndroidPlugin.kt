@@ -6,8 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.ProxyInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -181,7 +183,14 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 if (registeredNetworkCallback != null) return
                 val active = cm.activeNetwork
                 val caps = active?.let { cm.getNetworkCapabilities(it) }
-                lastNetworkSignature = describeNetwork(active, caps)
+                val linkProps = active?.let {
+                    try {
+                        cm.getLinkProperties(it)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                lastNetworkSignature = describeNetwork(active, caps, linkProps)
                 networkBaselineReady = true
 
                 val cb = object : ConnectivityManager.NetworkCallback() {
@@ -191,14 +200,36 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                         } catch (_: Exception) {
                             null
                         }
-                        handleNetworkUpdate(network, nextCaps)
+                        val nextLinkProps = try {
+                            cm.getLinkProperties(network)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        handleNetworkUpdate(network, nextCaps, nextLinkProps)
                     }
 
                     override fun onCapabilitiesChanged(
                         network: Network,
                         networkCapabilities: NetworkCapabilities,
                     ) {
-                        handleNetworkUpdate(network, networkCapabilities)
+                        val nextLinkProps = try {
+                            cm.getLinkProperties(network)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        handleNetworkUpdate(network, networkCapabilities, nextLinkProps)
+                    }
+
+                    override fun onLinkPropertiesChanged(
+                        network: Network,
+                        linkProperties: LinkProperties,
+                    ) {
+                        val nextCaps = try {
+                            cm.getNetworkCapabilities(network)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        handleNetworkUpdate(network, nextCaps, linkProperties)
                     }
 
                     override fun onLost(network: Network) {
@@ -214,7 +245,14 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                                 null
                             }
                         }
-                        handleNetworkUpdate(nextActive, nextCaps)
+                        val nextLinkProps = nextActive?.let {
+                            try {
+                                cm.getLinkProperties(it)
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                        handleNetworkUpdate(nextActive, nextCaps, nextLinkProps)
                     }
                 }
                 cm.registerDefaultNetworkCallback(cb)
@@ -225,7 +263,95 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private fun describeNetwork(network: Network?, caps: NetworkCapabilities?): String {
+    private fun formatProxyHostPort(host: String, port: Int): String {
+        val clean = host.trim().trimStart('[').trimEnd(']')
+        return if (clean.contains(':')) "[$clean]:$port" else "$clean:$port"
+    }
+
+    private fun readJvmProxyPropertyUrl(hostKey: String, portKey: String, scheme: String): String? {
+        val host = System.getProperty(hostKey)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val port = System.getProperty(portKey)?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        return "$scheme://${formatProxyHostPort(host, port)}"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readSystemProxyJson(linkPropsOverride: LinkProperties? = null): JSONObject {
+        val cm = try {
+            activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        } catch (_: Exception) {
+            null
+        }
+        val proxyInfo: ProxyInfo? = try {
+            if (linkPropsOverride != null) {
+                linkPropsOverride.httpProxy
+            } else {
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    cm?.activeNetwork?.let { cm.getLinkProperties(it)?.httpProxy }
+                } else {
+                    null
+                }) ?: cm?.defaultProxy
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        var httpsProxy: String? = null
+        var httpProxy: String? = null
+        var allProxy: String? = null
+        var pacUrl: String? = null
+        val bypassRules = mutableListOf<String>()
+
+        if (proxyInfo != null) {
+            val host = proxyInfo.host?.trim()?.takeIf { it.isNotEmpty() }
+            val port = proxyInfo.port
+            val pac = proxyInfo.pacFileUrl?.toString()?.trim()?.takeIf {
+                it.isNotEmpty() && !it.equals("null", true) && !it.equals("about:blank", true)
+            }
+            if (host != null && port in 1..65535) {
+                val url = "http://${formatProxyHostPort(host, port)}"
+                httpsProxy = url
+                httpProxy = url
+            } else if (pac != null) {
+                pacUrl = pac
+            }
+            proxyInfo.exclusionList?.forEach { entry ->
+                val trimmed = entry?.trim()
+                if (!trimmed.isNullOrEmpty()) {
+                    bypassRules.add(trimmed)
+                }
+            }
+        }
+
+        if (httpsProxy == null && httpProxy == null && allProxy == null && pacUrl == null) {
+            httpsProxy = readJvmProxyPropertyUrl("https.proxyHost", "https.proxyPort", "http")
+            httpProxy = readJvmProxyPropertyUrl("http.proxyHost", "http.proxyPort", "http")
+            allProxy = readJvmProxyPropertyUrl("socksProxyHost", "socksProxyPort", "socks5h")
+            val nonProxy = System.getProperty("http.nonProxyHosts")?.trim()
+            if (!nonProxy.isNullOrEmpty()) {
+                nonProxy.split('|').map { it.trim() }.filter { it.isNotEmpty() }.forEach {
+                    bypassRules.add(it)
+                }
+            }
+        }
+
+        return JSONObject().apply {
+            if (httpsProxy != null) put("httpsProxy", httpsProxy)
+            if (httpProxy != null) put("httpProxy", httpProxy)
+            if (allProxy != null) put("allProxy", allProxy)
+            if (pacUrl != null) put("pacUrl", pacUrl)
+            if (bypassRules.isNotEmpty()) {
+                val arr = org.json.JSONArray()
+                bypassRules.distinct().forEach { arr.put(it) }
+                put("bypassRules", arr)
+            }
+        }
+    }
+
+    private fun describeNetwork(
+        network: Network?,
+        caps: NetworkCapabilities?,
+        linkProps: LinkProperties?,
+    ): String {
         if (network == null || caps == null) return "none"
         val transport = when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
@@ -234,7 +360,8 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
             else -> "other"
         }
-        return "$transport:${network.hashCode()}"
+        val proxySig = readSystemProxyJson(linkProps).toString()
+        return "$transport:${network.hashCode()}:$proxySig"
     }
 
     private fun transportKind(caps: NetworkCapabilities?): String {
@@ -248,8 +375,12 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private fun handleNetworkUpdate(network: Network?, caps: NetworkCapabilities?) {
-        val nextSig = describeNetwork(network, caps)
+    private fun handleNetworkUpdate(
+        network: Network?,
+        caps: NetworkCapabilities?,
+        linkProps: LinkProperties?,
+    ) {
+        val nextSig = describeNetwork(network, caps, linkProps)
         val shouldEmit = synchronized(networkCallbackLock) {
             if (!networkBaselineReady) {
                 lastNetworkSignature = nextSig
@@ -263,10 +394,12 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             }
         }
         if (shouldEmit && nextSig != "none") {
+            val proxyJson = readSystemProxyJson(linkProps)
             BcmMonitorForegroundService.pushNativeEvent(
                 JSONObject().apply {
                     put("type", "networkChanged")
                     put("transport", transportKind(caps))
+                    put("systemProxy", proxyJson)
                 },
             )
         }
@@ -315,16 +448,35 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    private fun toJsValue(value: Any?): Any? {
+        return when (value) {
+            null, JSONObject.NULL -> null
+            is JSONObject -> toJsObject(value)
+            is org.json.JSONArray -> {
+                val jsArr = JSArray()
+                for (i in 0 until value.length()) {
+                    jsArr.put(toJsValue(value.opt(i)))
+                }
+                jsArr
+            }
+            else -> value
+        }
+    }
+
+    private fun toJsObject(json: JSONObject): JSObject {
+        val obj = JSObject()
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            obj.put(k, toJsValue(json.opt(k)))
+        }
+        return obj
+    }
+
     private fun toJsArray(events: List<JSONObject>): JSArray {
         val arr = JSArray()
         for (ev in events) {
-            val obj = JSObject()
-            val keys = ev.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                obj.put(k, ev.opt(k))
-            }
-            arr.put(obj)
+            arr.put(toJsObject(ev))
         }
         return arr
     }
@@ -382,6 +534,11 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun getStatus(invoke: Invoke) {
         invoke.resolve(buildStatusObject())
+    }
+
+    @Command
+    fun getSystemProxy(invoke: Invoke) {
+        invoke.resolve(toJsObject(readSystemProxyJson()))
     }
 
     @Command

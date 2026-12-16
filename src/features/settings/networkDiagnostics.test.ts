@@ -144,6 +144,8 @@ describe('networkDiagnostics (#159 #190)', () => {
     expect(res.status).toBe('fallback');
     expect(res.systemProxyMissing).toBe(true);
     expect(res.guidance).toContain('未检测到已开启的系统代理');
+    expect(res.guidance).toContain('Android');
+    expect(res.guidance).toContain('KDE');
     expect(res.quickActions.map((a) => a.kind)).toContain('open_custom');
   });
 });

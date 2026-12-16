@@ -420,6 +420,7 @@ describe('Issue #549 Frontend Render & Bridge Coalescing Regressions', () => {
       last_liq_at_ms: null,
       total_frames: 1,
       total_liq_events: 0,
+      dropped_events: 0,
     });
 
     const elfItems: ElfAnomalyItem[] = Array.from({ length: 120 }, (_, i) => ({
@@ -583,6 +584,7 @@ describe('Issue #549 Frontend Render & Bridge Coalescing Regressions', () => {
       last_liq_at_ms: now - 10_000,
       total_frames: 5,
       total_liq_events: 1,
+      dropped_events: 0,
     });
     // Historical liquidation already counted into overview.liq_long_1h_usdt (timestamp <= fetched_at_ms)
     store.pushLiquidation({

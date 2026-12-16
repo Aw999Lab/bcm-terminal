@@ -171,7 +171,7 @@ export function analyzeNetworkHealth(
     let quickActions: NetworkQuickAction[];
     if (proxyMode.kind === 'system_proxy') {
       guidance = systemProxyMissing
-        ? '当前「跟随本机系统代理」未检测到已开启的系统代理（或直连均失败）。请开启本机代理软件后重测，或切回「免梯直连优先」/「固定自定义代理地址」。'
+        ? '当前「跟随本机系统代理」未检测到已开启的系统代理（或 Android 未配置 Wi-Fi HTTP 代理、仅配 PAC 自动脚本、仅设 HTTP_PROXY 未设 HTTPS_PROXY）。请开启并补全本机代理后重测，或切回「免梯直连优先」/「固定自定义代理地址」。'
         : '当前「跟随本机系统代理」下全部节点不可达（可能代理端口未就绪或出口节点受限）。建议更换新加坡/日本/香港节点后重测，或切回「免梯直连优先」/「固定自定义代理地址」。';
       quickActions = [
         { kind: 'switch_direct', label: '切回免梯直连优先' },
@@ -234,7 +234,7 @@ export function analyzeNetworkHealth(
       }
     } else if (proxyMode.kind === 'system_proxy' && systemProxyMissing) {
       guidance =
-        '当前选择「跟随本机系统代理」，但未检测到已开启的系统代理（macOS / Linux 请确认代理软件已开启「系统代理」接管），当前已按直连模式探测且部分节点受限；请开启代理软件后重测，或配置「固定自定义代理地址」。';
+        '当前选择「跟随本机系统代理」，但未检测到已开启的系统代理（macOS / Linux GNOME·KDE 请确认开启「系统代理」或设置 HTTPS_PROXY；Android 仅支持系统 Wi-Fi HTTP 代理，VPN 分流请改用「固定自定义代理地址」），当前已按直连模式探测且部分节点受限；请开启代理软件后重测，或配置「固定自定义代理地址」。';
       quickActions = [
         { kind: 'open_custom', label: '配置自定义代理' },
         { kind: 'switch_direct', label: '切回免梯直连优先' },

@@ -486,6 +486,12 @@ function getLiqStreamBadgeMeta(
   ) {
     return { text: `已连通 (${route}) · 行情流停滞`, color: 'var(--color-PrimaryYellow)' };
   }
+  if (status.dropped_events > 0) {
+    return {
+      text: `已连通 (${route}) · 高峰限流丢包 ${status.dropped_events}`,
+      color: 'var(--color-PrimaryYellow)',
+    };
+  }
   return { text: `已连通 (${route}) · 实时收包中`, color: 'var(--color-Buy)' };
 }
 

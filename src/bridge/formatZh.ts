@@ -131,6 +131,14 @@ export function formatUserErrorZh(
             : 'generic');
 
   if (
+    normalized.startsWith('系统仅配置了 PAC') ||
+    normalized.startsWith('仅检测到 HTTP_PROXY') ||
+    normalized.startsWith('未检测到系统代理')
+  ) {
+    return normalized;
+  }
+
+  if (
     !isTestnetError &&
     (normalized.includes('-1121') ||
       lower.includes('invalid symbol') ||

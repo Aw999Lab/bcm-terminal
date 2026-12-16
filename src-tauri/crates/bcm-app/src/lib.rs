@@ -1315,6 +1315,10 @@ pub fn run() {
                 bcm_storage::register_android_keystore_bridge(Arc::new(
                     AppAndroidKeystoreBridge(app.handle().clone()),
                 ));
+                use tauri_plugin_bcm_android::BcmAndroidExt;
+                if let Ok(info) = app.bcm_android().get_system_proxy_sync() {
+                    commands::AppCoreState::apply_android_system_proxy_info(info);
+                }
             }
             let preacquired = setup_lock.lock().ok().and_then(|mut g| g.take());
             let (state, _resolution) = initialize_app_core_state_for_startup_with_lock(

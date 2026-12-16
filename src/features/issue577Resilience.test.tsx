@@ -205,6 +205,8 @@ describe('Issue #577 weak-network resilience, stale indicators & online recovery
         connected_at_ms: Date.now(),
         last_frame_at_ms: Date.now(),
         reconnect_count: 2,
+        dropped_frames: 0,
+        resync_seq: 0,
       });
     });
 

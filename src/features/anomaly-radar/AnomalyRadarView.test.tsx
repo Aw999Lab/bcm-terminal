@@ -353,6 +353,7 @@ describe('AnomalyRadarView liquidation stream telemetry, clean titles, and categ
           last_liq_at_ms: null,
           total_frames: 0,
           total_liq_events: 0,
+          dropped_events: 0,
         }}
         rules={[]}
         ruleConfig={DEFAULT_RULE_CONFIG}
@@ -396,6 +397,7 @@ describe('AnomalyRadarView liquidation stream telemetry, clean titles, and categ
           last_liq_at_ms: null,
           total_frames: 0,
           total_liq_events: 0,
+          dropped_events: 0,
         }}
         rules={[]}
         ruleConfig={DEFAULT_RULE_CONFIG}
@@ -425,6 +427,7 @@ describe('AnomalyRadarView liquidation stream telemetry, clean titles, and categ
           last_liq_at_ms: null,
           total_frames: 42,
           total_liq_events: 0,
+          dropped_events: 0,
         }}
         rules={[]}
         ruleConfig={DEFAULT_RULE_CONFIG}
@@ -437,6 +440,35 @@ describe('AnomalyRadarView liquidation stream telemetry, clean titles, and categ
     );
     expect(screen.getByText('已连通 (代理) · 实时收包中')).toBeInTheDocument();
     expect(screen.getByText(/已收包 42 帧/)).toBeInTheDocument();
+
+    rerender(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        elfItems={[]}
+        liveLiqs={[]}
+        anomalyWsStatus={{
+          connected: true,
+          active_endpoint: 'fstream.binance.com/market',
+          using_proxy: true,
+          last_error: null,
+          connected_at_ms: Date.now() - 5000,
+          last_frame_at_ms: Date.now() - 500,
+          last_liq_at_ms: Date.now() - 500,
+          total_frames: 45,
+          total_liq_events: 10,
+          dropped_events: 3,
+        }}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+    expect(screen.getByText('已连通 (代理) · 高峰限流丢包 3')).toBeInTheDocument();
   });
 
   it('distinguishes empty filter state with threshold guidance from initial scanning state (#239)', async () => {
@@ -880,6 +912,7 @@ describe('AnomalyRadarView invalid symbol resilience, leaderboard preservation, 
           last_liq_at_ms: Date.now(),
           total_frames: 10,
           total_liq_events: 1,
+          dropped_events: 0,
         }}
         rules={[
           {
@@ -1048,6 +1081,7 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
       last_liq_at_ms: null,
       total_frames: 5,
       total_liq_events: 1,
+      dropped_events: 0,
     });
 
     const commits: string[] = [];
