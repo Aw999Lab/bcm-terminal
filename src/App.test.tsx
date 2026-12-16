@@ -7693,4 +7693,154 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={sandboxBridge} />);
     expect(await screen.findByRole('button', { name: '模拟信号弹窗' })).toBeInTheDocument();
   }, 15000);
+
+  it('surfaces startup and online resync checkAppUpdate error in settings drawer (#629)', async () => {
+    const user = userEvent.setup();
+    const checkAppUpdate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('GitHub API request timed out'))
+      .mockRejectedValueOnce(new Error('proxy connection refused'));
+    const bridge = createMockBridge({ checkAppUpdate });
+
+    render(<App bridge={bridge} />);
+    await waitFor(() => {
+      expect(checkAppUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
+    await user.click(await screen.findByRole('tab', { name: '版本更新' }));
+
+    expect(screen.queryByText(/尚未完成在线更新检查/)).not.toBeInTheDocument();
+    const alertBox = await screen.findByRole('alert');
+    expect(alertBox).toHaveTextContent(/超时|GitHub|网络|代理/);
+
+    // Online recovery retry error also updates updateError
+    act(() => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await waitFor(() => {
+      expect(checkAppUpdate).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/代理|连接被拒绝|网络/);
+    });
+  }, 15000);
+
+  it('syncs settings-updated events in main App when idle and shows alert-overlay-fallback toast on desktop (#634)', async () => {
+    let settingsCb: ((s: Awaited<ReturnType<BcmBridge['getSettings']>>) => void) | null = null;
+    let fallbackCb: ((ev: Parameters<BcmBridge['onAlertEvent']>[0] extends (ev: infer E) => void ? E : never) => void) | null = null;
+    let silentCb: ((ev: Parameters<BcmBridge['onAlertToastSilentUpdate']>[0] extends (ev: infer E) => void ? E : never) => void) | null = null;
+    const bridge = createMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({
+        profile: null,
+        sandbox: false,
+        has_alert_overlay: true,
+        app_version: '0.5.37',
+        db_degraded: false,
+      }),
+      onSettingsUpdated: vi.fn().mockImplementation(async (cb) => {
+        settingsCb = cb;
+        return () => {};
+      }),
+      onAlertOverlayFallback: vi.fn().mockImplementation(async (cb) => {
+        fallbackCb = cb;
+        return () => {};
+      }),
+      onAlertToastSilentUpdate: vi.fn().mockImplementation(async (cb) => {
+        silentCb = cb;
+        return () => {};
+      }),
+    });
+    const baseSettings = await bridge.getSettings();
+
+    render(<App bridge={bridge} />);
+    await waitFor(() => {
+      expect(settingsCb).not.toBeNull();
+      expect(fallbackCb).not.toBeNull();
+      expect(silentCb).not.toBeNull();
+    });
+
+    act(() => {
+      settingsCb?.({
+        ...baseSettings,
+        theme: 'Light',
+        popup_enabled: true,
+      });
+    });
+    await waitFor(() => {
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    });
+
+    // Redacted custom_proxy echo after local save must preserve plaintext URL and not re-probe/invalidate caches
+    const clearCallsBeforeProxy = vi.mocked(bridge.getEndpointHealth).mock.calls.length;
+    await act(async () => {
+      settingsCb?.({
+        ...baseSettings,
+        theme: 'Light',
+        popup_enabled: true,
+        proxy_mode: { kind: 'custom_proxy', url: 'http://user:secret@127.0.0.1:7890' },
+      });
+    });
+    act(() => {
+      settingsCb?.({
+        ...baseSettings,
+        theme: 'Light',
+        popup_enabled: true,
+        proxy_mode: { kind: 'custom_proxy', url: 'http://***:***@127.0.0.1:7890' },
+      });
+    });
+    expect(vi.mocked(bridge.getEndpointHealth).mock.calls.length).toBe(clearCallsBeforeProxy);
+
+    // While a local theme/settings save is in-flight, stale backend settings-updated must NOT clobber local state
+    let resolveSave!: () => void;
+    const pendingSave = new Promise<void>((res) => {
+      resolveSave = res;
+    });
+    vi.mocked(bridge.saveSettings).mockImplementationOnce(() => pendingSave);
+    fireEvent.click(screen.getByRole('button', { name: '切换主题' }));
+    await waitFor(() => {
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    });
+    act(() => {
+      settingsCb?.({
+        ...baseSettings,
+        theme: 'Light',
+        popup_enabled: true,
+      });
+    });
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    await act(async () => {
+      resolveSave();
+      await Promise.resolve();
+    });
+
+    // Even on desktop with has_alert_overlay=true and popup_enabled=true, alert-overlay-fallback must render and survive silent updates
+    act(() => {
+      fallbackCb?.({
+        id: 'fallback-1',
+        category: 'MarketAnomaly',
+        severity: 'Important',
+        cooldown_key: 'fb:1',
+        title: 'BTCUSDT 突破 98000',
+        summary: '独立悬浮窗建窗失败，回退主窗展示',
+        symbol: 'BTCUSDT',
+        timestamp_ms: Date.now(),
+      });
+    });
+    expect(await screen.findByTestId('signal-toast-title')).toHaveTextContent('BTCUSDT 突破 98000');
+
+    act(() => {
+      silentCb?.({
+        id: 'fallback-1',
+        category: 'MarketAnomaly',
+        severity: 'Important',
+        cooldown_key: 'fb:1',
+        title: 'BTCUSDT 突破 98500',
+        summary: '静默刷新最新价格',
+        symbol: 'BTCUSDT',
+        timestamp_ms: Date.now(),
+      });
+    });
+    expect(await screen.findByTestId('signal-toast-title')).toHaveTextContent('BTCUSDT 突破 98500');
+  }, 15000);
 });

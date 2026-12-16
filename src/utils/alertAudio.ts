@@ -309,13 +309,19 @@ export interface PlayAlertAudioOutcome {
   speechAttempted: boolean;
   fallbackToTone: boolean;
   audioUnavailable: boolean;
+  audioSuspended?: boolean;
 }
 
-export function playFinancialChime(urgent = false): boolean {
+function didSpeechEngineDropUtterance(
+  synth: SpeechSynthesis,
+  voices: SpeechSynthesisVoice[],
+): boolean {
+  return voices.length === 0 && !synth.speaking && !synth.pending;
+}
+
+function scheduleChimeNodes(ctx: AudioContext, urgent: boolean): boolean {
   const nowMs = Date.now();
-  if (nowMs - lastChimeAtMs < CHIME_COALESCE_MS) return true;
-  const ctx = getAudioContext();
-  if (!ctx) return false;
+  if (lastChimeAtMs > 0 && nowMs - lastChimeAtMs < CHIME_COALESCE_MS) return true;
 
   stopScheduledChimes();
 
@@ -374,6 +380,36 @@ export function playFinancialChime(urgent = false): boolean {
   }
 }
 
+export function playFinancialChime(urgent = false): boolean {
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+  if (ctx.state === 'running') {
+    return scheduleChimeNodes(ctx, urgent);
+  }
+  if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+    const epochAtCall = playbackEpoch;
+    try {
+      void ctx
+        .resume()
+        ?.then(() => {
+          if (
+            playbackEpoch === epochAtCall &&
+            activeAudioCtx === ctx &&
+            ctx.state === 'running'
+          ) {
+            scheduleChimeNodes(ctx, urgent);
+          }
+        })
+        .catch(() => {
+          // Ignore autoplay rejection when background IPC fires before user gesture
+        });
+    } catch {
+      // Ignore resume invocation errors
+    }
+  }
+  return false;
+}
+
 export function stopAlertAudio(): void {
   if (pendingSpeechTimer !== null) {
     clearTimeout(pendingSpeechTimer);
@@ -412,6 +448,7 @@ export function playAlertAudio(
       speechAttempted: false,
       fallbackToTone: false,
       audioUnavailable: !tonePlayed,
+      audioSuspended: !tonePlayed && activeAudioCtx?.state === 'suspended',
     };
   }
 
@@ -432,6 +469,7 @@ export function playAlertAudio(
       speechAttempted: false,
       fallbackToTone: fallbackTriggered,
       audioUnavailable: !tonePlayed,
+      audioSuspended: !tonePlayed && activeAudioCtx?.state === 'suspended',
     };
   }
 
@@ -464,8 +502,15 @@ export function playAlertAudio(
         pendingSpeechTimer = null;
         if (playbackEpoch !== currentEpoch) return;
         try {
-          if (isSpeechSynthesisSupported()) {
-            window.speechSynthesis.speak(utter);
+          if (!isSpeechSynthesisSupported()) {
+            triggerVoiceFallbackChime();
+            return;
+          }
+          const currentSynth = window.speechSynthesis;
+          currentSynth.speak(utter);
+          const latestVoices = refreshCachedVoices();
+          if (didSpeechEngineDropUtterance(currentSynth, latestVoices)) {
+            triggerVoiceFallbackChime();
           }
         } catch {
           triggerVoiceFallbackChime();
@@ -473,11 +518,9 @@ export function playAlertAudio(
       }, SPEECH_AFTER_CANCEL_DELAY_MS);
     } else {
       synth.speak(utter);
-      if (voices.length === 0 && !synth.speaking && !synth.pending) {
+      if (didSpeechEngineDropUtterance(synth, voices)) {
         speechAttempted = false;
-        if (mode === 'voice_only') {
-          triggerVoiceFallbackChime();
-        }
+        triggerVoiceFallbackChime();
       }
     }
     return {
@@ -486,6 +529,7 @@ export function playAlertAudio(
       speechAttempted,
       fallbackToTone: fallbackTriggered,
       audioUnavailable: !tonePlayed && !speechAttempted,
+      audioSuspended: !tonePlayed && activeAudioCtx?.state === 'suspended',
     };
   } catch {
     triggerVoiceFallbackChime();
@@ -495,6 +539,7 @@ export function playAlertAudio(
       speechAttempted: false,
       fallbackToTone: fallbackTriggered,
       audioUnavailable: !tonePlayed,
+      audioSuspended: !tonePlayed && activeAudioCtx?.state === 'suspended',
     };
   }
 }

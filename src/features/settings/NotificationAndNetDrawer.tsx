@@ -1751,7 +1751,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       settings.alert_sound_mode,
                     );
                     if (outcome.audioUnavailable) {
-                      setAudioPreviewStatus('当前设备无法播放音频提示，请检查浏览器或系统音量设置');
+                      setAudioPreviewStatus(
+                        outcome.audioSuspended
+                          ? '音频引擎尚未解锁（请先点击页面任意位置或检查系统静音状态后重试）'
+                          : '当前设备无法播放音频提示，请检查浏览器或系统音量设置',
+                      );
                     } else if (outcome.fallbackToTone) {
                       setAudioPreviewStatus('当前系统暂不支持人声朗读，已自动回退播放清脆提示音');
                     } else if (outcome.mode === 'chime_only') {
@@ -1815,12 +1819,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </button>
                 </div>
               )}
-              {!isSpeechSynthesisSupported() && (
+              {(!isSpeechSynthesisSupported() || mobileStatus?.supported) && (
                 <div
                   data-testid="speech-synthesis-unsupported-hint"
                   style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}
                 >
-                  当前设备暂不支持人声朗读，选择「仅自然人声播报」时将自动回退为清脆提示音与系统通知提醒。
+                  {mobileStatus?.supported
+                    ? '当前移动端 WebView 人声朗读仅桌面端稳定可用，触发告警或选择「仅自然人声播报」时将自动回退为清脆提示音与系统通知提醒。'
+                    : '当前设备暂不支持人声朗读，选择「仅自然人声播报」时将自动回退为清脆提示音与系统通知提醒。'}
                 </div>
               )}
               {mobileStatus?.supported && (
@@ -3346,7 +3352,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     : checkingUpdate || backgroundCheckingUpdate
                       ? '正在获取 GitHub Releases 最新安全版本信息...'
                       : !updateInfo
-                        ? '尚未完成在线更新检查（可能处于试用预览模式或网络受限），请点击下方“检查更新”手动核验（会复用你配置的自定义代理）。'
+                        ? updateError
+                          ? '自动检查在线更新失败，请查看下方错误原因或点击“检查更新”重试。'
+                          : '尚未完成在线更新检查（可能处于试用预览模式或网络受限），请点击下方“检查更新”手动核验（会复用你配置的自定义代理）。'
                         : '当前已是最新版本（支持开机自动检查与下方“检查更新”手动触发，会复用你配置的自定义代理）。'}
                 </div>
               )}

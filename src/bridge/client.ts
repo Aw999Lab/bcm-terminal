@@ -142,6 +142,16 @@ const rawDefaultBridge: BcmBridge = {
     return () => {};
   },
 
+  async onAlertOverlayFallback(cb: (ev: AlertEvent) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<AlertEvent>('alert-overlay-fallback', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
   async saveSettings(settings: AppSettings) {
     if (isTauriRuntime()) {
       await invoke('save_settings', { settings });

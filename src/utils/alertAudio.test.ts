@@ -412,4 +412,158 @@ describe('alertAudio', () => {
       Object.defineProperty(window, 'speechSynthesis', prevDescriptor);
     }
   });
+
+  it('falls back to chime in delayed speech branch when empty-voice WebView drops utterance (#629)', () => {
+    vi.useFakeTimers();
+    const oscStarts: number[] = [];
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      lang = '';
+      rate = 1;
+      pitch = 1;
+      voice: SpeechSynthesisVoice | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    });
+    vi.stubGlobal('AudioContext', class {
+      currentTime = 0;
+      state = 'running';
+      destination = {};
+      resume = vi.fn();
+      createOscillator = vi.fn(() => ({
+        type: 'sine',
+        frequency: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        start: vi.fn((t: number) => oscStarts.push(t)),
+        stop: vi.fn(),
+        onended: null as null | (() => void),
+      }));
+      createGain = vi.fn(() => ({
+        gain: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn(), cancelScheduledValues: vi.fn() },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+    });
+
+    const synth = {
+      speaking: true,
+      pending: false,
+      cancel: () => {
+        synth.speaking = false;
+      },
+      getVoices: () => [],
+      speak: vi.fn(),
+    };
+    const prevDescriptor = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: synth,
+    });
+
+    try {
+      const outcome = playAlertAudio(
+        { title: 'BTCUSDT 信号', summary: '测试延迟兜底', symbol: 'BTCUSDT' },
+        'voice_only',
+      );
+      expect(outcome.speechAttempted).toBe(true);
+      expect(oscStarts).toHaveLength(0);
+
+      vi.advanceTimersByTime(100);
+      expect(synth.speak).toHaveBeenCalledTimes(1);
+      expect(oscStarts.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+      if (prevDescriptor) {
+        Object.defineProperty(window, 'speechSynthesis', prevDescriptor);
+      }
+    }
+  });
+
+  it('reports tonePlayed=false and audioUnavailable=true when AudioContext stays suspended (#629)', () => {
+    const oscStarts: number[] = [];
+    vi.stubGlobal('AudioContext', class {
+      currentTime = 0;
+      state: AudioContextState = 'suspended';
+      destination = {};
+      resume = vi.fn().mockRejectedValue(new Error('NotAllowedError'));
+      createOscillator = vi.fn(() => ({
+        type: 'sine',
+        frequency: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        start: vi.fn((t: number) => oscStarts.push(t)),
+        stop: vi.fn(),
+        onended: null as null | (() => void),
+      }));
+      createGain = vi.fn(() => ({
+        gain: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn(), cancelScheduledValues: vi.fn() },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+    });
+
+    const first = playAlertAudio(
+      { title: 'ETHUSDT 信号', summary: '未解锁音频测试', symbol: 'ETHUSDT' },
+      'chime_only',
+    );
+    expect(first.tonePlayed).toBe(false);
+    expect(first.audioUnavailable).toBe(true);
+    expect(oscStarts).toHaveLength(0);
+
+    const second = playAlertAudio(
+      { title: 'SOLUSDT 信号', summary: '连续未解锁测试', symbol: 'SOLUSDT' },
+      'chime_only',
+    );
+    expect(second.tonePlayed).toBe(false);
+    expect(second.audioUnavailable).toBe(true);
+  });
+
+  it('plays chime once async AudioContext.resume() resolves to running (#629)', async () => {
+    const oscStarts: number[] = [];
+    let resolveResume!: () => void;
+    vi.stubGlobal('AudioContext', class {
+      currentTime = 0;
+      state: AudioContextState = 'suspended';
+      destination = {};
+      resume = vi.fn(
+        () =>
+          new Promise<void>((res) => {
+            resolveResume = () => {
+              this.state = 'running';
+              res();
+            };
+          }),
+      );
+      createOscillator = vi.fn(() => ({
+        type: 'sine',
+        frequency: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        start: vi.fn((t: number) => oscStarts.push(t)),
+        stop: vi.fn(),
+        onended: null as null | (() => void),
+      }));
+      createGain = vi.fn(() => ({
+        gain: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn(), cancelScheduledValues: vi.fn() },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+    });
+
+    const outcome = playAlertAudio(
+      { title: 'BTCUSDT 信号', summary: '异步解锁测试', symbol: 'BTCUSDT' },
+      'chime_only',
+    );
+    expect(outcome.tonePlayed).toBe(false);
+    expect(outcome.audioSuspended).toBe(true);
+    expect(oscStarts).toHaveLength(0);
+
+    resolveResume();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(oscStarts.length).toBeGreaterThanOrEqual(2);
+  });
 });
