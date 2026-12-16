@@ -164,9 +164,18 @@ try {
     Write-Host "==> Pre-flight check: ensure desktop release binary passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if fresh local release binary exists)..." -ForegroundColor Cyan
     $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or [bool]$IsWindows
     $headTime = [datetime]::Parse(((git log -1 --format=%cI HEAD) | Out-String).Trim())
+    $checkEnvLib = [System.IO.Path]::Combine($PSScriptRoot, "lib", "check-env.ps1")
+    if (Test-Path -LiteralPath $checkEnvLib) {
+        . $checkEnvLib
+    }
+    $sharedCargoTarget = if (Get-Command Resolve-SharedCargoTargetDir -ErrorAction SilentlyContinue) {
+        Resolve-SharedCargoTargetDir -RepoRoot $RepoRoot -CurrentTargetDir $env:CARGO_TARGET_DIR
+    } else {
+        $null
+    }
     $targetRoots = [System.Collections.Generic.List[string]]::new()
     $seenTargetRoots = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($rawTargetRoot in @($env:CARGO_TARGET_DIR, ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target")))) {
+    foreach ($rawTargetRoot in @($env:CARGO_TARGET_DIR, $sharedCargoTarget, ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target")))) {
         if ([string]::IsNullOrWhiteSpace($rawTargetRoot)) { continue }
         try {
             $trimmedRoot = $rawTargetRoot.Trim()
@@ -206,20 +215,41 @@ try {
             if (Test-Path -LiteralPath $concurrencyLib) {
                 . $concurrencyLib
             }
+            $sandboxRepoRoot = if (Get-Command Get-CanonicalRepoFamilyRoot -ErrorAction SilentlyContinue) {
+                $canon = Get-CanonicalRepoFamilyRoot -PathHint $RepoRoot
+                if ($canon) { $canon } else { $RepoRoot }
+            } else {
+                $RepoRoot
+            }
             $sandboxIds = [System.Collections.Generic.HashSet[int]]::new()
             if (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue) {
-                foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $RepoRoot)) {
+                foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $sandboxRepoRoot)) {
                     [void]$sandboxIds.Add([int]$sp.ProcessId)
                 }
             }
-            if (Get-Command Get-SandboxProcess -ErrorAction SilentlyContinue) {
-                $recProc = Get-SandboxProcess -RepoRoot $RepoRoot
+            if (Get-Command Get-AllSandboxInstances -ErrorAction SilentlyContinue) {
+                foreach ($inst in (Get-AllSandboxInstances -RepoRoot $sandboxRepoRoot)) {
+                    if ($inst.pid) {
+                        try {
+                            $instProc = Get-Process -Id ([int]$inst.pid) -ErrorAction SilentlyContinue
+                            if ($instProc -and -not $instProc.HasExited) {
+                                [void]$sandboxIds.Add([int]$inst.pid)
+                            }
+                        } catch {
+                            # Process exited or access denied while inspecting PID
+                        }
+                    }
+                }
+            } elseif (Get-Command Get-SandboxProcess -ErrorAction SilentlyContinue) {
+                $recProc = Get-SandboxProcess -RepoRoot $sandboxRepoRoot
                 if ($recProc) { [void]$sandboxIds.Add([int]$recProc.Id) }
             }
             $nonSandboxClient = @(Get-Process -ErrorAction SilentlyContinue |
                 Where-Object {
                     (($_.ProcessName -eq "binance-copy-monitor") -or ($_.ProcessName -eq "binance-copy-mo") -or ($_.Path -and ([System.IO.Path]::GetFileNameWithoutExtension($_.Path) -eq "binance-copy-monitor"))) -and
-                    (-not $sandboxIds.Contains([int]$_.Id))
+                    (-not $sandboxIds.Contains([int]$_.Id)) -and
+                    (-not ($_.Path -and ($_.Path -match '[\\/]dogfood-runs[\\/]bin[\\/]'))) -and
+                    ($isWinHost -or -not ((& ps eww -p ([int]$_.Id) 2>$null | Out-String) -match '\bBCM_PROFILE=dogfood'))
                 })
             $userWv = if ($isWinHost) {
                 @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
@@ -232,8 +262,14 @@ try {
                 $smokeDeadline = (Get-Date).AddMinutes(3)
                 while ($true) {
                     $global:LASTEXITCODE = 0
-                    & ([System.IO.Path]::Combine($PSScriptRoot, "dogfood", "launch-smoke.ps1")) -Sandbox -Exe $candidate -Seconds 20 -StopAfterSmoke -Port 9334
-                    $smokeExit = $LASTEXITCODE
+                    $prevEap = $ErrorActionPreference
+                    $ErrorActionPreference = "Continue"
+                    try {
+                        & ([System.IO.Path]::Combine($PSScriptRoot, "dogfood", "launch-smoke.ps1")) -Sandbox -Exe $candidate -Seconds 20 -StopAfterSmoke -Port 9334
+                        $smokeExit = $LASTEXITCODE
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
                     if ($smokeExit -eq 0) { break }
                     if ($smokeExit -eq 2) {
                         if ((Get-Date) -ge $smokeDeadline) {
@@ -248,20 +284,57 @@ try {
                 break
             }
             $smokeDeadline = (Get-Date).AddMinutes(20)
-            while ($true) {
-                $global:LASTEXITCODE = 0
-                & (Join-Path $PSScriptRoot "smoke-launch.ps1") -Exe $candidate -Seconds 15 -CheckSecondInstance
-                $smokeExit = $LASTEXITCODE
-                if ($smokeExit -eq 0) { break }
-                if ($smokeExit -eq 2) {
-                    if ((Get-Date) -ge $smokeDeadline) {
-                        throw "Refusing to cut release tag '$Tag': smoke-launch stayed BLOCKED for 20 minutes on $candidate."
-                    }
-                    Write-Host "Pre-flight smoke-launch BLOCKED by concurrent harness/instance; waiting 20s to retry..." -ForegroundColor Yellow
-                    Start-Sleep -Seconds 20
-                    continue
+            $isolateLocalSmoke = ($env:GITHUB_ACTIONS -ne 'true')
+            $localSmokeDataDir = $null
+            $prevSmokeEnv = @{}
+            if ($isolateLocalSmoke) {
+                $tmpBase = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+                $localSmokeDataDir = Join-Path $tmpBase ("bcm-release-smoke-data-{0}" -f ([guid]::NewGuid().ToString("N")))
+                New-Item -ItemType Directory -Force -Path $localSmokeDataDir | Out-Null
+                foreach ($k in @("BCM_SMOKE_DATA_DIR", "HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA")) {
+                    $prevSmokeEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process")
                 }
-                throw "Refusing to cut release tag '$Tag': smoke-launch failed (exit=$smokeExit) on $candidate."
+                $env:BCM_SMOKE_DATA_DIR = $localSmokeDataDir
+                $env:HOME = $localSmokeDataDir
+                $env:XDG_DATA_HOME = $localSmokeDataDir
+                $env:APPDATA = $localSmokeDataDir
+                $env:LOCALAPPDATA = $localSmokeDataDir
+            }
+            try {
+                while ($true) {
+                    $global:LASTEXITCODE = 0
+                    $prevEap = $ErrorActionPreference
+                    $ErrorActionPreference = "Continue"
+                    try {
+                        & (Join-Path $PSScriptRoot "smoke-launch.ps1") -Exe $candidate -Seconds 15 -CheckSecondInstance
+                        $smokeExit = $LASTEXITCODE
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
+                    if ($smokeExit -eq 0) { break }
+                    if ($smokeExit -eq 2) {
+                        if ((Get-Date) -ge $smokeDeadline) {
+                            throw "Refusing to cut release tag '$Tag': smoke-launch stayed BLOCKED for 20 minutes on $candidate."
+                        }
+                        Write-Host "Pre-flight smoke-launch BLOCKED by concurrent harness/instance; waiting 20s to retry..." -ForegroundColor Yellow
+                        Start-Sleep -Seconds 20
+                        continue
+                    }
+                    throw "Refusing to cut release tag '$Tag': smoke-launch failed (exit=$smokeExit) on $candidate."
+                }
+            } finally {
+                if ($isolateLocalSmoke) {
+                    foreach ($k in $prevSmokeEnv.Keys) {
+                        if ($null -eq $prevSmokeEnv[$k]) {
+                            Remove-Item -LiteralPath ("Env:{0}" -f $k) -ErrorAction SilentlyContinue
+                        } else {
+                            [System.Environment]::SetEnvironmentVariable($k, $prevSmokeEnv[$k], "Process")
+                        }
+                    }
+                    if ($localSmokeDataDir -and (Test-Path -LiteralPath $localSmokeDataDir)) {
+                        Remove-Item -LiteralPath $localSmokeDataDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
             }
             break
         }

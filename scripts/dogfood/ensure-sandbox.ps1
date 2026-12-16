@@ -60,11 +60,14 @@ $smokeArgs = @(
     "-Sandbox"
 )
 $waitDeadline = (Get-Date).AddSeconds([Math]::Max(0, $WaitConcurrentSeconds))
+$smokeOut = $null
+$smokeErr = $null
 try {
     while ($true) {
         $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-        $smokeOut = Join-Path $TmpDir "ensure-$stamp.stdout.log"
-        $smokeErr = Join-Path $TmpDir "ensure-$stamp.stderr.log"
+        $logNonce = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+        $smokeOut = Join-Path $TmpDir "ensure-$stamp-$PID-$logNonce.stdout.log"
+        $smokeErr = Join-Path $TmpDir "ensure-$stamp-$PID-$logNonce.stderr.log"
 
         $smokeStart = @{
             FilePath = $pwshPath
@@ -79,14 +82,13 @@ try {
         }
         $sp = Start-Process @smokeStart
         $sp.WaitForExit()
-        $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
-        $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
+        $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
+        $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
+        Remove-Item -LiteralPath $smokeOut, $smokeErr -Force -ErrorAction SilentlyContinue
         if ($sp.ExitCode -eq 0) {
-            Remove-Item -LiteralPath $smokeOut, $smokeErr -Force -ErrorAction SilentlyContinue
             break
         }
         if ($sp.ExitCode -eq 2) {
-            Remove-Item -LiteralPath $smokeOut, $smokeErr -Force -ErrorAction SilentlyContinue
             $isConcurrentBlock = $outText -match 'Concurrent dogfood/smoke process detected'
             $remainingSec = ($waitDeadline - (Get-Date)).TotalSeconds
             if ($isConcurrentBlock -and $remainingSec -gt 0) {
@@ -101,6 +103,8 @@ try {
         throw "launch-smoke failed (exit=$($sp.ExitCode)): $outText`n$errText"
     }
 } finally {
+    if ($smokeOut) { Remove-Item -LiteralPath $smokeOut -Force -ErrorAction SilentlyContinue }
+    if ($smokeErr) { Remove-Item -LiteralPath $smokeErr -Force -ErrorAction SilentlyContinue }
     if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
         Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot
     }
@@ -115,7 +119,7 @@ try {
     $cdpListening = $false
 }
 
-$sandboxProc = Get-SandboxProcess -RepoRoot $RepoRoot
+$sandboxProc = Get-SandboxProcess -RepoRoot $RepoRoot -Port $Port
 $sandboxPid = if ($sandboxProc) { [int]$sandboxProc.Id } else { 0 }
 
 if ((-not $isWinHost) -and (-not $cdpListening)) {

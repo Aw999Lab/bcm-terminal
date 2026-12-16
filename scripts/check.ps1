@@ -137,7 +137,7 @@ try {
     $hasBuildVite = $false
     if (Test-Path -LiteralPath $pkgJsonPath) {
         try {
-            $pkgMeta = Get-Content -LiteralPath $pkgJsonPath -Raw | ConvertFrom-Json
+            $pkgMeta = Get-Content -LiteralPath $pkgJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($pkgMeta.scripts -and ($pkgMeta.scripts.PSObject.Properties.Name -contains "build:vite")) {
                 $hasBuildVite = $true
             }

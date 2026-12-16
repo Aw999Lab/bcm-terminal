@@ -1074,4 +1074,70 @@ describe('dogfood scripts hygiene (no bare empty .catch(() => {})) (#591)', () =
     walk(scriptsRoot);
     expect(offenders).toEqual([]);
   });
+
+  it.skipIf(!PWSH_BIN)('isolates sandbox-instance*.json by -Port and cleans smoke logs cleanly (#619, #621)', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-port-inst-'));
+    try {
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escapePsSingleQuote(scriptPath)}';
+        $pDefault = Get-SandboxInstancePath -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -Port 9333;
+        $pAlt = Get-SandboxInstancePath -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -Port 9334;
+        Write-SandboxInstance -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -ProcessId 1111 -Port 9333 -ExePath 'a.exe';
+        Write-SandboxInstance -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -ProcessId 2222 -Port 9334 -ExePath 'b.exe';
+        $i1 = Get-SandboxInstance -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -Port 9333;
+        $i2 = Get-SandboxInstance -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -Port 9334;
+        $all = @(Get-AllSandboxInstances -RepoRoot '${escapePsSingleQuote(tmpRepo)}');
+        [pscustomobject]@{
+          defaultLeaf = (Split-Path -Leaf $pDefault)
+          altLeaf = (Split-Path -Leaf $pAlt)
+          pid1 = [int]$i1.pid
+          pid2 = [int]$i2.pid
+          allCount = $all.Count
+        } | ConvertTo-Json -Compress
+      `;
+      const res = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const parsed = JSON.parse((res.stdout || '').trim());
+      expect(parsed.defaultLeaf).toBe('sandbox-instance.json');
+      expect(parsed.altLeaf).toBe('sandbox-instance-9334.json');
+      expect(parsed.pid1).toBe(1111);
+      expect(parsed.pid2).toBe(2222);
+      expect(parsed.allCount).toBe(2);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!PWSH_BIN || process.platform === 'win32')('sends graceful SIGTERM before Stop-Process -Force in smoke-launch.ps1 (#619)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-smoke-sigterm-'));
+    try {
+      const smokePs1 = path.join(DOGFOOD_DIR, '..', 'smoke-launch.ps1');
+      const termFlag = path.join(tmpDir, 'got-term.flag');
+      const dummyExe = path.join(tmpDir, 'binance-copy-monitor');
+      fs.writeFileSync(
+        dummyExe,
+        `#!/usr/bin/env bash
+trap 'touch "${termFlag}"; exit 0' TERM
+sleep 30 &
+wait $!
+`,
+        { mode: 0o755 },
+      );
+
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', smokePs1, '-Exe', dummyExe, '-Seconds', '1'],
+        { encoding: 'utf8', timeout: 25000 },
+      );
+      expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+      expect(fs.existsSync(termFlag)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

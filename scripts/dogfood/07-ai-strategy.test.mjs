@@ -229,4 +229,42 @@ describe('07-ai-strategy dogfood scenario', () => {
       runAiStrategyScenario(page, { screenshot: vi.fn() }),
     ).rejects.toThrow(/恢复默认策略|restore banner timeout/);
   });
+
+  it('preserves main try-block error when finally restore selectOption fails (#621)', async () => {
+    const page = createFakePage({ rowCount: 5 });
+    let selectCalls = 0;
+    page.getByLabel = vi.fn(() => ({
+      waitFor: vi.fn(async () => {}),
+      isVisible: vi.fn(async () => true),
+      inputValue: vi.fn(async () => 'RegimeAdaptive'),
+      selectOption: vi.fn(async () => {
+        selectCalls += 1;
+        if (selectCalls === 2) {
+          throw new Error('finally selectOption detached');
+        }
+      }),
+    }));
+    const origGetByText = page.getByText;
+    page.getByText = vi.fn((text, opts) => {
+      if (text instanceof RegExp && text.source.includes('已保存风控与策略配置')) {
+        return {
+          first: () => ({
+            waitFor: vi.fn(async () => {
+              throw new Error('primary save error');
+            }),
+          }),
+        };
+      }
+      return origGetByText(text, opts);
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(
+        runAiStrategyScenario(page, { screenshot: vi.fn() }),
+      ).rejects.toThrow(/primary save error/);
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });

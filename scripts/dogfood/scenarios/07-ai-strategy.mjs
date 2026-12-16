@@ -82,16 +82,18 @@ export async function run(page, ctx) {
     throw err;
   } finally {
     if (originalPreset && originalPreset !== 'EventDrivenAoying') {
-      await presetSelect.selectOption(originalPreset);
-      await saveCfgBtn.click();
-      await page.getByText(/已保存风控与策略配置/).first().waitFor({ state: 'visible', timeout: 8000 }).catch((restoreErr) => {
+      try {
+        await presetSelect.selectOption(originalPreset);
+        await saveCfgBtn.click();
+        await page.getByText(/已保存风控与策略配置/).first().waitFor({ state: 'visible', timeout: 8000 });
+      } catch (restoreErr) {
         const msg = `[07-ai-strategy] 恢复默认策略后未检测到保存成功横幅: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`;
         if (mainErr) {
           console.warn(msg);
         } else {
           throw new Error(msg);
         }
-      });
+      }
     }
   }
 

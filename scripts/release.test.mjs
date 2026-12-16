@@ -347,4 +347,55 @@ describe('scripts/release.ps1 smoke gate strictness (#470, #559)', () => {
     expect(releasePs1).toContain('"x86_64-pc-windows-msvc", "release", "binance-copy-monitor.exe"');
     expect(releasePs1).toContain('"aarch64-pc-windows-msvc", "release", "binance-copy-monitor.exe"');
   });
+
+  it.skipIf(!PWSH_BIN)('isolates local non-CI smoke-launch user data dir and captures Write-Error exit codes without throwing (#619, #621)', () => {
+    const tmpBase = makeTmpBase('bcm-release-smoke-iso-');
+    try {
+      const { mainRepo, stubBin } = setupTempOriginAndMain(tmpBase, '0.9.1');
+      const markerOut = path.join(tmpBase, 'smoke-env.txt');
+      fs.writeFileSync(
+        path.join(mainRepo, 'scripts', 'smoke-launch.ps1'),
+        `param([string]$Exe,[int]$Seconds=15,[switch]$CheckSecondInstance)
+Set-Content -LiteralPath ${JSON.stringify(markerOut)} -Value ($env:BCM_SMOKE_DATA_DIR + '|' + $env:HOME) -Encoding UTF8
+Write-Error "simulated smoke fail"
+exit 1
+`,
+        'utf8',
+      );
+      runGit(mainRepo, ['add', 'scripts/smoke-launch.ps1']);
+      runGit(mainRepo, ['commit', '-m', 'add smoke env probe']);
+      runGit(mainRepo, ['push', 'origin', 'main']);
+
+      const customTarget = path.join(tmpBase, 'shared-cargo-target');
+      const binPath =
+        process.platform === 'win32'
+          ? path.join(customTarget, 'release', 'binance-copy-monitor.exe')
+          : path.join(customTarget, 'release', 'binance-copy-monitor');
+      fs.mkdirSync(path.dirname(binPath), { recursive: true });
+      fs.writeFileSync(binPath, 'fresh-binary', 'utf8');
+      const futureTime = new Date(Date.now() + 60000);
+      fs.utimesSync(binPath, futureTime, futureTime);
+
+      const env = { ...process.env, CARGO_TARGET_DIR: customTarget };
+      delete env.GITHUB_ACTIONS;
+      const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      env[pathKey] = `${stubBin}${path.delimiter}${env[pathKey] || ''}`;
+
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', path.join(mainRepo, 'scripts', 'release.ps1'), '-Tag', 'v0.9.1'],
+        { cwd: mainRepo, env, encoding: 'utf8', timeout: 30000 },
+      );
+      const out = normalizePsOutput(res);
+      expect(res.status).not.toBe(0);
+      expect(out).toContain('smoke-launch failed (exit=1)');
+      const recorded = fs.readFileSync(markerOut, 'utf8').trim();
+      const [smokeDir, smokeHome] = recorded.split('|');
+      expect(smokeDir).toContain('bcm-release-smoke-data-');
+      expect(smokeHome).toBe(smokeDir);
+      expect(fs.existsSync(smokeDir)).toBe(false);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 45000);
 });

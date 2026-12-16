@@ -170,7 +170,7 @@ function Resolve-RustAffectedCrates {
             $crateName = $dir.Name
             $tomlPath = Join-Path $dir.FullName "Cargo.toml"
             if (-not (Test-Path -LiteralPath $tomlPath -PathType Leaf)) { continue }
-            $raw = Get-Content -LiteralPath $tomlPath -Raw -ErrorAction SilentlyContinue
+            $raw = Get-Content -LiteralPath $tomlPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if (-not $raw) { continue }
             foreach ($m in [regex]::Matches($raw, '(?m)^\s*([a-z0-9][a-z0-9-]*)\s*(?:\.[a-z0-9_-]+\s*)?=')) {
                 $depName = $m.Groups[1].Value
@@ -318,7 +318,7 @@ function Test-SccacheEnabled {
         foreach ($name in @("config.toml", "config")) {
             $cfgPath = Join-Path $dir $name
             if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { continue }
-            $raw = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction SilentlyContinue
+            $raw = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($raw -and ($raw -match '(?m)^\s*rustc-wrapper\s*=\s*([''"])(.*?)\1')) {
                 return ($matches[2] -match 'sccache')
             }

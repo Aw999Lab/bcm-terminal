@@ -286,7 +286,7 @@ impl NotificationBus {
 
     pub fn new_with_endpoints_no_proxy(endpoints: NotifyEndpointOverrides) -> Self {
         ensure_rustls_provider();
-        let http = reqwest::Client::builder()
+        let http = bcm_binance::new_reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(3))
@@ -705,7 +705,7 @@ mod tests {
 
     fn test_no_proxy_client() -> reqwest::Client {
         ensure_rustls_provider();
-        reqwest::Client::builder()
+        bcm_binance::new_reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()

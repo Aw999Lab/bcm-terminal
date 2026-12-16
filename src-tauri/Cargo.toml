@@ -46,7 +46,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.14"
 thiserror = "2.0"
-tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
 tokio-util = "0.7"
 ts-rs = { version = "10.1", features = ["no-serde-warnings"] }

@@ -62,8 +62,8 @@ function Test-CdpListening {
 }
 
 if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
-    $existingInst = Get-SandboxInstance -RepoRoot $RepoRoot
-    $existing = Get-SandboxProcess -RepoRoot $RepoRoot
+    $existingInst = Get-SandboxInstance -RepoRoot $RepoRoot -Port $Port
+    $existing = Get-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     if ($existing -and (Test-SandboxInstanceMatches -Instance $existingInst -ExePath $ExePath -Port $Port) -and (Test-CdpListening -CdpPort $Port)) {
         Write-Host "==> Reusing running CDP-enabled sandbox instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
         $checkOut = & $nodePath $checkCdpScript --port $Port --timeout 10000 2>&1
@@ -85,8 +85,9 @@ if ($Sandbox -and ($ForceRestart -or $StopAfterSmoke)) {
 $logDir = [System.IO.Path]::Combine($RepoRoot, "dogfood-runs", "tmp")
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$stdoutFile = Join-Path $logDir "smoke-$stamp.stdout.log"
-$stderrFile = Join-Path $logDir "smoke-$stamp.stderr.log"
+$logNonce = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+$stdoutFile = Join-Path $logDir "smoke-$stamp-$PID-$logNonce.stdout.log"
+$stderrFile = Join-Path $logDir "smoke-$stamp-$PID-$logNonce.stderr.log"
 
 $prevWebViewArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $prevWebViewData = $env:WEBVIEW2_USER_DATA_FOLDER
@@ -202,6 +203,7 @@ function Invoke-CdpHealthCheck {
     $text = ($out -join "`n")
     if ($exitCode -ne 0 -and (Test-NodeModuleMissingError -OutputText $text)) {
         Stop-SmokeTargetAndWebView -AppProc $AppProc -TargetPort $CdpPort
+        Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
         Write-Host "BLOCKED: Dogfood harness Node dependency error during CDP check: $text" -ForegroundColor Yellow
         exit 2
     }
@@ -262,7 +264,7 @@ try {
         }
 
         if (Test-Path $stderrFile) {
-            $liveStderr = Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue
+            $liveStderr = Get-Content $stderrFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($liveStderr -match "panicked at|there is no reactor running|fatal runtime error") {
                 $failedReason = "Detected panic in stderr while running at ${elapsed}s"
                 break
@@ -309,13 +311,17 @@ try {
             Remove-Item -LiteralPath $dogfoodWebViewDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+    if ($StopAfterSmoke -or -not $Sandbox) {
+        Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
+    }
 } finally {
     Restore-CiElevatedWebView2Policy -Snapshots $policySnapshots
 }
 
 if ($failedReason) {
-    $stderrText = if (Test-Path $stderrFile) { (Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue) } else { "" }
-    $stdoutText = if (Test-Path $stdoutFile) { (Get-Content $stdoutFile -Raw -ErrorAction SilentlyContinue) } else { "" }
+    $stderrText = if (Test-Path $stderrFile) { (Get-Content $stderrFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) } else { "" }
+    $stdoutText = if (Test-Path $stdoutFile) { (Get-Content $stdoutFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) } else { "" }
+    Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
     $winEvents = Get-RecentCrashEvents -TargetExeName $ExeName -Since $launchStart.AddMinutes(-2)
 
     $crashLabel = if ($isWinHost) { "Windows Event Logs" } else { "Crash Reports" }

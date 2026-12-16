@@ -464,4 +464,11 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 45000);
+
+  it('verifies install-latest.ps1 checks gh release view exit code and uses atomic macOS extraction staging (#621)', () => {
+    const scriptText = fs.readFileSync(INSTALL_SCRIPT, 'utf8');
+    expect(scriptText).toContain('gh release view failed');
+    expect(scriptText).toContain('backup.app');
+    expect(scriptText).toContain('Join-Path $dlDir "extract"');
+  });
 });
