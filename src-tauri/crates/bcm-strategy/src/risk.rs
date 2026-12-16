@@ -179,6 +179,10 @@ impl Default for AiFilterConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
@@ -192,6 +196,8 @@ pub struct StrategyConfig {
     pub risk: StrategyRiskConfig,
     pub ai_filter: AiFilterConfig,
     pub event_catalyst: EventCatalystConfig,
+    #[serde(default = "default_true")]
+    pub dynamic_radar_enabled: bool,
 }
 
 impl Default for StrategyConfig {
@@ -211,6 +217,7 @@ impl Default for StrategyConfig {
             risk: StrategyRiskConfig::default(),
             ai_filter: AiFilterConfig::default(),
             event_catalyst: EventCatalystConfig::default(),
+            dynamic_radar_enabled: true,
         }
     }
 }
@@ -773,6 +780,10 @@ mod tests {
         assert_eq!(cfg.risk.max_leverage, 3);
         assert!((cfg.risk.daily_max_drawdown_pct - 3.0).abs() < 1e-9);
         assert!(!cfg.ai_filter.enabled);
+        assert!(
+            cfg.dynamic_radar_enabled,
+            "legacy StrategyConfig missing dynamic_radar_enabled must default to true"
+        );
 
         let legacy_portfolio_json = r#"{
             "initial_capital_usdt": 2500.0,

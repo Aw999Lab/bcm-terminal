@@ -128,7 +128,7 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 300) {
 }
 
 const INTERNAL_COMMIT_SUBJECT_RE =
-  /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|(?:fix|perf)\s*\(\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁|ipc|docs?|tests?|build|lint|gates?|invariants?)(?:\s*,\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁|ipc|docs?|tests?|build|lint|gates?|invariants?))*\s*\)\s*:)/i;
+  /^(?:(?:(?:ui)(?:\s*\([^)]*\))?\s*,\s*)*(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*!?:|(?:fix|perf)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?)*\s*,\s*(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*!?:|(?:fix|perf)\s*\(\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁|ipc|docs?|tests?|build|lint|gates?|invariants?)(?:\s*,\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁|ipc|docs?|tests?|build|lint|gates?|invariants?))*\s*\)\s*!?:)/i;
 const CONVENTIONAL_PREFIX_RE =
   /^[a-z]+(?:\s*\([^)]*\))?(?:\s*,\s*[a-z]+(?:\s*\([^)]*\))?)*!?:\s*/i;
 const TRAILING_ISSUE_OR_PR_SUFFIX_RE =

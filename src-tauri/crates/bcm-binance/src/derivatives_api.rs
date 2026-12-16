@@ -17,6 +17,22 @@ use tokio::sync::RwLock;
 const FUNDING_INFO_CACHE_TTL_MS: i64 = 10 * 60 * 1000;
 pub type FundingInfoCache = Arc<RwLock<Option<(i64, HashMap<String, u32>)>>>;
 
+/// Best-effort derivatives microstructure snapshot for strategy crowding guards.
+/// Unavailable sub-metrics are represented as `f64::NAN` (never synthetic `50.0` / `1.0`),
+/// while `degraded_warnings` surfaces which non-core sub-endpoints failed or returned non-array data.
+#[derive(Debug, Clone)]
+pub struct StrategyMicrostructureRaw {
+    pub funding_rate_pct: f64,
+    pub basis_pct: f64,
+    pub current_oi_usdt: f64,
+    pub oi_change_1h_pct: f64,
+    pub oi_change_4h_pct: f64,
+    pub top_trader_long_pct: f64,
+    pub top_trader_ls_ratio: f64,
+    pub taker_bs_ratio: f64,
+    pub degraded_warnings: Vec<String>,
+}
+
 fn parse_f64(v: Option<&Value>) -> f64 {
     match v {
         Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0),
@@ -992,6 +1008,202 @@ impl DerivativesClient {
             fetched_at_ms: server_now_ms,
         })
     }
+
+    /// Best-effort derivatives microstructure fetch for strategy 0-token crowding guards.
+    /// Tolerates individual non-core sub-endpoint failures (e.g. `topLongShortPositionRatio` or
+    /// `takerlongshortRatio` returning HTTP 400 on newer/minor contracts) by preserving funding rate
+    /// and OI metrics, leaving unavailable metrics as `f64::NAN`, and reporting `degraded_warnings`.
+    pub async fn fetch_strategy_microstructure(
+        &self,
+        symbol: &str,
+        funding_snapshot: &[FundingRateRankItem],
+        allow_snapshot_price: bool,
+    ) -> Result<StrategyMicrostructureRaw, BinanceNetError> {
+        let sym = validate_symbol(symbol)?;
+        let prem_path = format!("/fapi/v1/premiumIndex?symbol={sym}");
+        let rt_oi_path = format!("/fapi/v1/openInterest?symbol={sym}");
+        let oi_path = format!("/futures/data/openInterestHist?symbol={sym}&period=1h&limit=24");
+        let ls_path =
+            format!("/futures/data/topLongShortPositionRatio?symbol={sym}&period=1h&limit=24");
+        let tk_path = format!("/futures/data/takerlongshortRatio?symbol={sym}&period=1h&limit=24");
+
+        let fresh_prem = if allow_snapshot_price {
+            funding_snapshot
+                .iter()
+                .find(|r| r.symbol.eq_ignore_ascii_case(&sym) && r.mark_price > 0.0)
+        } else {
+            None
+        };
+        let fallback_prem = funding_snapshot
+            .iter()
+            .find(|r| r.symbol.eq_ignore_ascii_case(&sym) && r.mark_price > 0.0);
+
+        let prem_fut = async {
+            if fresh_prem.is_some() {
+                Ok(None)
+            } else {
+                self.pool.get_json(&prem_path).await.map(Some)
+            }
+        };
+
+        let (prem_res, rt_oi_res, oi_res, ls_res, tk_res) = tokio::join!(
+            prem_fut,
+            self.pool.get_json(&rt_oi_path),
+            self.pool.get_json(&oi_path),
+            self.pool.get_json(&ls_path),
+            self.pool.get_json(&tk_path),
+        );
+
+        let mut warnings = Vec::new();
+        let (mark_price, index_price, funding_rate_pct) = match prem_res {
+            Ok(Some(prem)) => (
+                parse_f64(prem.get("markPrice")),
+                parse_f64(prem.get("indexPrice")),
+                bcm_core::finite_or_zero(parse_f64(prem.get("lastFundingRate")) * 100.0),
+            ),
+            Ok(None) => {
+                let item = fresh_prem.expect("fresh_prem checked");
+                (item.mark_price, item.index_price, item.funding_rate_pct)
+            }
+            Err(err) => {
+                if let Some(item) = fallback_prem {
+                    warnings.push(format!("premiumIndex失败(回退本地费率缓存): {err}"));
+                    (item.mark_price, item.index_price, item.funding_rate_pct)
+                } else {
+                    warnings.push(format!("premiumIndex失败: {err}"));
+                    (0.0, 0.0, f64::NAN)
+                }
+            }
+        };
+
+        let basis_pct = if index_price > 0.0 && mark_price.is_finite() && mark_price > 0.0 {
+            (mark_price / index_price - 1.0) * 100.0
+        } else {
+            f64::NAN
+        };
+
+        let oi_series = match oi_res {
+            Ok(ref root) if root.is_array() => parse_oi_series_json(root),
+            Ok(_) => {
+                warnings.push("openInterestHist返回非数组".into());
+                Vec::new()
+            }
+            Err(err) => {
+                warnings.push(format!("openInterestHist失败: {err}"));
+                Vec::new()
+            }
+        };
+
+        let rt_oi_qty = match rt_oi_res {
+            Ok(ref v) => {
+                let qty = parse_f64(v.get("openInterest"));
+                (qty > 0.0).then_some(qty)
+            }
+            Err(err) => {
+                warnings.push(format!("openInterest失败: {err}"));
+                None
+            }
+        };
+
+        let fallback_oi_usdt = oi_series.last().map(|p| p.open_interest_usdt);
+        let current_oi_usdt = match (rt_oi_qty, mark_price > 0.0) {
+            (Some(qty), true) => {
+                let v = qty * mark_price;
+                if v.is_finite() {
+                    v
+                } else {
+                    fallback_oi_usdt.unwrap_or(f64::NAN)
+                }
+            }
+            _ => fallback_oi_usdt.unwrap_or(f64::NAN),
+        };
+        let oi_change_1h_pct = oi_series.last().map(|p| p.change_pct).unwrap_or(f64::NAN);
+        let oi_change_4h_pct = if oi_series.len() >= 5 {
+            let last = oi_series[oi_series.len() - 1].open_interest_usdt;
+            let prev4 = oi_series[oi_series.len() - 5].open_interest_usdt;
+            if prev4 > 0.0 && last.is_finite() && prev4.is_finite() {
+                (last / prev4 - 1.0) * 100.0
+            } else {
+                oi_change_1h_pct
+            }
+        } else {
+            oi_change_1h_pct
+        };
+
+        let (top_trader_long_pct, top_trader_ls_ratio) = match ls_res {
+            Ok(ref root) => match root.as_array() {
+                Some(arr) if !arr.is_empty() => {
+                    let last = &arr[arr.len() - 1];
+                    (
+                        bcm_core::finite_or_zero(parse_f64(last.get("longAccount")) * 100.0),
+                        parse_f64(last.get("longShortRatio")),
+                    )
+                }
+                Some(_) => {
+                    warnings.push("topLongShortPositionRatio无数据".into());
+                    (f64::NAN, f64::NAN)
+                }
+                None => {
+                    warnings.push("topLongShortPositionRatio返回非数组".into());
+                    (f64::NAN, f64::NAN)
+                }
+            },
+            Err(err) => {
+                warnings.push(format!("topLongShortPositionRatio失败: {err}"));
+                (f64::NAN, f64::NAN)
+            }
+        };
+
+        let taker_bs_ratio = match tk_res {
+            Ok(ref root) => match root.as_array() {
+                Some(arr) if !arr.is_empty() => {
+                    let r = parse_f64(arr[arr.len() - 1].get("buySellRatio"));
+                    if r.is_finite() && r > 0.0 {
+                        r
+                    } else {
+                        f64::NAN
+                    }
+                }
+                Some(_) => {
+                    warnings.push("takerlongshortRatio无数据".into());
+                    f64::NAN
+                }
+                None => {
+                    warnings.push("takerlongshortRatio返回非数组".into());
+                    f64::NAN
+                }
+            },
+            Err(err) => {
+                warnings.push(format!("takerlongshortRatio失败: {err}"));
+                f64::NAN
+            }
+        };
+
+        if !funding_rate_pct.is_finite()
+            && !current_oi_usdt.is_finite()
+            && !oi_change_4h_pct.is_finite()
+            && !top_trader_long_pct.is_finite()
+            && !taker_bs_ratio.is_finite()
+        {
+            return Err(BinanceNetError::Transport(format!(
+                "全部衍生品微结构子接口不可用 ({}): {}",
+                sym,
+                warnings.join("; ")
+            )));
+        }
+
+        Ok(StrategyMicrostructureRaw {
+            funding_rate_pct,
+            basis_pct,
+            current_oi_usdt,
+            oi_change_1h_pct,
+            oi_change_4h_pct,
+            top_trader_long_pct,
+            top_trader_ls_ratio,
+            taker_bs_ratio,
+            degraded_warnings: warnings,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1349,6 +1561,25 @@ mod tests {
             .await
             .expect_err("sub-endpoint error on topLongShortPositionRatio must return Err instead of synthetic 50%/50%/1.0");
         assert!(!err.to_string().is_empty());
+
+        // Best-effort strategy microstructure must survive sub-endpoint 400/500 while reporting degraded_warnings
+        // and keeping unavailable metrics as NaN instead of synthetic 50%/1.0
+        let micro = client
+            .fetch_strategy_microstructure("BTCUSDT", &[], false)
+            .await
+            .expect("strategy microstructure must degrade gracefully when topLongShortPositionRatio fails");
+        assert!((micro.funding_rate_pct - 0.01).abs() < 1e-6);
+        assert!(micro.top_trader_long_pct.is_nan());
+        assert!(micro.top_trader_ls_ratio.is_nan());
+        assert!((micro.taker_bs_ratio - 1.27).abs() < 1e-6);
+        assert!(
+            micro
+                .degraded_warnings
+                .iter()
+                .any(|w| w.contains("topLongShortPositionRatio")),
+            "expected warning for failed sub-endpoint, got: {:?}",
+            micro.degraded_warnings
+        );
     }
 
     #[tokio::test]

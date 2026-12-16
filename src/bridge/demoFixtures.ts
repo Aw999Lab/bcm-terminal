@@ -1143,6 +1143,7 @@ export function buildDemoStrategyState(): StrategyDashboardState {
         bias: 'Neutral',
         pause_before_macro_event: false,
       },
+      dynamic_radar_enabled: true,
     },
     portfolio: {
       initial_capital_usdt: 1000,

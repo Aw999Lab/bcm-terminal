@@ -77,6 +77,31 @@ jobs:
           ' "$CI_JSON" "$GITHUB_SHA"
           node scripts/verify-release-version.mjs --tag "$RAW_REF"
           node scripts/generate-release-notes.mjs --tag "$RAW_REF" --dir release-assets-preflight-empty --out /tmp/preflight-release-notes.md --summary-out /tmp/preflight-updater-notes.txt --strict-zh
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            TMP_PREFLIGHT_RELEASES=$(mktemp)
+            trap 'rm -f "$TMP_PREFLIGHT_RELEASES"' EXIT
+            if gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$TMP_PREFLIGHT_RELEASES" 2>/dev/null; then
+              node -e '
+                const fs = require("fs");
+                const pages = JSON.parse(fs.readFileSync(0, "utf8") || "[]");
+                const releases = Array.isArray(pages) ? pages.flat() : [];
+                const tag = process.env.RAW_REF;
+                const existing = releases.find((r) => r && r.tag_name === tag);
+                if (existing) {
+                  const kind = existing.draft
+                    ? "草稿 Release（draft: true）"
+                    : existing.prerelease
+                      ? "已发布预发布版（prerelease: true）"
+                      : "已发布正式版（prerelease: false）";
+                  console.error(`::error::拒绝手动 workflow_dispatch：仓库已存在同名 ${kind}（${tag}，地址：${existing.html_url || ""}），严禁覆盖已发布资产或篡改正式版状态。`);
+                  process.exit(1);
+                }
+              ' < "$TMP_PREFLIGHT_RELEASES"
+            else
+              echo "::error::无法在 workflow_dispatch 预检中查询 GitHub Releases 列表，拒绝盲目继续以免覆盖已发布版本。" >&2
+              exit 1
+            fi
+          fi
 
       - name: Build shared frontend dist & verify static invariants
         run: |
@@ -600,6 +625,7 @@ jobs:
           RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           TMP_RELEASES=$(mktemp)
@@ -610,13 +636,24 @@ jobs:
               const pages = JSON.parse(fs.readFileSync(0, "utf8") || "[]");
               const releases = Array.isArray(pages) ? pages.flat() : [];
               const tag = process.env.RESOLVED_TAG;
-              const conflict = releases.find((r) => r && r.tag_name === tag && r.draft === true);
+              const eventName = process.env.GITHUB_EVENT_NAME || "";
+              const conflict = releases.find(
+                (r) => r && r.tag_name === tag && (r.draft === true || (eventName === "workflow_dispatch" && !r.draft)),
+              );
               if (conflict) {
-                console.error(`::error::检测到仓库已存在同名草稿 Release（${tag}，draft: true，地址：${conflict.html_url || ""}）。GITHUB_TOKEN 无权越权覆盖预先创建的草稿 Release，请先删除该草稿 Release 后重新触发发版流水线。`);
+                if (conflict.draft) {
+                  console.error(`::error::检测到仓库已存在同名草稿 Release（${tag}，draft: true，地址：${conflict.html_url || ""}）。GITHUB_TOKEN 无权越权覆盖预先创建的草稿 Release，请先删除该草稿 Release 后重新触发发版流水线。`);
+                } else {
+                  console.error(`::error::拒绝手动 workflow_dispatch 覆盖已发布的非草稿 Release（${tag}，prerelease: ${Boolean(conflict.prerelease)}，地址：${conflict.html_url || ""}）。`);
+                }
                 process.exit(1);
               }
             ' < "$TMP_RELEASES"
           else
+            if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+              echo "::error::无法校验现有 Release 列表，拒绝在 workflow_dispatch 下继续以免覆盖已发布正式版。" >&2
+              exit 1
+            fi
             echo "::warning::无法预检现有 Release 列表，将继续尝试发布（若存在同名草稿 Release 可能触发 403）。"
           fi
 

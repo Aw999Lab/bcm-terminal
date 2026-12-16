@@ -1038,4 +1038,15 @@ describe('Tauri CSP & NSIS installer-hooks security hardening (#543)', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('blocks workflow_dispatch from overwriting published/draft releases and clears stale ts-rs bindings before cargo test (#613)', () => {
+    const releaseYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
+    expect(releaseYml).toContain('拒绝手动 workflow_dispatch');
+    expect(releaseYml).toContain('eventName === "workflow_dispatch" && !r.draft');
+
+    const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+    expect(ciYml).toMatch(/verify-windows-scripts:[\s\S]*?npm ci\s*\r?\n\s*if \(\$LASTEXITCODE -ne 0\)/);
+    expect(ciYml).toContain('Remove-Item -Force');
+    expect((ciYml.match(/find src-tauri\/crates -path '\*\/bindings\/\*\.ts' -type f -delete/g) || [])).toHaveLength(2);
+  });
 });

@@ -341,4 +341,10 @@ describe('scripts/release.ps1 smoke gate strictness (#470, #559)', () => {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 45000);
+
+  it('includes aarch64-pc-windows-msvc/release in Windows smoke-launch candidate probing (#613)', () => {
+    const releasePs1 = fs.readFileSync(RELEASE_PS1, 'utf8');
+    expect(releasePs1).toContain('"x86_64-pc-windows-msvc", "release", "binance-copy-monitor.exe"');
+    expect(releasePs1).toContain('"aarch64-pc-windows-msvc", "release", "binance-copy-monitor.exe"');
+  });
 });

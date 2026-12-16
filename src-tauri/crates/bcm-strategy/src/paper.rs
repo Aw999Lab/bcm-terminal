@@ -390,6 +390,49 @@ impl PaperPortfolio {
             .retain(|sym, _| keep.contains(sym) || open_syms.contains(sym));
     }
 
+    /// Periodically prunes expired dynamic radar symbols from `last_bar_open_time_ms` while
+    /// preserving active watchlist/radar symbols, open positions, and recently seen dynamic symbols
+    /// (`ts >= min_keep_ts_ms`) so flickering candidates do not re-trigger the same closed candle.
+    pub fn prune_stale_dynamic_bar_symbols(
+        &mut self,
+        active_symbols: &[String],
+        min_keep_ts_ms: i64,
+    ) -> usize {
+        const MAX_TRACKED_SYMBOLS: usize = 64;
+        let before = self.last_bar_open_time_ms.len();
+        let keep: HashSet<String> = active_symbols
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let open_syms: HashSet<String> = self
+            .open_positions
+            .iter()
+            .map(|p| p.symbol.to_ascii_uppercase())
+            .collect();
+        self.last_bar_open_time_ms.retain(|sym, ts| {
+            keep.contains(sym) || open_syms.contains(sym) || *ts >= min_keep_ts_ms
+        });
+        if self.last_bar_open_time_ms.len() > MAX_TRACKED_SYMBOLS {
+            let mut extras: Vec<(String, i64)> = self
+                .last_bar_open_time_ms
+                .iter()
+                .filter(|(sym, _)| !keep.contains(*sym) && !open_syms.contains(*sym))
+                .map(|(sym, ts)| (sym.clone(), *ts))
+                .collect();
+            let protected = self.last_bar_open_time_ms.len() - extras.len();
+            let allow_extras = MAX_TRACKED_SYMBOLS.saturating_sub(protected);
+            if extras.len() > allow_extras {
+                extras.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                let to_drop = extras.len() - allow_extras;
+                for (sym, _) in extras.into_iter().take(to_drop) {
+                    self.last_bar_open_time_ms.remove(&sym);
+                }
+            }
+        }
+        before.saturating_sub(self.last_bar_open_time_ms.len())
+    }
+
     pub fn refresh_equity(&mut self) {
         let locked: f64 = self.open_positions.iter().map(|p| p.margin_used_usdt).sum();
         let unr: f64 = self
@@ -3571,6 +3614,26 @@ mod tests {
             !paper.last_bar_open_time_ms.contains_key("DOGEUSDT"),
             "unwatched symbol without open position must be pruned"
         );
+    }
+
+    #[test]
+    fn test_prune_stale_dynamic_bar_symbols_keeps_recent_and_evicts_expired() {
+        let mut paper = PaperPortfolio::new(1_000.0, 0);
+        paper.mark_bar_processed("BTCUSDT", 100);
+        paper.mark_bar_processed("OPENCOINUSDT", 100);
+        paper.mark_bar_processed("RECENTDYNUSDT", 9_500);
+        paper.mark_bar_processed("EXPIREDDYNUSDT", 1_000);
+        paper.open_positions.push(AutoPosition {
+            symbol: "OPENCOINUSDT".into(),
+            ..AutoPosition::default()
+        });
+
+        let removed = paper.prune_stale_dynamic_bar_symbols(&["BTCUSDT".into()], 5_000);
+        assert_eq!(removed, 1);
+        assert!(paper.last_bar_open_time_ms.contains_key("BTCUSDT"));
+        assert!(paper.last_bar_open_time_ms.contains_key("OPENCOINUSDT"));
+        assert!(paper.last_bar_open_time_ms.contains_key("RECENTDYNUSDT"));
+        assert!(!paper.last_bar_open_time_ms.contains_key("EXPIREDDYNUSDT"));
     }
 
     #[test]

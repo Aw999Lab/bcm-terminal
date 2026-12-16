@@ -113,7 +113,7 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
   {
     id: 'LiquiditySweepStructure',
     name: '裸K结构 · 流动性扫损 (窄止损高盈亏比)',
-    desc: '零均线依赖：专打前高/前低放量插针扫损收回与突破回踩承接，窄止损放结构位外、目标 ≥2.5R，破结构即离场',
+    desc: '零均线依赖（21 根预热）：专打前高/前低放量插针扫损收回与突破回踩承接，窄止损放结构位外、目标 ≥2.5R；支持全市场动态扩池（最多追加 6 个活跃合约）与 0-Token 跨所筹码熔断',
   },
 ];
 
@@ -227,8 +227,9 @@ function formatBacktestTimeSpan(report: BacktestReport | null): string | null {
   if (firstStr === '--' || lastStr === '--') {
     return null;
   }
-  const effectiveBars = Math.max(0, report.bar_count - 52);
-  return `${firstStr} ~ ${lastStr}（共 ${report.bar_count} 根 · 指标预热 52 根 · 有效评估 ${effectiveBars} 根）`;
+  const warmupBars = report.preset === 'LiquiditySweepStructure' ? 21 : 52;
+  const effectiveBars = Math.max(0, report.bar_count - warmupBars);
+  return `${firstStr} ~ ${lastStr}（共 ${report.bar_count} 根 · 指标预热 ${warmupBars} 根 · 有效评估 ${effectiveBars} 根）`;
 }
 
 function formatStrategyLogTag(symbol: string): string {
@@ -1414,7 +1415,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             <div>
               <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 六套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
-              真实扣除双边 0.05% 吃单费、0.03% 滑点与每 8 小时 0.01% 默认资金费率成本，优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
+              真实扣除双边 0.05% 吃单费、0.03% 滑点与每 8 小时 0.01% 默认资金费率成本，优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率（单币历史回测不含动态选币雷达、实时筹码微结构与跨所/AI 过滤）。
             </div>
             {(lastBacktestRisk ?? draftConfig?.risk ?? state?.config.risk) && (() => {
               const refRisk = lastBacktestRisk ?? draftConfig?.risk ?? state!.config.risk;
@@ -1511,7 +1512,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   <span>样本区间：{formatBacktestTimeSpan(activeReport ?? reports[0])}</span>
                   <HelpTip
                     label="指标预热说明"
-                    text="策略需要先用前 52 根 K 线计算均线（EMA50）、波动率（ATR）等技术指标，因此前 52 根只做数据预热不开仓，仅对其后的有效 K 线进行盈亏评估。"
+                    text="前 5 套策略需先用前 52 根 K 线计算均线（EMA50）、波动率（ATR）等指标；第 6 套「裸K结构 · 流动性扫损」零均线依赖，仅需前 21 根 K 线预热结构窗口与 ATR。单币历史回测不包含实盘托管的全市场动态选币雷达、实时筹码微结构熔断、OKX 跨所费率共振及可选 AI 二次过滤。"
                   />
                 </span>
               )}
@@ -1893,6 +1894,47 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               />
             </label>
           </div>
+
+          {draftConfig.preset === 'LiquiditySweepStructure' && (
+            <div
+              data-testid="liquidity-sweep-radar-panel"
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                padding: '10px 12px',
+                borderRadius: 6,
+                border: '1px solid var(--color-Line)',
+                background: 'rgba(132, 142, 156, 0.05)',
+                fontSize: 12,
+                minWidth: 0,
+              }}
+            >
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontWeight: 600, color: 'var(--color-PrimaryText)' }}>
+                <input
+                  aria-label="启用第6套策略全市场动态选币扩池"
+                  type="checkbox"
+                  checked={draftConfig.dynamic_radar_enabled ?? true}
+                  onChange={(e) => {
+                    dirtyDraftRef.current = true;
+                    setDraftConfig({
+                      ...draftConfig,
+                      dynamic_radar_enabled: e.target.checked,
+                    });
+                  }}
+                  style={{ accentColor: '#FCD535' }}
+                />
+                <span>启用全市场 300+ 动态选币扩池（最多追加 6 个名单外高活跃合约）</span>
+              </label>
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                {(draftConfig.dynamic_radar_enabled ?? true)
+                  ? '已开启：每轮扫描除上方托管标的外，自动捕捉接近 24h 极值/极端费率合约（仍受最大同时持仓数约束）'
+                  : '已关闭：严格仅交易上方托管标的名单，不再自动扩池名单外合约'}
+              </span>
+            </div>
+          )}
 
           {(() => {
             const isCatalystAutoOpen =

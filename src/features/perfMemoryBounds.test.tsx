@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { defaultBridge } from '../bridge/client';
+import { createCoalescedBridge } from '../bridge/requestCoalescer';
 import type { BcmBridge, SquarePost, TraderFullSnapshot, WatchedTraderRecord } from '../bridge/types';
 import { FuturesWorkspaceView } from './futures/FuturesWorkspaceView';
 import { createTickerStore } from '../stores/tickerStore';
@@ -102,6 +103,23 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
 
     expect(getDerivativesOverview).toHaveBeenCalledTimes(1);
     expect(getDerivativesOverview).toHaveBeenCalledWith('BTCUSDT', '5m');
+
+    // Coalesced bridge forwards force=true bypassing in-flight coalescing while keeping 2-arg calls clean (#601)
+    const getDerivativesMock = vi.fn().mockResolvedValue(baseOv);
+    const coalesced = createCoalescedBridge({
+      ...defaultBridge,
+      getDerivativesOverview: getDerivativesMock,
+    });
+    await Promise.all([
+      coalesced.getDerivativesOverview('ETHUSDT', '5m'),
+      coalesced.getDerivativesOverview('ETHUSDT', '5m'),
+    ]);
+    expect(getDerivativesMock).toHaveBeenCalledTimes(1);
+    expect(getDerivativesMock).toHaveBeenCalledWith('ETHUSDT', '5m');
+
+    await coalesced.getDerivativesOverview('ETHUSDT', '5m', true);
+    expect(getDerivativesMock).toHaveBeenCalledTimes(2);
+    expect(getDerivativesMock).toHaveBeenLastCalledWith('ETHUSDT', '5m', true);
   });
 
   it('skips redundant refetches when switching back to Square, CopyTrading, AnomalyRadar, and AutoStrategy within TTL', async () => {

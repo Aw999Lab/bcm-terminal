@@ -17,35 +17,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 
-fn build_microstructure_context(
-    overview: &bcm_anomaly::DerivativesOverview,
+fn build_microstructure_context_from_raw(
+    raw: &bcm_binance::StrategyMicrostructureRaw,
+    okx_funding_rate_pct: Option<f64>,
 ) -> MarketMicrostructureContext {
-    let basis_pct = if overview.index_price > 0.0 && overview.mark_price.is_finite() {
-        (overview.mark_price / overview.index_price - 1.0) * 100.0
-    } else {
-        0.0
-    };
-    let oi_change_4h_pct = if overview.oi_series.len() >= 5 {
-        let last = overview.oi_series[overview.oi_series.len() - 1].open_interest_usdt;
-        let prev4 = overview.oi_series[overview.oi_series.len() - 5].open_interest_usdt;
-        if prev4 > 0.0 {
-            (last / prev4 - 1.0) * 100.0
-        } else {
-            overview.oi_change_1h_pct
-        }
-    } else {
-        overview.oi_change_1h_pct
-    };
     MarketMicrostructureContext {
-        funding_rate_pct: overview.funding_rate_pct,
-        basis_pct,
-        current_oi_usdt: overview.current_oi_usdt,
-        oi_change_1h_pct: overview.oi_change_1h_pct,
-        oi_change_4h_pct,
-        top_trader_long_pct: overview.top_trader_long_pct,
-        top_trader_ls_ratio: overview.top_trader_ls_ratio,
-        taker_bs_ratio: overview.taker_bs_ratio,
-        okx_funding_rate_pct: None,
+        funding_rate_pct: raw.funding_rate_pct,
+        basis_pct: raw.basis_pct,
+        current_oi_usdt: raw.current_oi_usdt,
+        oi_change_1h_pct: raw.oi_change_1h_pct,
+        oi_change_4h_pct: raw.oi_change_4h_pct,
+        top_trader_long_pct: raw.top_trader_long_pct,
+        top_trader_ls_ratio: raw.top_trader_ls_ratio,
+        taker_bs_ratio: raw.taker_bs_ratio,
+        okx_funding_rate_pct,
     }
 }
 
@@ -607,28 +592,108 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
     }
 
     // Dynamic 300+ futures opportunity radar for LiquiditySweepStructure (best-effort 0-token scan)
-    let effective_symbols: Vec<String> = if cfg.preset == StrategyPreset::LiquiditySweepStructure {
-        let radar_futures_client = state.futures_client().await;
-        let deriv_client = state.derivatives_client().await;
-        let (tickers_res, funding_res) = tokio::join!(
-            radar_futures_client.fetch_24hr_tickers(),
-            deriv_client.fetch_perpetual_funding_rates(),
-        );
-        match tickers_res {
-            Ok(tickers) => {
-                let mut fr_map = HashMap::new();
-                if let Ok(rates) = funding_res {
-                    for r in rates {
-                        fr_map.insert(r.symbol.to_ascii_uppercase(), r.funding_rate_pct);
-                    }
+    let effective_symbols: Vec<String> =
+        if cfg.preset == StrategyPreset::LiquiditySweepStructure && cfg.dynamic_radar_enabled {
+            let radar_futures_client = state.futures_client().await;
+            let deriv_client = state.derivatives_client().await;
+            let cached_rates = {
+                let ts = state.funding_cache_updated_at_ms.load(Ordering::Relaxed);
+                let rates = state.funding_cache.read().await;
+                if !rates.is_empty()
+                    && ts > 0
+                    && now_ms.saturating_sub(ts) <= AppCoreState::FUNDING_CACHE_TTL_MS
+                {
+                    Some(rates.clone())
+                } else {
+                    None
                 }
-                rank_futures_opportunities(&tickers, &fr_map, &cfg.symbols, 6)
+            };
+            let net_epoch_before = state.network_epoch.load(Ordering::SeqCst);
+            let Some(radar_res) = run_until_strategy_epoch_change(
+                state,
+                Some(start_epoch),
+                tokio::time::timeout(STRATEGY_FETCH_TIMEOUT, async {
+                    if let Some(rates) = cached_rates {
+                        (radar_futures_client.fetch_24hr_tickers().await, Ok(rates), false)
+                    } else {
+                        let (t_res, f_res) = tokio::join!(
+                            radar_futures_client.fetch_24hr_tickers(),
+                            deriv_client.fetch_perpetual_funding_rates(),
+                        );
+                        (t_res, f_res, true)
+                    }
+                }),
+            )
+            .await
+            else {
+                return;
+            };
+            match radar_res {
+                Ok((Ok(tickers), funding_res, fetched_funding)) => {
+                    let mut fr_map = HashMap::new();
+                    match funding_res {
+                        Ok(rates) => {
+                            if fetched_funding
+                                && state.network_epoch.load(Ordering::SeqCst) == net_epoch_before
+                            {
+                                let fresh_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(now_ms);
+                                let mut w = state.funding_cache.write().await;
+                                if state.network_epoch.load(Ordering::SeqCst) == net_epoch_before {
+                                    *w = rates.clone();
+                                    state
+                                        .funding_cache_updated_at_ms
+                                        .store(fresh_ms, Ordering::Relaxed);
+                                }
+                            }
+                            for r in rates {
+                                fr_map.insert(r.symbol.to_ascii_uppercase(), r.funding_rate_pct);
+                            }
+                        }
+                        Err(err) => {
+                            state
+                                .append_strategy_log(
+                                    "WARN",
+                                    "SYSTEM",
+                                    format!("动态选币雷达费率快照拉取失败，仅按成交额与高低点评分: {err}"),
+                                )
+                                .await;
+                            changed = true;
+                        }
+                    }
+                    rank_futures_opportunities(&tickers, &fr_map, &cfg.symbols, 6)
+                }
+                Ok((Err(err), _, _)) => {
+                    state
+                        .append_strategy_log(
+                            "WARN",
+                            "SYSTEM",
+                            format!("全市场动态选币雷达拉取失败，本轮回退至托管标的名单: {err}"),
+                        )
+                        .await;
+                    changed = true;
+                    cfg.symbols.clone()
+                }
+                Err(_) => {
+                    state
+                        .append_strategy_log(
+                            "WARN",
+                            "SYSTEM",
+                            format!(
+                                "全市场动态选币雷达拉取超时 (>{}s)，本轮回退至托管标的名单",
+                                STRATEGY_FETCH_TIMEOUT.as_secs()
+                            ),
+                        )
+                        .await;
+                    changed = true;
+                    cfg.symbols.clone()
+                }
             }
-            Err(_) => cfg.symbols.clone(),
-        }
-    } else {
-        cfg.symbols.clone()
-    };
+        } else {
+            cfg.symbols.clone()
+        };
     let monitor_plan = build_monitor_plan(&effective_symbols, &open_syms, &untracked_tn_syms);
     state
         .prune_testnet_failed_bar_guard(&effective_symbols, &open_syms)
@@ -1061,6 +1126,17 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
     if state.strategy_epoch.load(Ordering::SeqCst) != start_epoch {
         return;
     }
+    {
+        let _op_guard = state.strategy_op_lock.lock().await;
+        if state.strategy_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
+        let mut paper = state.paper_portfolio.write().await;
+        let min_keep_ts_ms = now_ms.saturating_sub(iv_ms.saturating_mul(2).max(120_000));
+        if paper.prune_stale_dynamic_bar_symbols(&effective_symbols, min_keep_ts_ms) > 0 {
+            changed = true;
+        }
+    }
     if changed {
         persist_strategy_state_with_log(
             state,
@@ -1477,7 +1553,12 @@ pub(crate) async fn process_symbol_bars_with_options(
     allow_new_entries: bool,
     expected_epoch: Option<u64>,
 ) -> bool {
-    if bars.len() < 54 {
+    let min_closed_bars = if cfg.preset == StrategyPreset::LiquiditySweepStructure {
+        22
+    } else {
+        54
+    };
+    if bars.len() < min_closed_bars {
         return false;
     }
 
@@ -1539,7 +1620,7 @@ pub(crate) async fn process_symbol_bars_with_options(
     } else {
         &bars[..bars.len() - 1]
     };
-    if closed_bars.len() < 54 {
+    if closed_bars.len() < min_closed_bars {
         return reconciled_dirty;
     }
     let last_bar_ts = closed_bars.last().map(|b| b.open_time_ms).unwrap_or(0);
@@ -1693,34 +1774,64 @@ pub(crate) async fn process_symbol_bars_with_options(
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
             let deriv_client = state.derivatives_client().await;
-            let Some(micro_res) = run_until_strategy_epoch_change(
+            let Some((micro_res, okx_opt)) = run_until_strategy_epoch_change(
                 state,
                 expected_epoch,
-                state.get_or_fetch_derivatives_overview_with_client(
-                    &deriv_client,
-                    sym,
-                    "1h",
-                    AppCoreState::DERIVATIVES_CACHE_TTL_MS,
-                ),
+                async {
+                    tokio::join!(
+                        state.get_or_fetch_strategy_microstructure_with_client(&deriv_client, sym),
+                        fetch_okx_swap_funding_rate_pct(sym, &proxy_mode),
+                    )
+                },
             )
             .await
             else {
                 return reconciled_dirty;
             };
-            let mut micro_ctx = micro_res.ok().map(|ov| build_microstructure_context(&ov));
-            if let Some(ref mut m) = micro_ctx {
-                if let Some(okx_opt) = run_until_strategy_epoch_change(
-                    state,
-                    expected_epoch,
-                    fetch_okx_swap_funding_rate_pct(sym, &proxy_mode),
-                )
-                .await
-                {
-                    m.okx_funding_rate_pct = okx_opt;
-                } else {
-                    return reconciled_dirty;
+            let micro_ctx = match micro_res {
+                Ok(raw) => {
+                    if !raw.degraded_warnings.is_empty() {
+                        state
+                            .append_strategy_log(
+                                "WARN",
+                                sym,
+                                format!(
+                                    "衍生品部分子接口不可用，已降级保留可用数据执行筹码风控: {}",
+                                    raw.degraded_warnings.join("；")
+                                ),
+                            )
+                            .await;
+                    }
+                    Some(build_microstructure_context_from_raw(&raw, okx_opt))
                 }
-            }
+                Err(err) => {
+                    state
+                        .append_strategy_log(
+                            "WARN",
+                            sym,
+                            format!(
+                                "衍生品微结构接口拉取失败，降级{}继续风控: {err}",
+                                if okx_opt.is_some() {
+                                    "仅保留 OKX 跨所费率"
+                                } else {
+                                    "无衍生品微结构数据"
+                                }
+                            ),
+                        )
+                        .await;
+                    okx_opt.map(|okx_fr| MarketMicrostructureContext {
+                        funding_rate_pct: f64::NAN,
+                        basis_pct: f64::NAN,
+                        current_oi_usdt: f64::NAN,
+                        oi_change_1h_pct: f64::NAN,
+                        oi_change_4h_pct: f64::NAN,
+                        top_trader_long_pct: f64::NAN,
+                        top_trader_ls_ratio: f64::NAN,
+                        taker_bs_ratio: f64::NAN,
+                        okx_funding_rate_pct: Some(okx_fr),
+                    })
+                }
+            };
 
             let Some(verdict) = run_until_strategy_epoch_change(
                 state,
@@ -1744,41 +1855,40 @@ pub(crate) async fn process_symbol_bars_with_options(
             if epoch_stale(state, expected_epoch) {
                 return reconciled_dirty;
             }
+            let is_zero_token_rule =
+                !cfg.ai_filter.enabled || verdict.reason.starts_with("0-Token");
             match verdict.decision {
                 AiDecision::Reject => {
                     // Block new entries / pyramid adds while still running step_bar_with_options
                     // so day rollover, last_regime, SL/TP/2R checks, and daily breaker still execute.
                     effective_allow_new_entries = false;
-                    state
-                        .append_strategy_log(
-                            "INFO",
-                            sym,
-                            format!(
-                                "AI 过滤拦截{} ({}): {}",
-                                if sig.action == SignalAction::AddPyramid {
-                                    "加仓"
-                                } else {
-                                    "开仓"
-                                },
-                                cfg.ai_filter.model,
-                                verdict.reason
-                            ),
+                    let action_zh = if sig.action == SignalAction::AddPyramid {
+                        "加仓"
+                    } else {
+                        "开仓"
+                    };
+                    let msg = if is_zero_token_rule {
+                        format!("0-Token 筹码风控拦截{action_zh}: {}", verdict.reason)
+                    } else {
+                        format!(
+                            "AI 过滤拦截{action_zh} ({}): {}",
+                            cfg.ai_filter.model, verdict.reason
                         )
-                        .await;
+                    };
+                    state.append_strategy_log("INFO", sym, msg).await;
                 }
                 AiDecision::ReduceHalf => {
                     risk_mult = 0.5;
                     let level = if verdict.used_fallback { "WARN" } else { "INFO" };
-                    state
-                        .append_strategy_log(
-                            level,
-                            sym,
-                            format!(
-                                "AI 过滤建议减半仓位 ({}): {}",
-                                cfg.ai_filter.model, verdict.reason
-                            ),
+                    let msg = if is_zero_token_rule {
+                        format!("0-Token 筹码风控建议减半仓位: {}", verdict.reason)
+                    } else {
+                        format!(
+                            "AI 过滤建议减半仓位 ({}): {}",
+                            cfg.ai_filter.model, verdict.reason
                         )
-                        .await;
+                    };
+                    state.append_strategy_log(level, sym, msg).await;
                 }
                 AiDecision::Allow => {
                     if verdict.used_fallback
@@ -6196,5 +6306,182 @@ mod tests {
             "testnet_failed_bar_guard must stay bounded at <= 256 entries, got {}",
             guard.len()
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_599_degraded_subendpoint_still_runs_zero_token_veto_and_logs_without_model_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let fut_next = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+                + 3_600_000;
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.contains("/futures/data/topLongShortPositionRatio")
+                        || first.contains("/futures/data/takerlongshortRatio")
+                    {
+                        let body = r#"{"code":-1121,"msg":"Invalid symbol."}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body = if first.contains("/fapi/v1/premiumIndex") {
+                        format!(
+                            r#"{{"symbol":"ALTUSDT","markPrice":"10.0","indexPrice":"10.05","lastFundingRate":"-0.003","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/openInterest") {
+                        r#"{"symbol":"ALTUSDT","openInterest":"500000"}"#.to_string()
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        r#"[{"symbol":"ALTUSDT","sumOpenInterest":"500000","sumOpenInterestValue":"5000000","timestamp":1796453400000}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        {
+            let pool = Arc::new(
+                bcm_binance::EndpointPool::new(
+                    vec![format!("http://{addr}")],
+                    bcm_core::ProxyMode::DirectFirstAuto,
+                    Duration::from_secs(2),
+                )
+                .unwrap(),
+            );
+            *state.endpoint_pool.write().await = pool;
+        }
+        *state.paper_portfolio.write().await = bcm_strategy::PaperPortfolio::new(1_000.0, 0);
+        {
+            let mut specs = state.futures_specs_cache.write().await;
+            specs.insert("ALTUSDT".into(), default_symbol_trade_spec("ALTUSDT"));
+        }
+        let fc = state.futures_client().await;
+        let cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: bcm_strategy::StrategyPreset::LiquiditySweepStructure,
+            symbols: vec!["ALTUSDT".into()],
+            ai_filter: bcm_strategy::AiFilterConfig {
+                enabled: false,
+                model: "gpt-4o-mini".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Construct bars triggering LiquiditySweepStructure OpenShort (sweep above prev_high 101.5 and close back below)
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 900_000, base, 101.5, base - 1.0, base - 0.1);
+            b.volume = 100.0;
+            bars.push(b);
+        }
+        let mut sweep_high = make_bar(60 * 900_000, 101.2, 103.0, 100.6, 100.9);
+        sweep_high.volume = 180.0;
+        bars.push(sweep_high);
+        // Trailing forming bar (closed_bars = &bars[..61])
+        bars.push(make_bar(61 * 900_000, 100.9, 101.0, 100.5, 100.8));
+
+        let _ = process_symbol_bars(
+            &state,
+            &fc,
+            "ALTUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            61 * 900_000 + 5_000,
+        )
+        .await;
+
+        assert!(
+            state.paper_portfolio.read().await.open_positions.is_empty(),
+            "degraded -0.30% funding squeeze must still block OpenShort even when topLS/taker return 400"
+        );
+        let logs = state.strategy_logs.read().await;
+        assert!(
+            logs.iter()
+                .any(|l| l.level == "WARN" && l.message.contains("衍生品部分子接口不可用")),
+            "expected WARN log for degraded sub-endpoints, got: {:?}",
+            *logs
+        );
+        let veto_log = logs
+            .iter()
+            .find(|l| l.message.contains("0-Token 筹码风控拦截"))
+            .expect("expected 0-Token rule interception log");
+        assert!(
+            !veto_log.message.contains("gpt-4o-mini") && !veto_log.message.contains("AI 过滤拦截"),
+            "when ai_filter.enabled=false, log must not blame AI model: {}",
+            veto_log.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_599_liquidity_sweep_executes_with_22_closed_bars_in_live_worker() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        *state.paper_portfolio.write().await = bcm_strategy::PaperPortfolio::new(1_000.0, 0);
+        {
+            let mut specs = state.futures_specs_cache.write().await;
+            specs.insert("NEWUSDT".into(), default_symbol_trade_spec("NEWUSDT"));
+        }
+        let fc = state.futures_client().await;
+        let cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: bcm_strategy::StrategyPreset::LiquiditySweepStructure,
+            symbols: vec!["NEWUSDT".into()],
+            ai_filter: bcm_strategy::AiFilterConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 22 closed bars (indices 0..21) + 1 forming bar => closed_bars.len() == 22 (< 54)
+        let mut bars = Vec::new();
+        for i in 0..21 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 900_000, base, base + 1.0, 98.5, base + 0.1);
+            b.volume = 100.0;
+            bars.push(b);
+        }
+        let mut sweep_low = make_bar(21 * 900_000, 98.8, 99.6, 97.2, 99.3);
+        sweep_low.volume = 180.0;
+        bars.push(sweep_low);
+        bars.push(make_bar(22 * 900_000, 99.3, 99.5, 99.1, 99.4));
+
+        let changed = process_symbol_bars(
+            &state,
+            &fc,
+            "NEWUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            22 * 900_000 + 5_000,
+        )
+        .await;
+        assert!(changed, "LiquiditySweepStructure must process 22 closed bars without waiting for 54");
+        let paper = state.paper_portfolio.read().await;
+        assert_eq!(paper.open_positions.len(), 1);
+        assert_eq!(paper.open_positions[0].symbol, "NEWUSDT");
     }
 }

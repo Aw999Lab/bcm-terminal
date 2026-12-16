@@ -187,6 +187,7 @@ try {
     foreach ($tRoot in $targetRoots) {
         if ($isWinHost) {
             $localCandidates.Add([System.IO.Path]::Combine($tRoot, "x86_64-pc-windows-msvc", "release", "binance-copy-monitor.exe"))
+            $localCandidates.Add([System.IO.Path]::Combine($tRoot, "aarch64-pc-windows-msvc", "release", "binance-copy-monitor.exe"))
             $localCandidates.Add([System.IO.Path]::Combine($tRoot, "release", "binance-copy-monitor.exe"))
         } else {
             $localCandidates.Add([System.IO.Path]::Combine($tRoot, "aarch64-apple-darwin", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor"))

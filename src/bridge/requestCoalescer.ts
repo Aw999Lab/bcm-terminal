@@ -173,13 +173,13 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
   };
 
   const getDerivativesOverview: BcmBridge['getDerivativesOverview'] = (symbol, period, force) => {
+    if (force) {
+      return bridge.getDerivativesOverview(symbol, period ?? '5m', true);
+    }
     const callRaw = () =>
       period === undefined
         ? bridge.getDerivativesOverview(symbol)
         : bridge.getDerivativesOverview(symbol, period);
-    if (force) {
-      return callRaw();
-    }
     const normPeriod = period ?? '5m';
     const callEpoch = networkEpoch;
     const key = `${symbol.trim().toUpperCase()}:${normPeriod}`;

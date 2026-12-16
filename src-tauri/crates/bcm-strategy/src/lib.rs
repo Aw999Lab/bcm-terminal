@@ -10,7 +10,8 @@ pub mod testnet;
 pub use ai_filter::{
     evaluate_crowding_guard, evaluate_with_ai, evaluate_with_ai_context,
     evaluate_with_ai_context_with_proxy, evaluate_with_ai_full_context_with_proxy,
-    fetch_okx_swap_funding_rate_pct, AiDecision, AiVerdict, MarketMicrostructureContext,
+    fetch_okx_swap_funding_rate_pct, map_binance_symbol_to_okx_swap, AiDecision, AiVerdict,
+    MarketMicrostructureContext,
 };
 pub use backtest::{
     compute_partial_2r_split, run_backtest, run_backtest_with_spec,

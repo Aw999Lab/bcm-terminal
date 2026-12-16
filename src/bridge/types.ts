@@ -10,6 +10,7 @@ import type { OiSeriesPoint } from '../../src-tauri/crates/bcm-anomaly/bindings/
 import type { PriceAlertRule } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceAlertRule';
 import type { PriceCondition } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceCondition';
 import type { TakerVolumePoint } from '../../src-tauri/crates/bcm-anomaly/bindings/TakerVolumePoint';
+import type { AndroidNotificationStatusEvent } from '../../src-tauri/crates/bcm-app/bindings/AndroidNotificationStatusEvent';
 import type { AppUpdateInfo } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateInfo';
 import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateProgress';
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
@@ -102,6 +103,7 @@ export type {
   AlertCategory,
   AlertEvent,
   AlertSeverity,
+  AndroidNotificationStatusEvent,
   AnomalyKind,
   AnomalyRuleConfig,
   AnomalyWsStatus,
@@ -219,12 +221,6 @@ export interface MobileMonitoringStatus {
   ignoringBatteryOptimizations: boolean;
   sdkInt: number;
   lastStopReason?: string | null;
-}
-
-export interface AndroidNotificationStatusEvent {
-  posted: boolean;
-  permissionGranted: boolean;
-  error?: string;
 }
 
 export interface SecretBatchEntry {

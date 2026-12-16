@@ -2816,7 +2816,8 @@ impl AppCoreState {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let funding_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
-        let allow_snapshot_price = !rates.is_empty()
+        let allow_snapshot_price = max_age_ms > 0
+            && !rates.is_empty()
             && funding_ts > 0
             && funding_now_ms.saturating_sub(funding_ts) <= Self::FUNDING_CACHE_TTL_MS;
         let server_liq_now_ms = client.server_now_ms();
@@ -2887,6 +2888,80 @@ impl AppCoreState {
             }
         }
         Ok(ov)
+    }
+
+    pub async fn get_derivatives_overview_sync(
+        &self,
+        symbol: &str,
+        period: &str,
+        force: bool,
+    ) -> Result<DerivativesOverview, String> {
+        let ttl_ms = if force {
+            0
+        } else {
+            Self::DERIVATIVES_CACHE_TTL_MS
+        };
+        let client = self.derivatives_client().await;
+        sanitize_ui_result(
+            self.get_or_fetch_derivatives_overview_with_client(&client, symbol, period, ttl_ms)
+                .await
+                .map_err(|e| e.to_string()),
+        )
+    }
+
+    pub async fn get_or_fetch_strategy_microstructure_with_client(
+        &self,
+        client: &DerivativesClient,
+        symbol: &str,
+    ) -> Result<bcm_binance::StrategyMicrostructureRaw, BinanceNetError> {
+        let clean_sym = bcm_binance::validate_symbol(symbol)?;
+        let key = Self::normalize_derivatives_cache_key(&clean_sym, "1h");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        {
+            let guard = self.derivatives_cache.read().await;
+            if let Some(cached) = guard.get(&key) {
+                if now_ms.saturating_sub(cached.fetched_at_ms) <= Self::DERIVATIVES_CACHE_TTL_MS {
+                    let basis_pct = if cached.index_price > 0.0 && cached.mark_price.is_finite() {
+                        (cached.mark_price / cached.index_price - 1.0) * 100.0
+                    } else {
+                        f64::NAN
+                    };
+                    let oi_change_4h_pct = if cached.oi_series.len() >= 5 {
+                        let last = cached.oi_series[cached.oi_series.len() - 1].open_interest_usdt;
+                        let prev4 = cached.oi_series[cached.oi_series.len() - 5].open_interest_usdt;
+                        if prev4 > 0.0 && last.is_finite() && prev4.is_finite() {
+                            (last / prev4 - 1.0) * 100.0
+                        } else {
+                            cached.oi_change_1h_pct
+                        }
+                    } else {
+                        cached.oi_change_1h_pct
+                    };
+                    return Ok(bcm_binance::StrategyMicrostructureRaw {
+                        funding_rate_pct: cached.funding_rate_pct,
+                        basis_pct,
+                        current_oi_usdt: cached.current_oi_usdt,
+                        oi_change_1h_pct: cached.oi_change_1h_pct,
+                        oi_change_4h_pct,
+                        top_trader_long_pct: cached.top_trader_long_pct,
+                        top_trader_ls_ratio: cached.top_trader_ls_ratio,
+                        taker_bs_ratio: cached.taker_bs_ratio,
+                        degraded_warnings: Vec::new(),
+                    });
+                }
+            }
+        }
+        let cached_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
+        let rates = self.funding_cache.read().await.clone();
+        let allow_snapshot_price = !rates.is_empty()
+            && cached_ts > 0
+            && now_ms.saturating_sub(cached_ts) <= Self::FUNDING_CACHE_TTL_MS;
+        client
+            .fetch_strategy_microstructure(&clean_sym, &rates, allow_snapshot_price)
+            .await
     }
 
     pub const TRADER_SNAPSHOT_CACHE_TTL_MS: i64 = 15_000;
@@ -6371,20 +6446,12 @@ pub async fn remove_watched_trader(
 pub async fn get_derivatives_overview(
     symbol: String,
     period: String,
+    force: Option<bool>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<DerivativesOverview, String> {
-    let client = state.derivatives_client().await;
-    sanitize_ui_result(
-        state
-            .get_or_fetch_derivatives_overview_with_client(
-                &client,
-                &symbol,
-                &period,
-                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
-            )
-            .await
-            .map_err(|e| e.to_string()),
-    )
+    state
+        .get_derivatives_overview_sync(&symbol, &period, force.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -13886,6 +13953,31 @@ mod tests {
             single_prem_hits.load(Ordering::SeqCst),
             0,
             "fresh funding_cache within batch TTL must avoid extra /fapi/v1/premiumIndex?symbol= request"
+        );
+
+        // force=false hits cache without extra /fapi/v1/premiumIndex?symbol= request;
+        // force=true bypasses both derivatives_cache and funding_cache to fetch fresh live data
+        let cached_ov = state
+            .get_or_fetch_derivatives_overview_with_client(
+                &client,
+                "SOLUSDT",
+                "5m",
+                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+            )
+            .await
+            .expect("cached overview");
+        assert_eq!(cached_ov.fetched_at_ms, ov.fetched_at_ms);
+        assert_eq!(single_prem_hits.load(Ordering::SeqCst), 0);
+
+        let forced_ov = state
+            .get_or_fetch_derivatives_overview_with_client(&client, "SOLUSDT", "5m", 0)
+            .await
+            .expect("forced overview");
+        assert!(forced_ov.fetched_at_ms >= ov.fetched_at_ms);
+        assert_eq!(
+            single_prem_hits.load(Ordering::SeqCst),
+            1,
+            "force=true (ttl=0) must bypass derivatives_cache and funding_cache snapshot"
         );
     }
 

@@ -4,11 +4,57 @@ use bcm_binance::SharedProxyHttpClient;
 use bcm_core::ProxyMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 static AI_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
+static OKX_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
+
+const OKX_COOLDOWN_FAILURE_MS: i64 = 60_000;
+const OKX_COOLDOWN_RATE_LIMIT_MS: i64 = 30_000;
+
+#[derive(Debug, Default)]
+struct OkxCooldownState {
+    until_ms: AtomicI64,
+}
+
+static OKX_HOST_COOLDOWN: OkxCooldownState = OkxCooldownState {
+    until_ms: AtomicI64::new(0),
+};
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl OkxCooldownState {
+    fn is_cooling_down(&self, now_ms: i64) -> bool {
+        now_ms > 0 && now_ms < self.until_ms.load(Ordering::Acquire)
+    }
+
+    fn record_cooldown(&self, now_ms: i64, duration_ms: i64) {
+        if now_ms <= 0 || duration_ms <= 0 {
+            return;
+        }
+        let target = now_ms.saturating_add(duration_ms);
+        let mut prev = self.until_ms.load(Ordering::Acquire);
+        while prev < target {
+            match self.until_ms.compare_exchange_weak(
+                prev,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -46,49 +92,116 @@ pub struct MarketMicrostructureContext {
 
 impl MarketMicrostructureContext {
     pub fn format_prompt_line(&self) -> String {
-        let okx_part = self
-            .okx_funding_rate_pct
-            .filter(|v| v.is_finite())
-            .map(|v| format!(", OKX_FR={v:+.4}%"))
-            .unwrap_or_default();
-        format!(
-            " Microstructure(FR={:+.4}%{okx_part}, Basis={:+.3}%, OI=${:.1}M, OI_1h={:+.2}%, OI_4h={:+.2}%, TopLong={:.1}%(L/S={:.2}), TakerBS={:.2})",
-            self.funding_rate_pct,
-            self.basis_pct,
-            self.current_oi_usdt / 1_000_000.0,
-            self.oi_change_1h_pct,
-            self.oi_change_4h_pct,
-            self.top_trader_long_pct,
-            self.top_trader_ls_ratio,
-            self.taker_bs_ratio
-        )
+        let fmt_opt = |label: &str, v: f64, suffix: &str, prec: usize, signed: bool| -> Option<String> {
+            if !v.is_finite() {
+                return None;
+            }
+            if signed {
+                Some(format!("{label}={v:+.prec$}{suffix}"))
+            } else {
+                Some(format!("{label}={v:.prec$}{suffix}"))
+            }
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(p) = fmt_opt("FR", self.funding_rate_pct, "%", 4, true) {
+            parts.push(p);
+        }
+        if let Some(v) = self.okx_funding_rate_pct.filter(|v| v.is_finite()) {
+            parts.push(format!("OKX_FR={v:+.4}%"));
+        }
+        if let Some(p) = fmt_opt("Basis", self.basis_pct, "%", 3, true) {
+            parts.push(p);
+        }
+        if self.current_oi_usdt.is_finite() && self.current_oi_usdt > 0.0 {
+            parts.push(format!("OI=${:.1}M", self.current_oi_usdt / 1_000_000.0));
+        }
+        if let Some(p) = fmt_opt("OI_1h", self.oi_change_1h_pct, "%", 2, true) {
+            parts.push(p);
+        }
+        if let Some(p) = fmt_opt("OI_4h", self.oi_change_4h_pct, "%", 2, true) {
+            parts.push(p);
+        }
+        if self.top_trader_long_pct.is_finite() && self.top_trader_ls_ratio.is_finite() {
+            parts.push(format!(
+                "TopLong={:.1}%(L/S={:.2})",
+                self.top_trader_long_pct, self.top_trader_ls_ratio
+            ));
+        }
+        if self.taker_bs_ratio.is_finite() && self.taker_bs_ratio > 0.0 {
+            parts.push(format!("TakerBS={:.2}", self.taker_bs_ratio));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" Microstructure({})", parts.join(", "))
+        }
     }
 }
 
-/// Fetches live OKX perpetual funding rate (%) for cross-exchange resonance checks.
-/// Best-effort with 3s timeout; returns `None` if symbol is unavailable on OKX or network fails.
-pub async fn fetch_okx_swap_funding_rate_pct(
-    binance_symbol: &str,
-    proxy_mode: &ProxyMode,
-) -> Option<f64> {
+/// Maps a Binance USDT-M futures symbol to its OKX perpetual swap `instId`.
+/// Translates `1000*` multipliers (e.g. `1000PEPEUSDT` -> `PEPE-USDT-SWAP`) and filters out
+/// unsupported `1M*` multipliers (e.g. `1MBABYDOGEUSDT`) to avoid guaranteed HTTP 400 requests.
+pub fn map_binance_symbol_to_okx_swap(binance_symbol: &str) -> Option<String> {
     let sym = binance_symbol.trim().to_ascii_uppercase();
     let base = sym.strip_suffix("USDT")?;
-    if base.is_empty() || base.starts_with("1000") || !base.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if base.is_empty() || !base.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    let inst_id = format!("{base}-USDT-SWAP");
-    let url = format!("https://www.okx.com/api/v5/public/funding-rate?instId={inst_id}");
-    let clients = AI_HTTP_POOL
-        .get_or_build_async(proxy_mode, Duration::from_secs(3), None)
+    if base.starts_with("1M") {
+        return None;
+    }
+    let okx_base = if let Some(rest) = base.strip_prefix("1000") {
+        if rest.is_empty() || rest.starts_with('0') {
+            return None;
+        }
+        rest
+    } else {
+        base
+    };
+    Some(format!("{okx_base}-USDT-SWAP"))
+}
+
+async fn fetch_okx_swap_funding_rate_pct_with_clients(
+    base_url: &str,
+    binance_symbol: &str,
+    clients: &bcm_binance::ProxyHttpClients,
+    cooldown: &OkxCooldownState,
+) -> Option<f64> {
+    let now_ms = now_epoch_ms();
+    if cooldown.is_cooling_down(now_ms) {
+        return None;
+    }
+    let inst_id = map_binance_symbol_to_okx_swap(binance_symbol)?;
+    let url = format!(
+        "{}/api/v5/public/funding-rate?instId={inst_id}",
+        base_url.trim_end_matches('/')
+    );
+    let resp = match clients
+        .get_with_status_fallback(&url, &[403, 451, 429, 502, 503, 504])
         .await
-        .ok()?;
-    let resp = match clients.primary.get(&url).send().await {
+    {
         Ok(r) => r,
         Err(_) => {
-            let fb = clients.fallback.as_ref()?;
-            fb.get(&url).send().await.ok()?
+            cooldown.record_cooldown(now_epoch_ms(), OKX_COOLDOWN_FAILURE_MS);
+            return None;
         }
     };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        let retry_ms = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(|secs| secs.clamp(5, 120) * 1_000)
+            .unwrap_or(OKX_COOLDOWN_RATE_LIMIT_MS);
+        cooldown.record_cooldown(now_epoch_ms(), retry_ms);
+        return None;
+    }
+    if matches!(status, 403 | 451 | 500..=599) {
+        cooldown.record_cooldown(now_epoch_ms(), OKX_COOLDOWN_FAILURE_MS);
+        return None;
+    }
     if !resp.status().is_success() {
         return None;
     }
@@ -102,25 +215,64 @@ pub async fn fetch_okx_swap_funding_rate_pct(
     rate_pct.is_finite().then_some(rate_pct)
 }
 
+async fn fetch_okx_swap_funding_rate_pct_with_state(
+    base_url: &str,
+    binance_symbol: &str,
+    proxy_mode: &ProxyMode,
+    pool: &SharedProxyHttpClient,
+    cooldown: &OkxCooldownState,
+) -> Option<f64> {
+    if cooldown.is_cooling_down(now_epoch_ms()) {
+        return None;
+    }
+    map_binance_symbol_to_okx_swap(binance_symbol)?;
+    let clients = pool
+        .get_or_build_async(proxy_mode, Duration::from_secs(3), None)
+        .await
+        .ok()?;
+    fetch_okx_swap_funding_rate_pct_with_clients(base_url, binance_symbol, &clients, cooldown).await
+}
+
+/// Fetches live OKX perpetual funding rate (%) for cross-exchange resonance checks.
+/// Uses an isolated `OKX_HTTP_POOL`, falls back to proxy on `403`/`451`/`429`/transport errors,
+/// and applies independent host cooldown on failures.
+pub async fn fetch_okx_swap_funding_rate_pct(
+    binance_symbol: &str,
+    proxy_mode: &ProxyMode,
+) -> Option<f64> {
+    fetch_okx_swap_funding_rate_pct_with_state(
+        "https://www.okx.com",
+        binance_symbol,
+        proxy_mode,
+        &OKX_HTTP_POOL,
+        &OKX_HOST_COOLDOWN,
+    )
+    .await
+}
+
 /// Deterministic 0-token crowding & squeeze guard evaluated before LLM calls.
 /// Never loosens risk: only returns `Reject` or `ReduceHalf` when derivatives positioning is extreme.
+/// Degrades gracefully when non-core fields (e.g. `taker_bs_ratio` or `oi_change_4h_pct`) are `NaN`.
 pub fn evaluate_crowding_guard(
     action: SignalAction,
     micro: &MarketMicrostructureContext,
 ) -> Option<AiVerdict> {
-    if !micro.funding_rate_pct.is_finite()
-        || !micro.oi_change_4h_pct.is_finite()
-        || !micro.taker_bs_ratio.is_finite()
-    {
+    if !micro.funding_rate_pct.is_finite() {
         return None;
     }
+    let has_oi_4h = micro.oi_change_4h_pct.is_finite();
+    let has_taker = micro.taker_bs_ratio.is_finite() && micro.taker_bs_ratio > 0.0;
+    let has_top_long = micro.top_trader_long_pct.is_finite();
 
     match action {
         SignalAction::OpenLong => {
             if micro.funding_rate_pct >= 0.025
-                && micro.okx_funding_rate_pct.is_some_and(|okx| okx >= 0.025)
+                && micro
+                    .okx_funding_rate_pct
+                    .is_some_and(|okx| okx.is_finite() && okx >= 0.025)
+                && has_oi_4h
                 && micro.oi_change_4h_pct >= 3.0
-                && micro.taker_bs_ratio > 0.0
+                && has_taker
                 && micro.taker_bs_ratio < 0.98
             {
                 let okx_fr = micro.okx_funding_rate_pct.unwrap_or(0.0);
@@ -135,8 +287,9 @@ pub fn evaluate_crowding_guard(
                 });
             }
             if micro.funding_rate_pct >= 0.03
+                && has_oi_4h
                 && micro.oi_change_4h_pct >= 5.0
-                && micro.taker_bs_ratio > 0.0
+                && has_taker
                 && micro.taker_bs_ratio < 0.98
             {
                 return Some(AiVerdict {
@@ -149,9 +302,11 @@ pub fn evaluate_crowding_guard(
                     used_fallback: false,
                 });
             }
-            if micro.top_trader_long_pct >= 70.0
+            if has_top_long
+                && micro.top_trader_long_pct >= 70.0
+                && has_oi_4h
                 && micro.oi_change_4h_pct >= 3.0
-                && micro.taker_bs_ratio > 0.0
+                && has_taker
                 && micro.taker_bs_ratio < 0.95
             {
                 return Some(AiVerdict {
@@ -168,7 +323,9 @@ pub fn evaluate_crowding_guard(
         }
         SignalAction::OpenShort => {
             if micro.funding_rate_pct <= -0.08
-                && micro.okx_funding_rate_pct.is_some_and(|okx| okx <= -0.08)
+                && micro
+                    .okx_funding_rate_pct
+                    .is_some_and(|okx| okx.is_finite() && okx <= -0.08)
             {
                 let okx_fr = micro.okx_funding_rate_pct.unwrap_or(0.0);
                 return Some(AiVerdict {
@@ -192,7 +349,7 @@ pub fn evaluate_crowding_guard(
                     used_fallback: false,
                 });
             }
-            if micro.funding_rate_pct <= -0.05 && micro.taker_bs_ratio >= 1.05 {
+            if micro.funding_rate_pct <= -0.05 && has_taker && micro.taker_bs_ratio >= 1.05 {
                 return Some(AiVerdict {
                     decision: AiDecision::ReduceHalf,
                     confidence: 0.78,
@@ -825,5 +982,152 @@ mod tests {
             .expect("dual-exchange short squeeze must reject");
         assert_eq!(v_short.decision, AiDecision::Reject);
         assert!(dual_short_squeeze.format_prompt_line().contains("OKX_FR=-0.1100%"));
+    }
+
+    #[test]
+    fn test_okx_symbol_mapping_and_degraded_crowding_guard() {
+        assert_eq!(
+            map_binance_symbol_to_okx_swap("btcusdt").as_deref(),
+            Some("BTC-USDT-SWAP")
+        );
+        assert_eq!(
+            map_binance_symbol_to_okx_swap("1000PEPEUSDT").as_deref(),
+            Some("PEPE-USDT-SWAP")
+        );
+        assert_eq!(
+            map_binance_symbol_to_okx_swap("1000SHIBUSDT").as_deref(),
+            Some("SHIB-USDT-SWAP")
+        );
+        assert_eq!(map_binance_symbol_to_okx_swap("1MBABYDOGEUSDT"), None);
+        assert_eq!(map_binance_symbol_to_okx_swap("10000SATSUSDT"), None);
+
+        // Even when taker_bs_ratio / oi_change_4h_pct / top_trader_long_pct are NaN,
+        // extreme negative funding and Binance+OKX resonance must still trigger Reject
+        let degraded_short = MarketMicrostructureContext {
+            funding_rate_pct: -0.095,
+            basis_pct: f64::NAN,
+            current_oi_usdt: f64::NAN,
+            oi_change_1h_pct: f64::NAN,
+            oi_change_4h_pct: f64::NAN,
+            top_trader_long_pct: f64::NAN,
+            top_trader_ls_ratio: f64::NAN,
+            taker_bs_ratio: f64::NAN,
+            okx_funding_rate_pct: Some(-0.10),
+        };
+        let v = evaluate_crowding_guard(SignalAction::OpenShort, &degraded_short)
+            .expect("degraded Binance+OKX negative funding resonance must still veto OpenShort");
+        assert_eq!(v.decision, AiDecision::Reject);
+        let line = degraded_short.format_prompt_line();
+        assert!(line.contains("FR=-0.0950%"));
+        assert!(line.contains("OKX_FR=-0.1000%"));
+        assert!(!line.contains("NaN"));
+    }
+
+    #[tokio::test]
+    async fn test_okx_funding_fallback_on_403_451_429_and_host_cooldown() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = direct_hits.clone();
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_listener.accept().await {
+                let n = direct_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let status = match n {
+                    0 => "403 Forbidden",
+                    1 => "451 Unavailable For Legal Reasons",
+                    _ => "429 Too Many Requests",
+                };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = proxy_hits.clone();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"code":"0","data":[{"fundingRate":"0.00025"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        for expected_idx in 0..3 {
+            let clients = bcm_binance::ProxyHttpClients::build_with_sys_sig(
+                &ProxyMode::DirectFirstAuto,
+                Some(format!("http://{proxy_addr}")),
+                Duration::from_secs(3),
+                None,
+                true,
+            )
+            .expect("build test proxy clients");
+            let cooldown = OkxCooldownState::default();
+            let fr = fetch_okx_swap_funding_rate_pct_with_clients(
+                &format!("http://{direct_addr}"),
+                "1000PEPEUSDT",
+                &clients,
+                &cooldown,
+            )
+            .await;
+            assert_eq!(fr, Some(0.025), "status case {expected_idx} must fall back to proxy");
+            assert!(!cooldown.is_cooling_down(now_epoch_ms()));
+        }
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 3);
+
+        // Persistent 429 without fallback puts OKX host into cooldown so subsequent call does zero I/O
+        let rl_hits = Arc::new(AtomicUsize::new(0));
+        let rl_hits_srv = rl_hits.clone();
+        let rl_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind rl");
+        let rl_addr = rl_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = rl_listener.accept().await {
+                rl_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 10\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let pool_rl = SharedProxyHttpClient::new();
+        let cd_rl = OkxCooldownState::default();
+        let r1 = fetch_okx_swap_funding_rate_pct_with_state(
+            &format!("http://{rl_addr}"),
+            "BTCUSDT",
+            &ProxyMode::CustomProxy { url: format!("http://{rl_addr}") },
+            &pool_rl,
+            &cd_rl,
+        )
+        .await;
+        assert_eq!(r1, None);
+        assert!(cd_rl.is_cooling_down(now_epoch_ms()));
+        let hits_before = rl_hits.load(Ordering::SeqCst);
+        let r2 = fetch_okx_swap_funding_rate_pct_with_state(
+            &format!("http://{rl_addr}"),
+            "ETHUSDT",
+            &ProxyMode::CustomProxy { url: format!("http://{rl_addr}") },
+            &pool_rl,
+            &cd_rl,
+        )
+        .await;
+        assert_eq!(r2, None);
+        assert_eq!(
+            rl_hits.load(Ordering::SeqCst),
+            hits_before,
+            "cooled-down OKX host must skip HTTP requests immediately"
+        );
     }
 }

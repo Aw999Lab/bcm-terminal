@@ -395,26 +395,34 @@ export function queryOpenIssuesViaGh({ repo = DEFAULT_REPO, runGh = defaultRunGh
 
 export function queryRecentMergedPrNumbersViaGh({
   repo = DEFAULT_REPO,
-  limit = 100,
+  perPage = 100,
+  maxPages = 10,
   runGh = defaultRunGh,
 } = {}) {
   try {
-    const raw = runGh([
-      'pr',
-      'list',
-      '--repo',
-      repo,
-      '--state',
-      'merged',
-      '--limit',
-      String(limit),
-      '--json',
-      'number',
-    ]);
-    const parsed = JSON.parse(raw);
-    const prNumbers = (Array.isArray(parsed) ? parsed : [])
-      .map((p) => Number(p?.number))
-      .filter((n) => Number.isInteger(n) && n > 0 && n < 100000);
+    const seen = new Set();
+    const prNumbers = [];
+    const safePerPage = Math.min(100, Math.max(1, Number(perPage) || 100));
+    const safeMaxPages = Math.max(1, Number(maxPages) || 10);
+    for (let page = 1; page <= safeMaxPages; page += 1) {
+      const raw = runGh([
+        'api',
+        `repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=${safePerPage}&page=${page}`,
+      ]);
+      const parsed = JSON.parse(raw);
+      const items = Array.isArray(parsed) ? parsed : [];
+      for (const item of items) {
+        const num = Number(item?.number);
+        const isMerged = item?.merged_at !== undefined ? Boolean(item.merged_at) : true;
+        if (isMerged && Number.isInteger(num) && num > 0 && num < 100000 && !seen.has(num)) {
+          seen.add(num);
+          prNumbers.push(num);
+        }
+      }
+      if (items.length < safePerPage) {
+        break;
+      }
+    }
     return { ok: true, prNumbers, error: '' };
   } catch (err) {
     return {

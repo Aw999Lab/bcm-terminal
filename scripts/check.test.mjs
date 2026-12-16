@@ -667,3 +667,59 @@ describe.skipIf(!PWSH_BIN)('Resolve-RustAffectedCrates cross-platform workspace 
     ]);
   }, 20000);
 });
+
+describe.skipIf(!PWSH_BIN)('scripts/check.ps1 stale ts-rs bindings detection (#613)', () => {
+  it('clears bindings before cargo test and catches stale ghost .ts files not regenerated', () => {
+    const tmpBase = makeTmpBase('bcm-check-stale-bindings-');
+    try {
+      const repoDir = path.join(tmpBase, 'repo');
+      const stubCargoHome = path.join(tmpBase, 'stub-cargo-home');
+      const stubBin = path.join(stubCargoHome, 'bin');
+      fs.mkdirSync(stubBin, { recursive: true });
+      const files = {
+        ...createCheckStubFiles(),
+        'src-tauri/crates/bcm-core/bindings/LiveType.ts': 'export type LiveType = { a: number };\n',
+        'src-tauri/crates/bcm-core/bindings/StaleGhost.ts': 'export type StaleGhost = { old: string };\n',
+        'docs/subsystems/README.md': '| **Core** | `bcm-core` | ok |\n',
+      };
+      initGitRepoWithCommit(repoDir, files);
+
+      // Stub cargo: only regenerates LiveType.ts, omitting deleted/renamed StaleGhost.ts
+      const liveOutPath = path.join(repoDir, 'src-tauri', 'crates', 'bcm-core', 'bindings', 'LiveType.ts');
+      if (isWindows) {
+        fs.writeFileSync(
+          path.join(stubBin, 'cargo.cmd'),
+          `@echo off\r\nif "%1"=="test" (\r\n  node -e "require('fs').writeFileSync(process.argv[1], 'export type LiveType = { a: number };\\n', 'utf8')" "${liveOutPath}"\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n`,
+          'utf8',
+        );
+      } else {
+        const cargoShim = path.join(stubBin, 'cargo');
+        fs.writeFileSync(
+          cargoShim,
+          `#!/bin/sh\nif [ "$1" = "test" ]; then\n  printf 'export type LiveType = { a: number };\\n' > '${liveOutPath}'\nfi\nexit 0\n`,
+          'utf8',
+        );
+        fs.chmodSync(cargoShim, 0o755);
+      }
+
+      const env = { ...process.env, CARGO_HOME: stubCargoHome };
+      const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      env[pathKey] = `${stubBin}${path.delimiter}${env[pathKey] || ''}`;
+
+      const res = spawnSync(
+        resolvePwsh(),
+        ['-NoProfile', '-File', path.join(repoDir, 'scripts', 'check.ps1')],
+        { cwd: repoDir, env, encoding: 'utf8', timeout: 45000 },
+      );
+      const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+      expect(res.status, out).not.toBe(0);
+      expect(out).toContain('TS-RS BINDINGS DRIFT DETECTED');
+      expect(out).toContain('StaleGhost.ts');
+      expect(
+        fs.existsSync(path.join(repoDir, 'src-tauri', 'crates', 'bcm-core', 'bindings', 'StaleGhost.ts')),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 60000);
+});
