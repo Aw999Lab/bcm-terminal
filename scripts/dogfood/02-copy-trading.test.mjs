@@ -93,14 +93,30 @@ function createFakeCopyTradingPage({
             },
           });
         } else {
-          buttons.push({
-            id: 'unwatch-btn',
-            name: '取消监控',
-            testId: null,
-            onClick: () => {
-              state.watched = false;
-            },
-          });
+          if (state.twoStepUnwatch && state.confirmingUnwatch) {
+            buttons.push({
+              id: 'confirm-unwatch-btn',
+              name: '确认移除',
+              testId: null,
+              onClick: () => {
+                state.confirmingUnwatch = false;
+                state.watched = false;
+              },
+            });
+          } else {
+            buttons.push({
+              id: 'unwatch-btn',
+              name: '取消监控',
+              testId: null,
+              onClick: () => {
+                if (state.twoStepUnwatch) {
+                  state.confirmingUnwatch = true;
+                } else {
+                  state.watched = false;
+                }
+              },
+            });
+          }
         }
         buttons.push({
           id: 'timeline-btn',
@@ -487,5 +503,20 @@ describe('dogfood 02-copy-trading scenario', () => {
     expect(
       state.clickHistory.some((c) => c.id === 'back-btn' && c.opts?.noWaitAfter === true),
     ).toBe(true);
+  });
+
+  it('completes cleanup when 取消监控 enters 2-step confirmation (确认移除) (#635)', async () => {
+    const { page, ctx, state } = createFakeCopyTradingPage({
+      backButtonText: '← 返回带单列表',
+      backButtonTestId: 'ct-back-to-list',
+    });
+    state.twoStepUnwatch = true;
+    state.confirmingUnwatch = false;
+
+    const result = await runCopyTrading(page, ctx);
+    expect(result).toEqual({ testedTrader: '鎏渊', cleanedUp: true });
+    expect(state.watched).toBe(false);
+    expect(state.confirmingUnwatch).toBe(false);
+    expect(state.clickHistory.some((c) => c.id === 'confirm-unwatch-btn')).toBe(true);
   });
 });

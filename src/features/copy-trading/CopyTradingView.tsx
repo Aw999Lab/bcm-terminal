@@ -742,7 +742,8 @@ export const CopyTradingView = memo(function CopyTradingView({
         hasModifierKey(ev) ||
         hasBlockingOverlayOpen() ||
         hasOpenHelpTip() ||
-        isKeyboardEventInsideSelector(ev, '.bn-signal-toast')
+        isKeyboardEventInsideSelector(ev, '.bn-signal-toast') ||
+        isKeyboardEventInsideSelector(ev, '[data-inline-confirm]')
       ) {
         return;
       }

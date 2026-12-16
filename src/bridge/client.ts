@@ -907,7 +907,7 @@ const rawDefaultBridge: BcmBridge = {
     }
     const baseState = await getOrInitLocalStrategyState();
     if (baseState.config.mode !== config.mode && baseState.portfolio.open_positions.length > 0) {
-      throw new Error('当前仍有未平仓位，切换执行模式前请先点击「紧急一键全平」或重置模拟盘清理持仓');
+      throw new Error('当前仍有未平仓位，切换执行模式前请先点击「紧急一键全平」平仓后再切换');
     }
     if (config.auto_enabled && baseState.portfolio.kill_switch_triggered) {
       throw new Error('模拟盘已触发熔断/Kill Switch，请先重置模拟盘解除熔断后再开启自动托管');
@@ -1012,6 +1012,17 @@ const rawDefaultBridge: BcmBridge = {
       return invoke<StrategyDashboardState>('reset_paper_portfolio', { initialCapitalUsdt: safeCap });
     }
     const baseState = await getOrInitLocalStrategyState();
+    if (baseState.config.mode === 'BinanceTestnet' && baseState.config.auto_enabled) {
+      throw new Error(
+        '当前处于币安测试网 (Testnet) 自动托管运行中，禁止直接重置基准；请先点击「仅保存配置 / 停止托管」或「紧急一键全平」停机后再重置',
+      );
+    }
+    if (baseState.portfolio.open_positions.length > 0) {
+      const syms = baseState.portfolio.open_positions.map((p) => p.symbol).join('、');
+      throw new Error(
+        `当前仍有 ${baseState.portfolio.open_positions.length} 个未平仓位（${syms}），禁止直接重置；请先点击「紧急一键全平」平仓后再重置`,
+      );
+    }
     localStrategyState = {
       ...baseState,
       config: {

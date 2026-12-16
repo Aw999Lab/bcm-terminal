@@ -562,6 +562,9 @@ export const SquareView = memo(function SquareView({
   const [actionErrorMsg, setActionErrorMsg] = useState<string | null>(null);
   const [pendingBookmarkIds, setPendingBookmarkIds] = useState<Record<string, boolean>>({});
   const [pendingWatchKeys, setPendingWatchKeys] = useState<Record<string, boolean>>({});
+  const [confirmUnwatchKey, setConfirmUnwatchKey] = useState<string | null>(null);
+  const confirmUnwatchKeyRef = useRef<string | null>(confirmUnwatchKey);
+  confirmUnwatchKeyRef.current = confirmUnwatchKey;
   const [addingManualCreator, setAddingManualCreator] = useState<boolean>(false);
   const pendingBookmarkRef = useRef<Set<string>>(new Set());
   const pendingWatchRef = useRef<Set<string>>(new Set());
@@ -594,6 +597,12 @@ export const SquareView = memo(function SquareView({
   const postCardRefs = useRef<Record<string, HTMLElement | null>>({});
   const midColumnRef = useRef<HTMLElement | null>(null);
   const sidebarRemoveBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const confirmUnwatchTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const confirmUnwatchCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const detailWatchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingDetailWatchFocusRef = useRef(false);
+  const prevConfirmUnwatchKeyRef = useRef<string | null>(null);
+  const restoreUnwatchFocusKeyRef = useRef<string | null>(null);
   const manualAuthorInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSidebarRemoveIdxRef = useRef<number | null>(null);
   const pendingDetailFocusRef = useRef<boolean>(false);
@@ -780,6 +789,16 @@ export const SquareView = memo(function SquareView({
         ev.stopImmediatePropagation?.();
         setMobileFiltersOpen(false);
         mobileFilterBtnRef.current?.focus();
+        return;
+      }
+      if (confirmUnwatchKeyRef.current !== null) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        if (pendingWatchRef.current.size === 0) {
+          restoreUnwatchFocusKeyRef.current = confirmUnwatchKeyRef.current;
+          setConfirmUnwatchKey(null);
+        }
         return;
       }
       if (
@@ -1237,7 +1256,7 @@ export const SquareView = memo(function SquareView({
 
   const getPostWatchLockKey = (post: SquarePost) => post.author_id || post.username;
 
-  const handleToggleWatchFromPost = async (post: SquarePost) => {
+  const handleToggleWatchFromPost = async (post: SquarePost, fromDetailHeader = false) => {
     const existing = findWatchedCreatorForPost(post);
     const lockKey = existing?.author_id ?? getPostWatchLockKey(post);
     if (pendingWatchRef.current.has(lockKey)) return;
@@ -1245,10 +1264,15 @@ export const SquareView = memo(function SquareView({
     setPendingWatchKeys((prev) => ({ ...prev, [lockKey]: true }));
     setActionErrorMsg(null);
     const seq = ++watchedCreatorsSeqRef.current;
+    let succeeded = false;
     try {
       if (existing) {
         const next = await bridge.removeWatchedSquareCreator(existing.author_id);
         if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) return;
+        succeeded = true;
+        if (fromDetailHeader) {
+          pendingDetailWatchFocusRef.current = true;
+        }
         onRefreshWatchedCreators(next);
         return;
       }
@@ -1264,9 +1288,11 @@ export const SquareView = memo(function SquareView({
         added_at_ms: Date.now(),
       });
       if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) return;
+      succeeded = true;
       onRefreshWatchedCreators(next);
     } catch (err) {
       if (!squareMountedRef.current) return;
+      pendingDetailWatchFocusRef.current = false;
       setActionErrorMsg(`监控博主操作失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
       pendingWatchRef.current.delete(lockKey);
@@ -1276,6 +1302,12 @@ export const SquareView = memo(function SquareView({
           delete next[lockKey];
           return next;
         });
+        if (existing) {
+          if (!succeeded && confirmUnwatchKeyRef.current) {
+            restoreUnwatchFocusKeyRef.current = confirmUnwatchKeyRef.current;
+          }
+          setConfirmUnwatchKey(null);
+        }
       }
     }
   };
@@ -1379,12 +1411,14 @@ export const SquareView = memo(function SquareView({
     if (removeIdx !== undefined) {
       pendingSidebarRemoveIdxRef.current = removeIdx;
     }
+    let succeeded = false;
     try {
       const next = await op();
       if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) {
         if (removeIdx !== undefined) pendingSidebarRemoveIdxRef.current = null;
         return;
       }
+      succeeded = true;
       onRefreshWatchedCreators(next);
     } catch (err) {
       if (!squareMountedRef.current) return;
@@ -1398,8 +1432,116 @@ export const SquareView = memo(function SquareView({
           delete next[authorId];
           return next;
         });
+        if (removeIdx !== undefined) {
+          if (!succeeded && confirmUnwatchKeyRef.current) {
+            restoreUnwatchFocusKeyRef.current = confirmUnwatchKeyRef.current;
+          }
+          setConfirmUnwatchKey(null);
+        }
       }
     }
+  };
+
+  useEffect(() => {
+    const prevKey = prevConfirmUnwatchKeyRef.current;
+    if (confirmUnwatchKey && confirmUnwatchKey !== prevKey) {
+      confirmUnwatchCancelBtnRef.current?.focus({ preventScroll: true });
+    } else if (!confirmUnwatchKey && restoreUnwatchFocusKeyRef.current) {
+      const targetKey = restoreUnwatchFocusKeyRef.current;
+      restoreUnwatchFocusKeyRef.current = null;
+      const trigger = confirmUnwatchTriggerRefs.current[targetKey];
+      if (trigger?.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+    }
+    prevConfirmUnwatchKeyRef.current = confirmUnwatchKey;
+  }, [confirmUnwatchKey]);
+
+  useEffect(() => {
+    if (pendingDetailWatchFocusRef.current && detailPost && !isPostAuthorWatched(detailPost)) {
+      pendingDetailWatchFocusRef.current = false;
+      detailWatchBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, [watchedCreators, detailPost, isPostAuthorWatched]);
+
+  useEffect(() => {
+    restoreUnwatchFocusKeyRef.current = null;
+    setConfirmUnwatchKey(null);
+  }, [detailPost?.id, leftTab, selectedCoin, selectedCreatorFilter]);
+
+  const renderConfirmUnwatchButtons = (options: {
+    confirmKey: string;
+    confirmLabel: string;
+    confirmAriaLabel: string;
+    cancelAriaLabel: string;
+    pending: boolean;
+    compact?: boolean;
+    stopPropagation?: boolean;
+    onConfirm: () => void;
+  }) => {
+    const {
+      confirmKey,
+      confirmLabel,
+      confirmAriaLabel,
+      cancelAriaLabel,
+      pending,
+      compact = true,
+      stopPropagation = false,
+      onConfirm,
+    } = options;
+    const btnClass = compact ? 'bn-tiny-btn' : 'bn-btn-gray';
+    const btnHeight = compact ? 24 : 30;
+    return (
+      <span
+        style={{ display: 'inline-flex', gap: 4, alignItems: 'center', flexShrink: 0 }}
+        onClick={stopPropagation ? (ev) => ev.stopPropagation() : undefined}
+        onKeyDown={(ev) => {
+          if (pending || isImeComposing(ev)) return;
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            ev.nativeEvent?.stopImmediatePropagation?.();
+            restoreUnwatchFocusKeyRef.current = confirmKey;
+            setConfirmUnwatchKey(null);
+          }
+        }}
+      >
+        <button
+          type="button"
+          className={btnClass}
+          aria-label={confirmAriaLabel}
+          disabled={pending}
+          style={{
+            height: btnHeight,
+            fontSize: 11,
+            fontWeight: 700,
+            ...(pending ? {} : { color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)' }),
+          }}
+          onClick={(ev) => {
+            if (stopPropagation) ev.stopPropagation();
+            restoreUnwatchFocusKeyRef.current = null;
+            onConfirm();
+          }}
+        >
+          {pending ? '移除中...' : confirmLabel}
+        </button>
+        <button
+          ref={confirmUnwatchCancelBtnRef}
+          type="button"
+          className={btnClass}
+          aria-label={cancelAriaLabel}
+          disabled={pending}
+          style={{ height: btnHeight, fontSize: 11 }}
+          onClick={(ev) => {
+            if (stopPropagation) ev.stopPropagation();
+            restoreUnwatchFocusKeyRef.current = confirmKey;
+            setConfirmUnwatchKey(null);
+          }}
+        >
+          取消
+        </button>
+      </span>
+    );
   };
 
   useEffect(() => {
@@ -2086,24 +2228,51 @@ export const SquareView = memo(function SquareView({
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className={isPostAuthorWatched(detailPost) ? 'bn-btn-yellow' : 'bn-btn-gray'}
-                    style={{ height: 30, fontSize: 12 }}
-                    disabled={Boolean(
-                      pendingWatchKeys[
-                        findWatchedCreatorForPost(detailPost)?.author_id ??
-                          getPostWatchLockKey(detailPost)
-                      ],
-                    )}
-                    onClick={() => void handleToggleWatchFromPost(detailPost)}
-                  >
-                    {isPostAuthorWatched(detailPost)
-                      ? popupEnabled
-                        ? '已监控新帖弹窗'
-                        : '已监控博主（未开弹窗）'
-                      : '+ 监控博主'}
-                  </button>
+                  {(() => {
+                    const detailCreator = findWatchedCreatorForPost(detailPost);
+                    const detailLockKey = detailCreator?.author_id ?? getPostWatchLockKey(detailPost);
+                    const detailConfirmKey = detailCreator ? `detail:${detailCreator.author_id}` : null;
+                    const detailPending = Boolean(pendingWatchKeys[detailLockKey]);
+                    if (detailCreator && detailConfirmKey && confirmUnwatchKey === detailConfirmKey) {
+                      return renderConfirmUnwatchButtons({
+                        confirmKey: detailConfirmKey,
+                        confirmLabel: '确认取消监控',
+                        confirmAriaLabel: `确认取消监控 ${detailPost.author_name}`,
+                        cancelAriaLabel: `取消取消监控 ${detailPost.author_name}`,
+                        pending: detailPending,
+                        compact: false,
+                        onConfirm: () => void handleToggleWatchFromPost(detailPost, true),
+                      });
+                    }
+                    return (
+                      <button
+                        ref={(el) => {
+                          detailWatchBtnRef.current = el;
+                          if (detailConfirmKey) {
+                            if (el) confirmUnwatchTriggerRefs.current[detailConfirmKey] = el;
+                            else delete confirmUnwatchTriggerRefs.current[detailConfirmKey];
+                          }
+                        }}
+                        type="button"
+                        className={detailCreator ? 'bn-btn-yellow' : 'bn-btn-gray'}
+                        style={{ height: 30, fontSize: 12 }}
+                        disabled={detailPending}
+                        onClick={() => {
+                          if (detailConfirmKey) {
+                            setConfirmUnwatchKey(detailConfirmKey);
+                          } else {
+                            void handleToggleWatchFromPost(detailPost);
+                          }
+                        }}
+                      >
+                        {detailCreator
+                          ? popupEnabled
+                            ? '已监控新帖弹窗'
+                            : '已监控博主（未开弹窗）'
+                          : '+ 监控博主'}
+                      </button>
+                    );
+                  })()}
                 </div>
 
                 {actionErrorMsg && (
@@ -2567,23 +2736,49 @@ export const SquareView = memo(function SquareView({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        aria-label={watched ? `取消监控博主 ${post.author_name}` : `+ 监控博主 ${post.author_name}`}
-                        className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
-                        style={{ height: 26, fontSize: 11, padding: '0 10px', flexShrink: 0 }}
-                        disabled={Boolean(
-                          pendingWatchKeys[
-                            matchedCreator?.author_id ?? getPostWatchLockKey(post)
-                          ],
-                        )}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          void handleToggleWatchFromPost(post);
-                        }}
-                      >
-                        {watched ? '已监控' : '+ 监控博主'}
-                      </button>
+                      {(() => {
+                        const feedLockKey = matchedCreator?.author_id ?? getPostWatchLockKey(post);
+                        const feedPending = Boolean(pendingWatchKeys[feedLockKey]);
+                        const feedConfirmKey = matchedCreator
+                          ? `feed:${post.id}:${matchedCreator.author_id}`
+                          : null;
+                        if (matchedCreator && feedConfirmKey && confirmUnwatchKey === feedConfirmKey) {
+                          return renderConfirmUnwatchButtons({
+                            confirmKey: feedConfirmKey,
+                            confirmLabel: '确认移除',
+                            confirmAriaLabel: `确认取消监控博主 ${post.author_name}`,
+                            cancelAriaLabel: `取消操作 ${post.author_name}`,
+                            pending: feedPending,
+                            stopPropagation: true,
+                            onConfirm: () => void handleToggleWatchFromPost(post),
+                          });
+                        }
+                        return (
+                          <button
+                            ref={(el) => {
+                              if (feedConfirmKey) {
+                                if (el) confirmUnwatchTriggerRefs.current[feedConfirmKey] = el;
+                                else delete confirmUnwatchTriggerRefs.current[feedConfirmKey];
+                              }
+                            }}
+                            type="button"
+                            aria-label={watched ? `取消监控博主 ${post.author_name}` : `+ 监控博主 ${post.author_name}`}
+                            className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
+                            style={{ height: 26, fontSize: 11, padding: '0 10px', flexShrink: 0 }}
+                            disabled={feedPending}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              if (feedConfirmKey) {
+                                setConfirmUnwatchKey(feedConfirmKey);
+                              } else {
+                                void handleToggleWatchFromPost(post);
+                              }
+                            }}
+                          >
+                            {watched ? '已监控' : '+ 监控博主'}
+                          </button>
+                        );
+                      })()}
                     </div>
 
                     {formattedTitle ? (
@@ -2820,33 +3015,50 @@ export const SquareView = memo(function SquareView({
                           </div>
                         </div>
                       </div>
-                      <button
-                        ref={(el) => {
-                          if (el) {
-                            sidebarRemoveBtnRefs.current[creator.author_id] = el;
-                          } else {
-                            delete sidebarRemoveBtnRefs.current[creator.author_id];
-                          }
-                        }}
-                        type="button"
-                        aria-label={`移除监控博主 ${creator.author_name}`}
-                        className="bn-tiny-btn"
-                        title={`移除监控博主 ${creator.author_name}`}
-                        disabled={Boolean(pendingWatchKeys[creator.author_id])}
-                        style={{
-                          flexShrink: 0,
-                          ...(pendingWatchKeys[creator.author_id] ? {} : { color: 'var(--color-Sell)' }),
-                        }}
-                        onClick={() =>
-                          void handleSidebarCreatorMutation(
-                            creator.author_id,
-                            () => bridge.removeWatchedSquareCreator(creator.author_id),
-                            creatorIdx,
-                          )
+                      {(() => {
+                        const sidebarConfirmKey = `sidebar:${creator.author_id}`;
+                        const sidebarPending = Boolean(pendingWatchKeys[creator.author_id]);
+                        if (confirmUnwatchKey === sidebarConfirmKey) {
+                          return renderConfirmUnwatchButtons({
+                            confirmKey: sidebarConfirmKey,
+                            confirmLabel: '确认移除',
+                            confirmAriaLabel: `确认移除监控博主 ${creator.author_name}`,
+                            cancelAriaLabel: `取消移除监控博主 ${creator.author_name}`,
+                            pending: sidebarPending,
+                            onConfirm: () =>
+                              void handleSidebarCreatorMutation(
+                                creator.author_id,
+                                () => bridge.removeWatchedSquareCreator(creator.author_id),
+                                creatorIdx,
+                              ),
+                          });
                         }
-                      >
-                        移除
-                      </button>
+                        return (
+                          <button
+                            ref={(el) => {
+                              if (el) {
+                                sidebarRemoveBtnRefs.current[creator.author_id] = el;
+                                confirmUnwatchTriggerRefs.current[sidebarConfirmKey] = el;
+                              } else {
+                                delete sidebarRemoveBtnRefs.current[creator.author_id];
+                                delete confirmUnwatchTriggerRefs.current[sidebarConfirmKey];
+                              }
+                            }}
+                            type="button"
+                            aria-label={`移除监控博主 ${creator.author_name}`}
+                            className="bn-tiny-btn"
+                            title={`移除监控博主 ${creator.author_name}`}
+                            disabled={sidebarPending}
+                            style={{
+                              flexShrink: 0,
+                              ...(sidebarPending ? {} : { color: 'var(--color-Sell)' }),
+                            }}
+                            onClick={() => setConfirmUnwatchKey(sidebarConfirmKey)}
+                          >
+                            移除
+                          </button>
+                        );
+                      })()}
                     </div>
                     <div style={{ display: 'flex', gap: 12, marginTop: 6, fontSize: 11, color: 'var(--color-SecondaryText)' }}>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
@@ -2946,21 +3158,46 @@ export const SquareView = memo(function SquareView({
                           </div>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        aria-label={watched ? `取消监控 ${p.author_name}` : `+ 监控 ${p.author_name}`}
-                        className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
-                        style={{ height: 24, fontSize: 11, flexShrink: 0 }}
-                        disabled={Boolean(
-                          pendingWatchKeys[
-                            findWatchedCreatorForPost(p)?.author_id ??
-                              getPostWatchLockKey(p)
-                          ],
-                        )}
-                        onClick={() => void handleToggleWatchFromPost(p)}
-                      >
-                        {watched ? '已监控' : '+ 监控'}
-                      </button>
+                      {(() => {
+                        const recCreator = findWatchedCreatorForPost(p);
+                        const recLockKey = recCreator?.author_id ?? getPostWatchLockKey(p);
+                        const recPending = Boolean(pendingWatchKeys[recLockKey]);
+                        const recConfirmKey = recCreator ? `rec:${recCreator.author_id}` : null;
+                        if (recCreator && recConfirmKey && confirmUnwatchKey === recConfirmKey) {
+                          return renderConfirmUnwatchButtons({
+                            confirmKey: recConfirmKey,
+                            confirmLabel: '确认移除',
+                            confirmAriaLabel: `确认取消监控 ${p.author_name}`,
+                            cancelAriaLabel: `取消操作 ${p.author_name}`,
+                            pending: recPending,
+                            onConfirm: () => void handleToggleWatchFromPost(p),
+                          });
+                        }
+                        return (
+                          <button
+                            ref={(el) => {
+                              if (recConfirmKey) {
+                                if (el) confirmUnwatchTriggerRefs.current[recConfirmKey] = el;
+                                else delete confirmUnwatchTriggerRefs.current[recConfirmKey];
+                              }
+                            }}
+                            type="button"
+                            aria-label={watched ? `取消监控 ${p.author_name}` : `+ 监控 ${p.author_name}`}
+                            className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
+                            style={{ height: 24, fontSize: 11, flexShrink: 0 }}
+                            disabled={recPending}
+                            onClick={() => {
+                              if (recConfirmKey) {
+                                setConfirmUnwatchKey(recConfirmKey);
+                              } else {
+                                void handleToggleWatchFromPost(p);
+                              }
+                            }}
+                          >
+                            {watched ? '已监控' : '+ 监控'}
+                          </button>
+                        );
+                      })()}
                     </div>
                   );
                 })}

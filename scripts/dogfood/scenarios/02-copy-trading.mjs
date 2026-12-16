@@ -159,6 +159,10 @@ export async function run(page, ctx) {
       }
       if (await removeBtn.isVisible().catch(() => false)) {
         await removeBtn.click({ noWaitAfter: true });
+        const confirmRemoveBtn = page.getByRole('button', { name: /确认移除|确认取消监控/ }).first();
+        if (await confirmRemoveBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+          await confirmRemoveBtn.click({ noWaitAfter: true });
+        }
         await page.getByRole('button', { name: '观察池', exact: true }).waitFor({ state: 'visible', timeout: 8000 });
       }
       const backBtn = getBackToLobbyButton(page);

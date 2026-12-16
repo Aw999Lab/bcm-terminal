@@ -376,6 +376,28 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     | 'coinglass'
     | 'personal_api';
   const [confirmClearTarget, setConfirmClearTarget] = useState<ClearSecretTarget | null>(null);
+  const confirmClearTargetRef = useRef<ClearSecretTarget | null>(confirmClearTarget);
+  confirmClearTargetRef.current = confirmClearTarget;
+  const clearTriggerRefs = useRef<Partial<Record<ClearSecretTarget, HTMLButtonElement | null>>>({});
+  const clearCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevConfirmClearTargetRef = useRef<ClearSecretTarget | null>(null);
+  const restoreClearFocusTargetRef = useRef<ClearSecretTarget | null>(null);
+  const [secretActionPending, setSecretActionPending] = useState(false);
+
+  useEffect(() => {
+    const prev = prevConfirmClearTargetRef.current;
+    if (confirmClearTarget && confirmClearTarget !== prev) {
+      clearCancelBtnRef.current?.focus({ preventScroll: true });
+    } else if (!confirmClearTarget && restoreClearFocusTargetRef.current) {
+      const target = restoreClearFocusTargetRef.current;
+      restoreClearFocusTargetRef.current = null;
+      const trigger = clearTriggerRefs.current[target];
+      if (trigger?.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+    }
+    prevConfirmClearTargetRef.current = confirmClearTarget;
+  }, [confirmClearTarget]);
 
   const renderClearSecretButton = (
     target: ClearSecretTarget,
@@ -396,6 +418,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       disabled = false,
       onConfirm,
     } = options;
+    const isDisabled = disabled || secretActionPending;
     if (confirmClearTarget === target) {
       return (
         <>
@@ -403,9 +426,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
             type="button"
             className="bn-btn-gray"
             aria-label={confirmAriaLabel}
-            disabled={disabled}
+            disabled={isDisabled}
             style={{ color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)', fontWeight: 700 }}
             onClick={() => {
+              restoreClearFocusTargetRef.current = null;
               setConfirmClearTarget(null);
               onConfirm();
             }}
@@ -413,10 +437,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
             {confirmLabel}
           </button>
           <button
+            ref={clearCancelBtnRef}
             type="button"
             className="bn-btn-gray"
-            disabled={disabled}
-            onClick={() => setConfirmClearTarget(null)}
+            disabled={isDisabled}
+            onClick={() => {
+              restoreClearFocusTargetRef.current = target;
+              setConfirmClearTarget(null);
+            }}
           >
             取消
           </button>
@@ -425,10 +453,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
     return (
       <button
+        ref={(el) => {
+          if (el) clearTriggerRefs.current[target] = el;
+          else delete clearTriggerRefs.current[target];
+        }}
         type="button"
         className="bn-btn-gray"
         aria-label={ariaLabel}
-        disabled={disabled}
+        disabled={isDisabled}
         onClick={() => setConfirmClearTarget(target)}
       >
         {initialLabel}
@@ -653,6 +685,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     setTestingPersonalApi(false);
     setTestingCoinGlass(false);
     setMobileBusy(false);
+    setSecretActionPending(false);
+    restoreClearFocusTargetRef.current = null;
     secretActionPendingRef.current = false;
     testingPersonalApiRef.current = false;
     testingCoinGlassRef.current = false;
@@ -760,6 +794,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           setConfirmingInstall(false);
           return;
         }
+        if (confirmClearTargetRef.current !== null) {
+          restoreClearFocusTargetRef.current = confirmClearTargetRef.current;
+          setConfirmClearTarget(null);
+          return;
+        }
         onCloseRef.current();
         return;
       }
@@ -794,6 +833,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     return st;
   };
 
+  const beginSecretAction = () => {
+    const epoch = openEpochRef.current;
+    const seq = ++secretActionSeqRef.current;
+    secretActionPendingRef.current = true;
+    setSecretActionPending(true);
+    return { epoch, seq };
+  };
+
+  const endSecretAction = (seq: number) => {
+    if (seq === secretActionSeqRef.current) {
+      secretActionPendingRef.current = false;
+      if (isMountedRef.current) {
+        setSecretActionPending(false);
+      }
+    }
+  };
+
   const saveSingleSecret = async (
     key: SecretKey,
     rawValue: string,
@@ -822,9 +878,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg(`${errorPrefix}：${validationErr}`);
       return;
     }
-    const epoch = openEpochRef.current;
-    const seq = ++secretActionSeqRef.current;
-    secretActionPendingRef.current = true;
+    const { epoch, seq } = beginSecretAction();
     try {
       await bridge.saveSecret(key, trimmed);
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
@@ -843,9 +897,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`${errorPrefix}：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
-      if (seq === secretActionSeqRef.current) {
-        secretActionPendingRef.current = false;
-      }
+      endSecretAction(seq);
     }
   };
 
@@ -855,9 +907,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     disablePatch?: () => Partial<AppSettings> | null,
   ) => {
     if (secretActionPendingRef.current) return;
-    const epoch = openEpochRef.current;
-    const seq = ++secretActionSeqRef.current;
-    secretActionPendingRef.current = true;
+    const { epoch, seq } = beginSecretAction();
     try {
       await saveSecretsAtomically(
         bridge,
@@ -877,9 +927,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`清除失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
-      if (seq === secretActionSeqRef.current) {
-        secretActionPendingRef.current = false;
-      }
+      endSecretAction(seq);
     }
   };
 
@@ -998,9 +1046,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         return;
       }
     }
-    const epoch = openEpochRef.current;
-    const seq = ++secretActionSeqRef.current;
-    secretActionPendingRef.current = true;
+    const { epoch, seq } = beginSecretAction();
     const entries: Array<{ key: SecretKey; value: string }> = [];
     if (token) entries.push({ key: 'wxpusher_app_token', value: token });
     if (uid) entries.push({ key: 'wxpusher_uid', value: uid });
@@ -1032,9 +1078,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`保存 WxPusher 配置失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
-      if (seq === secretActionSeqRef.current) {
-        secretActionPendingRef.current = false;
-      }
+      endSecretAction(seq);
     }
   };
 
@@ -1069,9 +1113,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         return;
       }
     }
-    const epoch = openEpochRef.current;
-    const seq = ++secretActionSeqRef.current;
-    secretActionPendingRef.current = true;
+    const { epoch, seq } = beginSecretAction();
     const entries: Array<{ key: SecretKey; value: string }> = [];
     if (key) entries.push({ key: 'binance_readonly_api_key', value: key });
     if (sec) entries.push({ key: 'binance_readonly_api_secret', value: sec });
@@ -1094,9 +1136,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`保存只读 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
-      if (seq === secretActionSeqRef.current) {
-        secretActionPendingRef.current = false;
-      }
+      endSecretAction(seq);
     }
   };
 
@@ -1107,9 +1147,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg('本地配置尚在加载中，请稍候再试');
       return;
     }
-    const epoch = openEpochRef.current;
-    const seq = ++secretActionSeqRef.current;
-    secretActionPendingRef.current = true;
+    const { epoch, seq } = beginSecretAction();
     try {
       await saveSecretsAtomically(bridge, [
         { key: 'binance_readonly_api_key', value: '' },
@@ -1126,9 +1164,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`清除个人 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
-      if (seq === secretActionSeqRef.current) {
-        secretActionPendingRef.current = false;
-      }
+      endSecretAction(seq);
     }
   };
 
@@ -2290,7 +2326,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       onChange={(e) => setPushplusInput(e.target.value)}
                     />
                   </div>
-                  <button type="button" className="bn-btn-gray" onClick={() => void handleSavePushPlus()}>
+                  <button type="button" className="bn-btn-gray" disabled={secretActionPending} onClick={() => void handleSavePushPlus()}>
                     保存 PushPlus 密钥
                   </button>
                   {pushplusConfigured &&
@@ -2339,7 +2375,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       onChange={(e) => setMiaotixingInput(e.target.value)}
                     />
                   </div>
-                  <button type="button" className="bn-btn-gray" onClick={() => void handleSaveMiaotixing()}>
+                  <button type="button" className="bn-btn-gray" disabled={secretActionPending} onClick={() => void handleSaveMiaotixing()}>
                     保存喵提醒密钥
                   </button>
                   {miaotixingConfigured &&
@@ -2523,7 +2559,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     onChange={(e) => setFeishuInput(e.target.value)}
                   />
                 </div>
-                <button type="button" className="bn-btn-gray" onClick={() => void handleSaveFeishu()}>
+                <button type="button" className="bn-btn-gray" disabled={secretActionPending} onClick={() => void handleSaveFeishu()}>
                   保存飞书配置
                 </button>
                 {feishuConfigured &&
@@ -2611,7 +2647,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </div>
                 </div>
                 <div className="bn-wxpusher-actions">
-                  <button type="button" className="bn-btn-gray" onClick={() => void handleSaveWxPusher()}>
+                  <button type="button" className="bn-btn-gray" disabled={secretActionPending} onClick={() => void handleSaveWxPusher()}>
                     保存 WxPusher 配置
                   </button>
                   {wxpusherAnyConfigured &&
@@ -2694,7 +2730,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     onChange={(e) => setNtfyInput(e.target.value)}
                   />
                 </div>
-                <button type="button" className="bn-btn-gray" onClick={() => void handleSaveNtfy()}>
+                <button type="button" className="bn-btn-gray" disabled={secretActionPending} onClick={() => void handleSaveNtfy()}>
                   保存 ntfy 配置
                 </button>
                 {ntfyConfigured &&
@@ -2925,7 +2961,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     onChange={(e) => setCoinglassKeyInput(e.target.value)}
                   />
                 </div>
-                <button type="button" className="bn-btn-gray" onClick={() => void handleSaveCoinGlass()}>
+                <button type="button" className="bn-btn-gray" disabled={secretActionPending} onClick={() => void handleSaveCoinGlass()}>
                   保存 CoinGlass 密钥
                 </button>
                 <button
@@ -3351,6 +3387,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <button
                   type="button"
                   className="bn-btn-yellow"
+                  disabled={secretActionPending}
                   style={{ flex: 1, minWidth: 140 }}
                   onClick={() => void handleSavePersonalReadOnlyApi()}
                 >

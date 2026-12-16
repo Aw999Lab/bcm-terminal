@@ -881,6 +881,7 @@ describe('Accessibility & keyboard navigation (#255)', () => {
       expect(document.activeElement).toBe(tierBtn);
     });
     await user.click(screen.getByRole('button', { name: '取消监控' }));
+    await user.click(screen.getByRole('button', { name: '确认移除' }));
     const rejoinBtn = await screen.findByRole('button', { name: '加入重点监控 (1s)' });
     await waitFor(() => {
       expect(document.activeElement).toBe(rejoinBtn);
@@ -927,6 +928,7 @@ describe('Accessibility & keyboard navigation (#255)', () => {
     }
     render(<SquareSidebarHarness />);
     await user.click(await screen.findByRole('button', { name: /移除监控博主/ }));
+    await user.click(await screen.findByRole('button', { name: /确认移除监控博主/ }));
     const manualInput = await screen.findByLabelText('广场作者 ID 或用户名');
     await waitFor(() => {
       expect(document.activeElement).toBe(manualInput);

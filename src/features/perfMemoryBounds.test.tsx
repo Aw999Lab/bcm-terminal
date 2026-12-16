@@ -301,7 +301,7 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
     expect(screen.queryByRole('button', { name: '加载更多动态' })).not.toBeInTheDocument();
 
     // Browser preview strategy logs must stay capped at 120 entries across repeated mutations
-    const baseSt = await defaultBridge.getStrategyState();
+    const baseSt = await defaultBridge.triggerStrategyKillSwitch();
     let latestLogsLen = baseSt.logs.length;
     for (let i = 0; i < 130; i += 1) {
       const updated = await defaultBridge.resetPaperPortfolio(1000 + i);
@@ -457,8 +457,10 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
     await user.click(screen.getByRole('button', { name: '观察池' }));
     const unwatchBtn = await screen.findByRole('button', { name: '取消监控' });
 
-    // Click 取消监控 while staying on LeadTraderDetailView -> must NOT evict snapshot or stick on loading text
+    // Click 取消监控 -> 确认移除 while staying on LeadTraderDetailView -> must NOT evict snapshot or stick on loading text
     await user.click(unwatchBtn);
+    expect(removeWatchedTrader).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('button', { name: '确认移除' }));
     await waitFor(() => {
       expect(removeWatchedTrader).toHaveBeenCalledWith(targetPid);
     });
@@ -519,6 +521,8 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
 
     const unwatchBtn = await screen.findByRole('button', { name: '取消监控' });
     await user.click(unwatchBtn);
+    expect(removeWatchedTrader).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('button', { name: '确认移除' }));
     await waitFor(() => {
       expect(removeWatchedTrader).toHaveBeenCalledWith(targetPid);
     });
