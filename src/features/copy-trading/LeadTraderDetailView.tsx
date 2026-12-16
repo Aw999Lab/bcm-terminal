@@ -10,7 +10,7 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
-import { handleTablistKeyDown } from '../../design-system/a11y';
+import { handleTablistKeyDown, isImeComposing } from '../../design-system/a11y';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import {
   formatDateTimeZh,
@@ -293,6 +293,7 @@ export function LeadTraderDetailView({
   );
   const [watchPending, setWatchPending] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
+  const [confirmRemoveWatch, setConfirmRemoveWatch] = useState(false);
   const [copyPidState, setCopyPidState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const watchPendingRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
@@ -301,6 +302,10 @@ export function LeadTraderDetailView({
   const backBtnRef = useRef<HTMLButtonElement | null>(null);
   const joinVipBtnRef = useRef<HTMLButtonElement | null>(null);
   const tierToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const removeWatchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmRemoveCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevConfirmRemoveRef = useRef(false);
+  const restoreRemoveFocusRef = useRef(false);
   const pendingWatchFocusTargetRef = useRef<'joined' | 'removed' | null>(null);
 
   useEffect(() => {
@@ -332,6 +337,23 @@ export function LeadTraderDetailView({
     }
   }, [watchedRecord, watchPending]);
 
+  useEffect(() => {
+    if (!watchedRecord) {
+      restoreRemoveFocusRef.current = false;
+      setConfirmRemoveWatch(false);
+    }
+  }, [watchedRecord]);
+
+  useEffect(() => {
+    if (confirmRemoveWatch && !prevConfirmRemoveRef.current) {
+      confirmRemoveCancelBtnRef.current?.focus({ preventScroll: true });
+    } else if (!confirmRemoveWatch && prevConfirmRemoveRef.current && restoreRemoveFocusRef.current) {
+      restoreRemoveFocusRef.current = false;
+      removeWatchBtnRef.current?.focus({ preventScroll: true });
+    }
+    prevConfirmRemoveRef.current = confirmRemoveWatch;
+  }, [confirmRemoveWatch]);
+
   const handleCopyPid = async () => {
     if (copiedTimerRef.current !== null) {
       window.clearTimeout(copiedTimerRef.current);
@@ -360,8 +382,10 @@ export function LeadTraderDetailView({
     if (focusTransition) {
       pendingWatchFocusTargetRef.current = focusTransition;
     }
+    let succeeded = false;
     try {
       await op();
+      succeeded = true;
     } catch (err) {
       if (!mountedRef.current) return;
       pendingWatchFocusTargetRef.current = null;
@@ -370,6 +394,10 @@ export function LeadTraderDetailView({
       watchPendingRef.current = false;
       if (mountedRef.current) {
         setWatchPending(false);
+        if (focusTransition === 'removed') {
+          restoreRemoveFocusRef.current = !succeeded;
+          setConfirmRemoveWatch(false);
+        }
       }
     }
   };
@@ -385,6 +413,8 @@ export function LeadTraderDetailView({
     setTimelineLimit(DEFAULT_DETAIL_LIST_LIMIT);
     setPosHistLimit(DEFAULT_DETAIL_LIST_LIMIT);
     setOrdersLimit(DEFAULT_DETAIL_LIST_LIMIT);
+    restoreRemoveFocusRef.current = false;
+    setConfirmRemoveWatch(false);
   }, [snapshot.portfolio_id]);
 
   const totalCoinWeight = useMemo(
@@ -551,7 +581,7 @@ export function LeadTraderDetailView({
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button
                   ref={tierToggleBtnRef}
                   type="button"
@@ -560,25 +590,74 @@ export function LeadTraderDetailView({
                     watchedRecord.tier === 'VipSubSecond' ? 'bn-btn-yellow' : 'bn-btn-gray'
                   }
                   style={{ flex: 1 }}
-                  onClick={() =>
+                  onClick={() => {
+                    restoreRemoveFocusRef.current = false;
+                    setConfirmRemoveWatch(false);
                     void runWatchAction(() =>
                       onUpsertWatch(
                         watchedRecord.tier === 'VipSubSecond' ? 'StandardSilent' : 'VipSubSecond',
                         watchedRecord.phone_call_enabled,
                       ),
-                    )
-                  }
+                    );
+                  }}
                 >
                   {watchedRecord.tier === 'VipSubSecond' ? '重点监控中 (1s)' : '观察池 (15s)'}
                 </button>
-                <button
-                  type="button"
-                  className="bn-btn-gray"
-                  disabled={watchPending}
-                  onClick={() => void runWatchAction(onRemoveWatch, 'removed')}
-                >
-                  取消监控
-                </button>
+                {confirmRemoveWatch ? (
+                  <div
+                    data-inline-confirm="unwatch"
+                    style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}
+                    onKeyDown={(e) => {
+                      if (watchPending || isImeComposing(e)) return;
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.nativeEvent?.stopImmediatePropagation?.();
+                        restoreRemoveFocusRef.current = true;
+                        setConfirmRemoveWatch(false);
+                      }
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      disabled={watchPending}
+                      style={
+                        watchPending
+                          ? undefined
+                          : { color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)', fontWeight: 700 }
+                      }
+                      onClick={() => {
+                        restoreRemoveFocusRef.current = false;
+                        void runWatchAction(onRemoveWatch, 'removed');
+                      }}
+                    >
+                      {watchPending ? '移除中...' : '确认移除'}
+                    </button>
+                    <button
+                      ref={confirmRemoveCancelBtnRef}
+                      type="button"
+                      className="bn-btn-gray"
+                      disabled={watchPending}
+                      onClick={() => {
+                        restoreRemoveFocusRef.current = true;
+                        setConfirmRemoveWatch(false);
+                      }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    ref={removeWatchBtnRef}
+                    type="button"
+                    className="bn-btn-gray"
+                    disabled={watchPending}
+                    onClick={() => setConfirmRemoveWatch(true)}
+                  >
+                    取消监控
+                  </button>
+                )}
               </div>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                 <input
@@ -587,6 +666,8 @@ export function LeadTraderDetailView({
                   checked={watchedRecord.phone_call_enabled}
                   onChange={(e) => {
                     const checked = e.target.checked;
+                    restoreRemoveFocusRef.current = false;
+                    setConfirmRemoveWatch(false);
                     void runWatchAction(() => onUpsertWatch(watchedRecord.tier, checked));
                   }}
                   style={{ accentColor: '#FCD535' }}

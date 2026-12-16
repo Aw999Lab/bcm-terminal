@@ -530,6 +530,8 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
     expect(screen.queryByText(/回踩支撑位观察/)).not.toBeInTheDocument();
     const removeBtns = screen.getAllByRole('button', { name: /移除监控博主/ });
     await user.click(removeBtns[0]);
+    expect(screen.queryByText(/回踩支撑位观察/)).not.toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: /确认移除监控博主/ }));
     expect(await screen.findByText(/回踩支撑位观察/)).toBeInTheDocument();
 
     // 4) Switch back to Discover -> page 2 post AND non-zero feedFetchedAtMs are still preserved

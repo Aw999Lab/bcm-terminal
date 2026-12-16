@@ -8839,7 +8839,7 @@ impl AppCoreState {
                             if !open_syms.is_empty() =>
                         {
                             format!(
-                                "本地模拟盘仍有 {} 个未平仓位（{}），切换至币安测试网 Testnet 前请先点击「紧急一键全平」或「重置模拟盘 / 解除熔断」清理持仓",
+                                "本地模拟盘仍有 {} 个未平仓位（{}），切换至币安测试网 Testnet 前请先点击「紧急一键全平」平仓后再切换",
                                 open_syms.len(),
                                 open_syms.join("、")
                             )
@@ -8868,7 +8868,7 @@ impl AppCoreState {
                             if !pending_syms.is_empty() =>
                         {
                             format!(
-                                "Testnet 仍有 {} 个待补平标的队列未完成（{}），切回本地模拟盘前请等待自动补平或点击「紧急一键全平」/「重置模拟盘 / 解除熔断」",
+                                "Testnet 仍有 {} 个待补平标的队列未完成（{}），切回本地模拟盘前请等待自动补平或点击「紧急一键全平」清理后再切换",
                                 pending_syms.len(),
                                 pending_syms.join("、")
                             )
@@ -9222,7 +9222,53 @@ impl AppCoreState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let mut next_cfg = self.strategy_config.read().await.clone();
+        let mut next_cfg = {
+            let cfg_guard = self.strategy_config.read().await;
+            let paper_guard = self.paper_portfolio.read().await;
+            if cfg_guard.mode == ExecutionMode::BinanceTestnet && cfg_guard.auto_enabled {
+                return Err(
+                    "当前处于币安测试网 (Testnet) 自动托管运行中，禁止直接重置基准；请先点击「仅保存配置 / 停止托管」或「紧急一键全平」停机后再重置"
+                        .into(),
+                );
+            }
+            if !paper_guard.open_positions.is_empty()
+                || !paper_guard.pending_testnet_closes.is_empty()
+            {
+                let open_syms: Vec<String> = paper_guard
+                    .open_positions
+                    .iter()
+                    .map(|p| p.symbol.clone())
+                    .collect();
+                let pending_syms = &paper_guard.pending_testnet_closes;
+                let scope = if cfg_guard.mode == ExecutionMode::BinanceTestnet {
+                    "Testnet 托管账本"
+                } else {
+                    "模拟盘账本"
+                };
+                if !open_syms.is_empty() && !pending_syms.is_empty() {
+                    return Err(format!(
+                        "{scope}仍有 {} 个未平仓位（{}）及 {} 个待补平标的（{}），禁止直接重置并抹除持仓；请先点击「紧急一键全平」平仓并等待补平完成后再重置",
+                        open_syms.len(),
+                        open_syms.join("、"),
+                        pending_syms.len(),
+                        pending_syms.join("、")
+                    ));
+                }
+                if !open_syms.is_empty() {
+                    return Err(format!(
+                        "{scope}仍有 {} 个未平仓位（{}），禁止直接重置并抹除持仓；请先点击「紧急一键全平」平仓后再重置",
+                        open_syms.len(),
+                        open_syms.join("、")
+                    ));
+                }
+                return Err(format!(
+                    "{scope}仍有 {} 个 Testnet 待补平标的队列未完成（{}），禁止直接重置；请等待自动补平或点击「紧急一键全平」清理后再重置",
+                    pending_syms.len(),
+                    pending_syms.join("、")
+                ));
+            }
+            cfg_guard.clone()
+        };
         next_cfg.risk.initial_capital_usdt = initial_capital_usdt;
         next_cfg = RiskGuard::sanitize_config(next_cfg);
         let cap = next_cfg.risk.initial_capital_usdt;
@@ -9232,6 +9278,7 @@ impl AppCoreState {
         self.write_strategy_snapshot_to_storage(&next_cfg, &next_paper)
             .await?;
 
+        let reset_mode = next_cfg.mode;
         {
             let mut cfg = self.strategy_config.write().await;
             let mut paper = self.paper_portfolio.write().await;
@@ -9244,12 +9291,13 @@ impl AppCoreState {
         self.testnet_failed_bar_guard.write().await.clear();
         self.strategy_persistence_locked.store(false, Ordering::SeqCst);
         self.bump_strategy_epoch();
-        self.append_strategy_log(
-            "INFO",
-            "SYSTEM",
-            format!("已重置模拟盘账户至 {cap:.2} USDT 并解除 Kill Switch 熔断"),
-        )
-        .await;
+        let reset_log_msg = if reset_mode == ExecutionMode::BinanceTestnet {
+            format!("已重置 Testnet 风控基准至 {cap:.2} USDT 并解除 Kill Switch 熔断")
+        } else {
+            format!("已重置模拟盘账户至 {cap:.2} USDT 并解除 Kill Switch 熔断")
+        };
+        self.append_strategy_log("INFO", "SYSTEM", reset_log_msg)
+            .await;
         Ok(self.get_strategy_dashboard_state().await)
     }
 
@@ -12741,6 +12789,144 @@ mod tests {
             })
             .await
             .expect("switching back to Paper must succeed once pending_testnet_closes is cleared");
+    }
+
+    #[tokio::test]
+    async fn test_issue635_reset_paper_portfolio_blocks_testnet_active_and_open_positions_or_pending_closes() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+
+        // 1) Paper mode with open_positions must reject reset without wiping open_positions or unlocking breaker
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.push(bcm_strategy::AutoPosition {
+                symbol: "BTCUSDT".into(),
+                side: bcm_core::PositionSideLabel::Long,
+                qty: 0.02,
+                entry_price: 50_000.0,
+                mark_price: 50_100.0,
+                initial_stop: 49_000.0,
+                stop_price: 49_000.0,
+                take_profit_price: Some(54_000.0),
+                liquidation_price: 40_000.0,
+                leverage: 5,
+                margin_used_usdt: 200.0,
+                unrealized_pnl_usdt: 2.0,
+                pyramid_count: 0,
+                partial_taken: false,
+                opened_at_ms: 1_000,
+                entry_fee_usdt: 0.5,
+                opened_bar_open_time_ms: None,
+                ..Default::default()
+            });
+            paper.trigger_persistent_circuit_breaker("测试持续熔断锁".into());
+        }
+        state.strategy_persistence_locked.store(true, Ordering::SeqCst);
+
+        let err_paper_open = state
+            .reset_paper_portfolio_sync(5_000.0)
+            .await
+            .expect_err("must reject reset when Paper open_positions is non-empty");
+        assert!(err_paper_open.contains("BTCUSDT"), "got: {err_paper_open}");
+        assert_eq!(state.paper_portfolio.read().await.open_positions.len(), 1);
+        assert!(state.strategy_persistence_locked.load(Ordering::SeqCst));
+        assert!(state.paper_portfolio.read().await.has_persistent_breaker_lock());
+
+        // Clear Paper position and reset back to clean state
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.clear();
+        }
+        state.strategy_persistence_locked.store(false, Ordering::SeqCst);
+        state
+            .reset_paper_portfolio_sync(2_000.0)
+            .await
+            .expect("Paper reset must succeed once positions are empty");
+
+        // 2) Testnet mode with auto_enabled=true (even with 0 positions) must reject reset
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                auto_enabled: true,
+                ..Default::default()
+            })
+            .await
+            .expect("enter active testnet mode");
+        let err_testnet_active = state
+            .reset_paper_portfolio_sync(3_000.0)
+            .await
+            .expect_err("must reject reset while BinanceTestnet auto_enabled is true");
+        assert!(
+            err_testnet_active.contains("Testnet") && err_testnet_active.contains("托管"),
+            "got: {err_testnet_active}"
+        );
+        assert!(state.strategy_config.read().await.auto_enabled);
+        assert!((state.strategy_config.read().await.risk.initial_capital_usdt - 1_000.0).abs() < 1e-6);
+
+        // 3) Testnet mode paused (auto_enabled=false) but open_positions non-empty must reject reset
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                auto_enabled: false,
+                ..Default::default()
+            })
+            .await
+            .expect("pause testnet mode");
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.push(bcm_strategy::AutoPosition {
+                symbol: "SOLUSDT".into(),
+                side: bcm_core::PositionSideLabel::Short,
+                qty: 2.0,
+                entry_price: 150.0,
+                mark_price: 148.0,
+                initial_stop: 155.0,
+                stop_price: 155.0,
+                take_profit_price: None,
+                liquidation_price: 180.0,
+                leverage: 5,
+                margin_used_usdt: 60.0,
+                unrealized_pnl_usdt: 4.0,
+                pyramid_count: 0,
+                partial_taken: false,
+                opened_at_ms: 2_000,
+                entry_fee_usdt: 0.1,
+                opened_bar_open_time_ms: None,
+                ..Default::default()
+            });
+        }
+        let err_testnet_open = state
+            .reset_paper_portfolio_sync(3_000.0)
+            .await
+            .expect_err("must reject reset while Testnet open_positions is non-empty");
+        assert!(err_testnet_open.contains("SOLUSDT"), "got: {err_testnet_open}");
+        assert_eq!(state.paper_portfolio.read().await.open_positions.len(), 1);
+
+        // 4) Testnet mode paused with pending_testnet_closes non-empty must reject reset
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.clear();
+            paper.queue_pending_testnet_closes(["ETHUSDT"]);
+        }
+        let err_testnet_pending = state
+            .reset_paper_portfolio_sync(3_000.0)
+            .await
+            .expect_err("must reject reset while pending_testnet_closes is non-empty");
+        assert!(err_testnet_pending.contains("ETHUSDT"), "got: {err_testnet_pending}");
+        assert_eq!(
+            state.paper_portfolio.read().await.pending_testnet_closes,
+            vec!["ETHUSDT".to_string()]
+        );
+
+        // 5) Once Testnet is paused AND both open_positions & pending_testnet_closes are empty, reset succeeds
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.pending_testnet_closes.clear();
+        }
+        let ok_reset = state
+            .reset_paper_portfolio_sync(3_000.0)
+            .await
+            .expect("reset must succeed once Testnet is paused and positions/pending closes are empty");
+        assert!((ok_reset.config.risk.initial_capital_usdt - 3_000.0).abs() < 1e-6);
     }
 
     #[tokio::test]
