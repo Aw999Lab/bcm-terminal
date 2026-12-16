@@ -11329,7 +11329,7 @@ mod tests {
         assert!(persisted_port.kill_switch_triggered);
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     async fn spawn_mock_http_204_server() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -11357,7 +11357,7 @@ mod tests {
         (addr, hit)
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     async fn spawn_mock_socks5_relay(
         target: std::net::SocketAddr,
     ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
