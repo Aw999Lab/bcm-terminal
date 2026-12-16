@@ -38,6 +38,7 @@ import {
 } from './design-system/icons';
 import type { AcademyJumpTarget } from './features/academy/lessons';
 import type { AcademyViewContext } from './features/academy/AcademyView';
+import type { CopyPersistedActionError } from './features/copy-trading/CopyTradingView';
 import { mergeElfAnomalies, mergeElfAnomaly } from './features/anomaly-radar/elfFeed';
 import type {
   FuturesDerivativesCacheEntry,
@@ -50,6 +51,7 @@ import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
 import { installAudioUnlockListeners, playAlertAudio } from './utils/alertAudio';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
+import type { MemeRadarViewCache } from './features/strategy/MemeRadarTab';
 import { createAnomalyStore } from './stores/anomalyStore';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
 import { formatFixed, formatSymbolPrice, isDisplayNonNegative } from './utils/priceFormat';
@@ -639,6 +641,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const futuresViewPrefsRef = useRef<Partial<FuturesViewPrefs>>({});
   const [strategyBacktestSyncSeq, setStrategyBacktestSyncSeq] = useState(0);
   const strategyBacktestTicketRef = useRef(0);
+  const strategyMutationTicketRef = useRef(0);
+  const memeScanTicketRef = useRef(0);
+  const [memeScanSyncSeq, setMemeScanSyncSeq] = useState(0);
+  const copyWatchTicketRef = useRef(0);
+  const copyActionErrorSeqRef = useRef(0);
+  const [copyPendingActionError, setCopyPendingActionError] =
+    useState<CopyPersistedActionError | null>(null);
   const btcDerivEpochRef = useRef(0);
   const [proxyCacheEpoch, setProxyCacheEpoch] = useState(0);
   const strategyCacheRef = useRef<StrategyViewCache>({
@@ -2761,14 +2770,28 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, []);
   const handleStartStrategyBacktest = useCallback(() => {
     strategyBacktestTicketRef.current += 1;
+    strategyCacheRef.current = {
+      ...strategyCacheRef.current,
+      backtestError: null,
+      backtestStatusMessage: null,
+    };
     return strategyBacktestTicketRef.current;
   }, []);
   const handlePatchStrategyBacktest = useCallback(
     (
       ticket: number,
-      patch: Pick<
-        StrategyViewCache,
-        'btSymbol' | 'btInterval' | 'btLimit' | 'reports' | 'lastBacktestRisk' | 'selectedReportPreset'
+      patch: Partial<
+        Pick<
+          StrategyViewCache,
+          | 'btSymbol'
+          | 'btInterval'
+          | 'btLimit'
+          | 'reports'
+          | 'lastBacktestRisk'
+          | 'selectedReportPreset'
+          | 'backtestError'
+          | 'backtestStatusMessage'
+        >
       >,
     ) => {
       if (ticket !== strategyBacktestTicketRef.current) return;
@@ -2777,6 +2800,83 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         ...patch,
       };
       setStrategyBacktestSyncSeq((n) => n + 1);
+    },
+    [],
+  );
+  const handleStartStrategyMutation = useCallback(() => {
+    strategyMutationTicketRef.current += 1;
+    strategyCacheRef.current = {
+      ...strategyCacheRef.current,
+      mutationError: null,
+      mutationStatusMessage: null,
+    };
+    return strategyMutationTicketRef.current;
+  }, []);
+  const handlePatchStrategyMutation = useCallback(
+    (
+      ticket: number,
+      patch: Partial<
+        Pick<StrategyViewCache, 'state' | 'stateUpdatedAtMs' | 'mutationError' | 'mutationStatusMessage'>
+      >,
+    ) => {
+      if (ticket !== strategyMutationTicketRef.current) return;
+      strategyCacheRef.current = {
+        ...strategyCacheRef.current,
+        ...patch,
+      };
+      setStrategyBacktestSyncSeq((n) => n + 1);
+    },
+    [],
+  );
+  const handleStartMemeScan = useCallback(() => {
+    memeScanTicketRef.current += 1;
+    strategyCacheRef.current = {
+      ...strategyCacheRef.current,
+      memeRadarScanError: null,
+      memeRadarScanErrorAllowNetwork: false,
+      memeRadarScanStatus: null,
+    };
+    return memeScanTicketRef.current;
+  }, []);
+  const handlePatchMemeScan = useCallback(
+    (ticket: number, patch: Partial<MemeRadarViewCache>) => {
+      if (ticket !== memeScanTicketRef.current) return;
+      strategyCacheRef.current = {
+        ...strategyCacheRef.current,
+        ...(patch.state !== undefined ? { memeRadarState: patch.state } : {}),
+        ...(patch.updatedAtMs !== undefined ? { memeRadarUpdatedAtMs: patch.updatedAtMs } : {}),
+        ...(patch.scanError !== undefined ? { memeRadarScanError: patch.scanError } : {}),
+        ...(patch.scanErrorAllowNetwork !== undefined
+          ? { memeRadarScanErrorAllowNetwork: patch.scanErrorAllowNetwork }
+          : {}),
+        ...(patch.scanStatus !== undefined ? { memeRadarScanStatus: patch.scanStatus } : {}),
+      };
+      setMemeScanSyncSeq((n) => n + 1);
+    },
+    [],
+  );
+  const handleStartCopyWatchMutation = useCallback(() => {
+    copyWatchTicketRef.current += 1;
+    setCopyPendingActionError(null);
+    return copyWatchTicketRef.current;
+  }, []);
+  const handleWatchMutationSuccess = useCallback(
+    (ticket: number | null, list: WatchedTraderRecord[]) => {
+      if (ticket !== null && ticket !== copyWatchTicketRef.current) return;
+      setCopyPendingActionError(null);
+      handleRefreshWatched(list);
+    },
+    [handleRefreshWatched],
+  );
+  const handlePersistCopyActionError = useCallback(
+    (ticket: number | null, err: Omit<CopyPersistedActionError, 'id'> | null) => {
+      if (ticket !== null && ticket !== copyWatchTicketRef.current) return;
+      if (!err) {
+        setCopyPendingActionError(null);
+        return;
+      }
+      copyActionErrorSeqRef.current += 1;
+      setCopyPendingActionError({ ...err, id: copyActionErrorSeqRef.current });
     },
     [],
   );
@@ -3514,7 +3614,14 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         )}
 
       {section === 'futures' && (
-        <ErrorBoundary scope="page" pageLabel="行情走马灯" resetKey={`${section}:${activeSymbol}`}>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="行情走马灯"
+          resetKey={`${section}:${activeSymbol}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={[]}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
+        >
           <TickerTapeBar
             store={tickerStore}
             activeSymbol={activeSymbol}
@@ -3524,7 +3631,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       )}
 
       {section === 'futures' && (
-        <ErrorBoundary scope="page" pageLabel="合约图表工作台" resetKey={`${section}:${activeSymbol}:${futuresInterval}`}>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="合约图表工作台"
+          resetKey={`${section}:${activeSymbol}:${futuresInterval}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={['bcm_futures_copy_sizer_v1']}
+          onClearCache={() => {
+            futuresViewPrefsRef.current = {};
+          }}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
+        >
           <Suspense
             fallback={
               <div
@@ -3582,6 +3699,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           scope="page"
           pageLabel="带单监控大厅"
           resetKey={`${section}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={[]}
           onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
@@ -3604,6 +3723,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onOpenNotifySettings={handleOpenSettingsDrawer}
               popupEnabled={settings.popup_enabled}
               onEnablePopup={handleEnablePopup}
+              persistedActionError={copyPendingActionError}
+              onWatchMutationStart={handleStartCopyWatchMutation}
+              onWatchMutationSuccess={handleWatchMutationSuccess}
+              onPersistActionError={handlePersistCopyActionError}
             />
           </Suspense>
         </ErrorBoundary>
@@ -3614,6 +3737,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           scope="page"
           pageLabel="衍生品筹码与短线精灵"
           resetKey={`${section}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={[]}
           onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
@@ -3653,6 +3778,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           scope="page"
           pageLabel="币安广场"
           resetKey={`${section}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={[]}
           onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
@@ -3688,6 +3815,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           scope="page"
           pageLabel="交易学院"
           resetKey={`${section}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={['bcm_academy_completed_v1']}
           onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
@@ -3708,6 +3837,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           scope="page"
           pageLabel="AI 策略与回测"
           resetKey={`${section}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={[]}
           onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
@@ -3719,6 +3850,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onBacktestStart={handleStartStrategyBacktest}
               onBacktestPatch={handlePatchStrategyBacktest}
               backtestSyncSeq={strategyBacktestSyncSeq}
+              onStrategyMutationStart={handleStartStrategyMutation}
+              onStrategyMutationPatch={handlePatchStrategyMutation}
+              onMemeScanStart={handleStartMemeScan}
+              onMemeScanPatch={handlePatchMemeScan}
+              memeScanSyncSeq={memeScanSyncSeq}
               cacheEpoch={proxyCacheEpoch + onlineResyncSeq + sleepWakeEpoch}
               proxyMode={settings.proxy_mode}
               onOpenNetworkSettings={handleOpenNetworkDrawer}
@@ -3866,6 +4002,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             pageLabel="信号弹窗"
             compact
             resetKey={`${activeToast.event.id}:${lazyResetSeq}`}
+            storageProfile={runtimeProfile.profile}
             onReset={() => setLazyResetSeq((n) => n + 1)}
             onBackHome={handleDismissToast}
           >
@@ -3901,6 +4038,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           scope="page"
           pageLabel="设置与网络诊断"
           resetKey={`${drawerTab}:${drawerOpen ? 'open' : 'closed'}:${lazyResetSeq}`}
+          storageProfile={runtimeProfile.profile}
+          cacheKeys={[]}
           onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={handleCloseDrawer}
         >

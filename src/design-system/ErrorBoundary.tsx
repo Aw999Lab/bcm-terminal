@@ -13,7 +13,10 @@ export interface ErrorBoundaryProps {
   compact?: boolean;
   resetKey?: string | number;
   storageProfile?: string | null;
+  cacheKeys?: readonly string[];
+  backLabel?: string;
   onReset?: () => void;
+  onClearCache?: () => void;
   onBackHome?: () => void;
 }
 
@@ -25,7 +28,10 @@ interface ErrorBoundaryState {
 
 const KNOWN_UI_CACHE_KEYS = [
   'bcm_futures_copy_sizer_v1',
-];
+  'bcm.ignored_update_version',
+  'bcm.onboarding_dismissed_v1',
+  'bcm.android_notif_perm_prompted',
+] as const;
 
 function sanitizeErrorMessage(err: unknown): string {
   const raw =
@@ -96,13 +102,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   private handleClearCacheAndReload = (): void => {
+    bumpLazyRetryGeneration();
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         const effectiveProfile =
           this.props.storageProfile !== undefined
             ? this.props.storageProfile
             : getActiveRuntimeStorageProfile();
-        for (const baseKey of KNOWN_UI_CACHE_KEYS) {
+        const targetKeys = this.props.cacheKeys ?? KNOWN_UI_CACHE_KEYS;
+        for (const baseKey of targetKeys) {
           window.localStorage.removeItem(
             getProfileScopedStorageKey(baseKey, effectiveProfile),
           );
@@ -111,6 +119,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     } catch {
       // Ignore storage access errors
     }
+    this.props.onClearCache?.();
     this.setState({ hasError: false, errorMessage: '' });
     if (this.props.onReset) {
       this.props.onReset();
@@ -120,6 +129,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   private handleBackHome = (): void => {
+    bumpLazyRetryGeneration();
     this.setState({ hasError: false, errorMessage: '' });
     this.props.onBackHome?.();
   };
@@ -293,10 +303,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                   cursor: 'pointer',
                 }}
               >
-                返回合约工作台
+                {this.props.backLabel ?? '返回合约工作台'}
               </button>
             )}
-            {isGlobal && (
+            {(this.props.cacheKeys ?? KNOWN_UI_CACHE_KEYS).length > 0 && (
               <button
                 type="button"
                 onClick={this.handleClearCacheAndReload}
@@ -312,7 +322,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                   cursor: 'pointer',
                 }}
               >
-                清理视图缓存并刷新
+                {isGlobal
+                  ? '清理视图缓存并刷新'
+                  : this.props.onReset
+                    ? '清理视图缓存并重试'
+                    : '清理视图缓存并刷新'}
               </button>
             )}
           </div>

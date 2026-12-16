@@ -7,6 +7,7 @@ import {
   summarizeUndecryptableKeys,
 } from '../../bridge/secretFormat';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
+import { ErrorBoundary } from '../../design-system/ErrorBoundary';
 import { HelpTip } from '../../design-system/HelpTip';
 import { lazyWithRetry } from '../../design-system/lazyWithRetry';
 import {
@@ -47,6 +48,20 @@ const LazyMemeRadarTab = lazyWithRetry(() =>
   import('./MemeRadarTab').then((m) => ({ default: m.MemeRadarTab })),
 );
 
+export interface BacktestErrorCache {
+  message: string;
+  symbol: string;
+  interval: string;
+  limit: number;
+  allowNetworkAction?: boolean;
+}
+
+export interface StrategyMutationErrorCache {
+  message: string;
+  allowNetworkAction?: boolean;
+  retryKind?: 'kill';
+}
+
 export interface StrategyViewCache {
   state: StrategyDashboardState | null;
   stateUpdatedAtMs?: number;
@@ -54,12 +69,19 @@ export interface StrategyViewCache {
   secretStatusUpdatedAtMs?: number;
   memeRadarState?: MemeRadarDashboardState | null;
   memeRadarUpdatedAtMs?: number;
+  memeRadarScanError?: string | null;
+  memeRadarScanErrorAllowNetwork?: boolean;
+  memeRadarScanStatus?: string | null;
   reports: BacktestReport[];
   lastBacktestRisk?: StrategyConfig['risk'] | null;
   selectedReportPreset: StrategyPreset;
   btSymbol: string;
   btInterval: string;
   btLimit?: number;
+  backtestError?: BacktestErrorCache | null;
+  backtestStatusMessage?: string | null;
+  mutationError?: StrategyMutationErrorCache | null;
+  mutationStatusMessage?: string | null;
 }
 
 const STRATEGY_STATE_CACHE_TTL_MS = 30_000;
@@ -73,12 +95,31 @@ interface AutoStrategyViewProps {
   onBacktestStart?: () => number;
   onBacktestPatch?: (
     ticket: number,
-    patch: Pick<
-      StrategyViewCache,
-      'btSymbol' | 'btInterval' | 'btLimit' | 'reports' | 'lastBacktestRisk' | 'selectedReportPreset'
+    patch: Partial<
+      Pick<
+        StrategyViewCache,
+        | 'btSymbol'
+        | 'btInterval'
+        | 'btLimit'
+        | 'reports'
+        | 'lastBacktestRisk'
+        | 'selectedReportPreset'
+        | 'backtestError'
+        | 'backtestStatusMessage'
+      >
     >,
   ) => void;
   backtestSyncSeq?: number;
+  onStrategyMutationStart?: () => number;
+  onStrategyMutationPatch?: (
+    ticket: number,
+    patch: Partial<
+      Pick<StrategyViewCache, 'state' | 'stateUpdatedAtMs' | 'mutationError' | 'mutationStatusMessage'>
+    >,
+  ) => void;
+  onMemeScanStart?: () => number;
+  onMemeScanPatch?: (ticket: number, patch: Partial<MemeRadarViewCache>) => void;
+  memeScanSyncSeq?: number;
   cacheEpoch?: number;
   proxyMode?: ProxyMode;
   onOpenNetworkSettings?: () => void;
@@ -286,6 +327,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   onBacktestStart,
   onBacktestPatch,
   backtestSyncSeq = 0,
+  onStrategyMutationStart,
+  onStrategyMutationPatch,
+  onMemeScanStart,
+  onMemeScanPatch,
+  memeScanSyncSeq = 0,
   cacheEpoch = 0,
   proxyMode,
   onOpenNetworkSettings,
@@ -310,9 +356,32 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const [selectedReportPreset, setSelectedReportPreset] = useState<StrategyPreset>(
     () => initialCache?.selectedReportPreset ?? 'RegimeAdaptive',
   );
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [errorAllowsNetworkAction, setErrorAllowsNetworkAction] = useState(false);
+  const [backtestError, setBacktestError] = useState<BacktestErrorCache | null>(
+    () => initialCache?.backtestError ?? null,
+  );
+  const [mutationError, setMutationError] = useState<StrategyMutationErrorCache | null>(
+    () => initialCache?.mutationError ?? null,
+  );
+  const [statusMessage, setStatusMessage] = useState<string | null>(() =>
+    initialCache?.backtestError || initialCache?.mutationError
+      ? null
+      : (initialCache?.mutationStatusMessage ?? initialCache?.backtestStatusMessage ?? null),
+  );
+  const [errorMessage, setErrorMessage] = useState<string | null>(() => {
+    if (initialCache?.backtestError) {
+      return `回测拉取失败（${initialCache.backtestError.symbol} ${initialCache.backtestError.interval}）：${initialCache.backtestError.message}`;
+    }
+    if (initialCache?.mutationError) {
+      return initialCache.mutationError.message;
+    }
+    return null;
+  });
+  const [errorAllowsNetworkAction, setErrorAllowsNetworkAction] = useState<boolean>(() =>
+    Boolean(
+      initialCache?.backtestError?.allowNetworkAction ??
+        initialCache?.mutationError?.allowNetworkAction,
+    ),
+  );
   const [stateLoadError, setStateLoadError] = useState<string | null>(null);
   const showLocalError = (msg: string) => {
     setErrorAllowsNetworkAction(false);
@@ -324,6 +393,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   };
   const clearBannerError = () => {
     setErrorAllowsNetworkAction(false);
+    setBacktestError(null);
+    setMutationError(null);
     setErrorMessage(null);
   };
   const [showCatalystConfig, setShowCatalystConfig] = useState(false);
@@ -350,6 +421,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
   const [showApiConfig, setShowApiConfig] = useState(false);
   const [strategyTab, setStrategyTab] = useState<'quant' | 'meme'>('quant');
+  const [memeResetSeq, setMemeResetSeq] = useState(0);
   const [confirmAction, setConfirmAction] = useState<'kill' | 'reset' | null>(null);
   const [tnKeyInput, setTnKeyInput] = useState('');
   const [tnSecInput, setTnSecInput] = useState('');
@@ -376,13 +448,23 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const [memeCache, setMemeCache] = useState<MemeRadarViewCache>(() => ({
     state: initialCache?.memeRadarState ?? null,
     updatedAtMs: initialCache?.memeRadarUpdatedAtMs ?? 0,
+    scanError: initialCache?.memeRadarScanError ?? null,
+    scanErrorAllowNetwork: initialCache?.memeRadarScanErrorAllowNetwork ?? false,
+    scanStatus: initialCache?.memeRadarScanStatus ?? null,
   }));
+  const [localMemeScanSyncSeq, setLocalMemeScanSyncSeq] = useState(0);
   const prevCacheEpochRef = useRef(cacheEpoch);
   useEffect(() => {
     if (prevCacheEpochRef.current === cacheEpoch) return;
     prevCacheEpochRef.current = cacheEpoch;
     stateUpdatedAtMsRef.current = 0;
-    setMemeCache({ state: null, updatedAtMs: 0 });
+    setMemeCache({
+      state: null,
+      updatedAtMs: 0,
+      scanError: null,
+      scanErrorAllowNetwork: false,
+      scanStatus: null,
+    });
     clearBannerError();
     setStateLoadError(null);
     void loadStrategyState();
@@ -392,6 +474,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   onBacktestStartRef.current = onBacktestStart;
   const onBacktestPatchRef = useRef(onBacktestPatch);
   onBacktestPatchRef.current = onBacktestPatch;
+  const onStrategyMutationStartRef = useRef(onStrategyMutationStart);
+  onStrategyMutationStartRef.current = onStrategyMutationStart;
+  const onStrategyMutationPatchRef = useRef(onStrategyMutationPatch);
+  onStrategyMutationPatchRef.current = onStrategyMutationPatch;
   const cacheSnapshotRef = useRef<StrategyViewCache>({
     state,
     stateUpdatedAtMs: stateUpdatedAtMsRef.current,
@@ -399,14 +485,22 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     secretStatusUpdatedAtMs: secretStatusUpdatedAtMsRef.current,
     memeRadarState: memeCache.state,
     memeRadarUpdatedAtMs: memeCache.updatedAtMs,
+    memeRadarScanError: memeCache.scanError ?? null,
+    memeRadarScanErrorAllowNetwork: memeCache.scanErrorAllowNetwork ?? false,
+    memeRadarScanStatus: memeCache.scanStatus ?? null,
     reports,
     lastBacktestRisk,
     selectedReportPreset,
     btSymbol,
     btInterval,
     btLimit,
+    backtestError,
+    backtestStatusMessage: statusMessage,
+    mutationError,
   });
 
+  const onSecretStatusChangeRef = useRef(onSecretStatusChange);
+  onSecretStatusChangeRef.current = onSecretStatusChange;
   const onCacheUpdateRef = useRef(onCacheUpdate);
   onCacheUpdateRef.current = onCacheUpdate;
 
@@ -417,12 +511,18 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     secretStatusUpdatedAtMs: secretStatusUpdatedAtMsRef.current,
     memeRadarState: memeCache.state,
     memeRadarUpdatedAtMs: memeCache.updatedAtMs,
+    memeRadarScanError: memeCache.scanError ?? null,
+    memeRadarScanErrorAllowNetwork: memeCache.scanErrorAllowNetwork ?? false,
+    memeRadarScanStatus: memeCache.scanStatus ?? null,
     reports,
     lastBacktestRisk,
     selectedReportPreset,
     btSymbol,
     btInterval,
     btLimit,
+    backtestError,
+    backtestStatusMessage: statusMessage,
+    mutationError,
   };
 
   useEffect(() => {
@@ -437,6 +537,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     btSymbol,
     btInterval,
     btLimit,
+    backtestError,
+    statusMessage,
+    mutationError,
   ]);
 
   const markPendingAction = (action: 'save' | 'reset') => {
@@ -457,6 +560,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
   useEffect(() => {
     if (backtestSyncSeq === 0 || !initialCache) return;
+    if (initialCache.state) {
+      const incomingTs = initialCache.stateUpdatedAtMs ?? 0;
+      const isNewerState = incomingTs === 0 || incomingTs >= stateUpdatedAtMsRef.current;
+      stateUpdatedAtMsRef.current = incomingTs || stateUpdatedAtMsRef.current;
+      setState(initialCache.state);
+      if (isNewerState) {
+        if (!dirtyDraftRef.current) {
+          syncConfigDrafts(initialCache.state.config);
+        }
+        if (!dirtyResetCapitalRef.current) {
+          setResetCapitalInput(String(initialCache.state.config.risk.initial_capital_usdt));
+        }
+      }
+    }
     setReports(initialCache.reports);
     setLastBacktestRisk(initialCache.lastBacktestRisk ?? null);
     setSelectedReportPreset(initialCache.selectedReportPreset);
@@ -465,7 +582,42 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     if (initialCache.btLimit !== undefined) {
       setBtLimit(initialCache.btLimit);
     }
+    setBacktestError(initialCache.backtestError ?? null);
+    setMutationError(initialCache.mutationError ?? null);
+    if (initialCache.backtestError) {
+      setStatusMessage(null);
+      setErrorAllowsNetworkAction(Boolean(initialCache.backtestError.allowNetworkAction));
+      setErrorMessage(
+        `回测拉取失败（${initialCache.backtestError.symbol} ${initialCache.backtestError.interval}）：${initialCache.backtestError.message}`,
+      );
+    } else if (initialCache.mutationError) {
+      setStatusMessage(null);
+      setErrorAllowsNetworkAction(Boolean(initialCache.mutationError.allowNetworkAction));
+      setErrorMessage(initialCache.mutationError.message);
+    } else {
+      setBacktestError(null);
+      setMutationError(null);
+      setErrorAllowsNetworkAction(false);
+      setErrorMessage(null);
+      if (initialCache.mutationStatusMessage) {
+        setStatusMessage(initialCache.mutationStatusMessage);
+      } else if (initialCache.backtestStatusMessage) {
+        setStatusMessage(initialCache.backtestStatusMessage);
+      }
+    }
   }, [backtestSyncSeq, initialCache]);
+
+  useEffect(() => {
+    if (memeScanSyncSeq === 0 || !initialCache) return;
+    setMemeCache({
+      state: initialCache.memeRadarState ?? null,
+      updatedAtMs: initialCache.memeRadarUpdatedAtMs ?? 0,
+      scanError: initialCache.memeRadarScanError ?? null,
+      scanErrorAllowNetwork: initialCache.memeRadarScanErrorAllowNetwork ?? false,
+      scanStatus: initialCache.memeRadarScanStatus ?? null,
+    });
+    setLocalMemeScanSyncSeq((n) => n + 1);
+  }, [memeScanSyncSeq, initialCache]);
 
   const loadStrategyState = async () => {
     const seq = ++strategyReqSeq.current;
@@ -611,7 +763,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     return nextRisk;
   };
 
-  const handleCompareBacktest = async () => {
+  const handleCompareBacktest = async (overrideParams?: {
+    symbol?: string;
+    interval?: string;
+    limit?: number;
+  }) => {
     if (comparePendingRef.current) return;
     clearBannerError();
     setStatusMessage(null);
@@ -619,14 +775,15 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       ? resolveValidatedRiskDraft('回测')
       : state?.config.risk;
     if (draftConfig && !effectiveRisk) return;
-    const resolved = resolveFuturesSymbolInput(btSymbol.trim() || 'BTCUSDT');
+    const rawSymbolInput = overrideParams?.symbol ?? btSymbol;
+    const resolved = resolveFuturesSymbolInput(rawSymbolInput.trim() || 'BTCUSDT');
     if (!resolved) {
       showLocalError(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
     }
     const sym = resolved.symbol;
-    const reqInterval = btInterval;
-    const reqLimit = btLimit;
+    const reqInterval = overrideParams?.interval ?? btInterval;
+    const reqLimit = overrideParams?.limit ?? btLimit;
     const reqRisk = effectiveRisk ?? null;
     const rawEventCatalyst = draftConfig?.event_catalyst ?? state?.config.event_catalyst;
     const reqEventCatalyst = rawEventCatalyst
@@ -639,6 +796,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     const ticket = onBacktestStartRef.current ? onBacktestStartRef.current() : seq;
     comparePendingRef.current = true;
     setBtSymbol(sym);
+    setBtInterval(reqInterval);
+    setBtLimit(reqLimit);
     setComparing(true);
     try {
       const list = await bridge.compareStrategyPresets(
@@ -654,6 +813,14 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         list.length > 0 && !list.some((r) => r.preset === curPreset)
           ? list[0].preset
           : curPreset;
+      const levText = reqRisk
+        ? ` · ${reqRisk.max_leverage}x 杠杆 / 单笔 ${reqRisk.risk_per_trade_pct}%`
+        : '';
+      const eventText =
+        reqEventCatalyst && reqEventCatalyst.bias !== 'Neutral'
+          ? ` · 事件方向 ${reqEventCatalyst.bias === 'Bullish' ? '看多发酵' : '看空/兑现'}`
+          : '';
+      const doneMsg = `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 6 套策略真实回测对比${levText}${eventText}`;
       const backtestPatch = {
         btSymbol: sym,
         btInterval: reqInterval,
@@ -661,21 +828,15 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         reports: list,
         lastBacktestRisk: reqRisk,
         selectedReportPreset: nextSelectedPreset,
+        backtestError: null,
+        backtestStatusMessage: doneMsg,
       };
       if (mountedRef.current) {
         setReports(list);
         setLastBacktestRisk(reqRisk);
         setSelectedReportPreset(nextSelectedPreset);
-        const levText = reqRisk
-          ? ` · ${reqRisk.max_leverage}x 杠杆 / 单笔 ${reqRisk.risk_per_trade_pct}%`
-          : '';
-        const eventText =
-          reqEventCatalyst && reqEventCatalyst.bias !== 'Neutral'
-            ? ` · 事件方向 ${reqEventCatalyst.bias === 'Bullish' ? '看多发酵' : '看空/兑现'}`
-            : '';
-        setStatusMessage(
-          `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 6 套策略真实回测对比${levText}${eventText}`,
-        );
+        setBacktestError(null);
+        setStatusMessage(doneMsg);
       } else if (onBacktestPatchRef.current) {
         onBacktestPatchRef.current(ticket, backtestPatch);
       } else {
@@ -686,8 +847,37 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         onCacheUpdateRef.current?.(cacheSnapshotRef.current);
       }
     } catch (err) {
-      if (!mountedRef.current || seq !== compareBacktestSeqRef.current) return;
-      showNetworkError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: sym }));
+      if (seq !== compareBacktestSeqRef.current) return;
+      const errZh = formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: sym });
+      const nextBacktestError: BacktestErrorCache = {
+        message: errZh,
+        symbol: sym,
+        interval: reqInterval,
+        limit: reqLimit,
+        allowNetworkAction: true,
+      };
+      if (mountedRef.current) {
+        setBacktestError(nextBacktestError);
+        showNetworkError(`回测拉取失败（${sym} ${reqInterval}）：${errZh}`);
+      } else if (onBacktestPatchRef.current) {
+        onBacktestPatchRef.current(ticket, {
+          btSymbol: sym,
+          btInterval: reqInterval,
+          btLimit: reqLimit,
+          backtestError: nextBacktestError,
+          backtestStatusMessage: null,
+        });
+      } else {
+        cacheSnapshotRef.current = {
+          ...cacheSnapshotRef.current,
+          btSymbol: sym,
+          btInterval: reqInterval,
+          btLimit: reqLimit,
+          backtestError: nextBacktestError,
+          backtestStatusMessage: null,
+        };
+        onCacheUpdateRef.current?.(cacheSnapshotRef.current);
+      }
     } finally {
       comparePendingRef.current = false;
       if (mountedRef.current && seq === compareBacktestSeqRef.current) {
@@ -867,12 +1057,14 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
     const seq = ++strategyReqSeq.current;
+    const mutTicket = onStrategyMutationStartRef.current
+      ? onStrategyMutationStartRef.current()
+      : seq;
     strategyMutationCountRef.current += 1;
     let aiKeySaved = false;
     try {
       if (aiSecretEntries.length > 0) {
         await persistSecretsAndRefreshStatus(aiSecretEntries);
-        if (!mountedRef.current) return;
         aiKeySaved = true;
       }
       const next = await bridge.saveStrategyConfig({
@@ -885,21 +1077,34 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         risk: nextRisk,
         auto_enabled: autoEnabled,
       });
-      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      if (seq !== strategyReqSeq.current) return;
+      const savedMsg = autoEnabled
+        ? `自动托管已启动（${next.config.mode === 'Paper' ? '本地模拟盘' : '币安合约测试网'}）${aiKeySaved ? ' · AI 密钥已同步保存' : ''}`
+        : `已保存风控与策略配置（托管暂停中）${aiKeySaved ? ' · AI 密钥已同步保存' : ''}`;
+      if (!mountedRef.current) {
+        onStrategyMutationPatchRef.current?.(mutTicket, {
+          state: next,
+          stateUpdatedAtMs: Date.now(),
+          mutationError: null,
+          mutationStatusMessage: savedMsg,
+        });
+        return;
+      }
       stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
-      setStatusMessage(
-        autoEnabled
-          ? `自动托管已启动（${next.config.mode === 'Paper' ? '本地模拟盘' : '币安合约测试网'}）${aiKeySaved ? ' · AI 密钥已同步保存' : ''}`
-          : `已保存风控与策略配置（托管暂停中）${aiKeySaved ? ' · AI 密钥已同步保存' : ''}`,
-      );
+      setStatusMessage(savedMsg);
     } catch (err) {
-      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      if (seq !== strategyReqSeq.current) return;
       const errZh = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
-      showLocalError(
-        aiKeySaved ? `AI 密钥已加密保存，但策略配置保存失败：${errZh}` : errZh,
-      );
+      const msg = aiKeySaved ? `AI 密钥已加密保存，但策略配置保存失败：${errZh}` : errZh;
+      if (!mountedRef.current) {
+        onStrategyMutationPatchRef.current?.(mutTicket, {
+          mutationError: { message: msg, allowNetworkAction: false },
+        });
+        return;
+      }
+      showLocalError(msg);
     } finally {
       strategyMutationPendingRef.current = false;
       strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
@@ -917,17 +1122,38 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     setMutatingStrategy(true);
     clearBannerError();
     const seq = ++strategyReqSeq.current;
+    const mutTicket = onStrategyMutationStartRef.current
+      ? onStrategyMutationStartRef.current()
+      : seq;
     strategyMutationCountRef.current += 1;
     try {
       const next = await bridge.triggerStrategyKillSwitch();
-      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      if (seq !== strategyReqSeq.current) return;
+      const killMsg = '已触发紧急一键全平，所有模拟/Testnet 仓位已清仓并停止托管';
+      if (!mountedRef.current) {
+        onStrategyMutationPatchRef.current?.(mutTicket, {
+          state: next,
+          stateUpdatedAtMs: Date.now(),
+          mutationError: null,
+          mutationStatusMessage: killMsg,
+        });
+        return;
+      }
       stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
-      setStatusMessage('已触发紧急一键全平，所有模拟/Testnet 仓位已清仓并停止托管');
+      setStatusMessage(killMsg);
     } catch (err) {
-      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
-      showNetworkError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      if (seq !== strategyReqSeq.current) return;
+      const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      if (!mountedRef.current) {
+        onStrategyMutationPatchRef.current?.(mutTicket, {
+          mutationError: { message: msg, allowNetworkAction: true, retryKind: 'kill' },
+        });
+        return;
+      }
+      setMutationError({ message: msg, allowNetworkAction: true, retryKind: 'kill' });
+      showNetworkError(msg);
       try {
         const refreshed = await bridge.getStrategyState();
         if (mountedRef.current && seq === strategyReqSeq.current) {
@@ -984,23 +1210,42 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
     const seq = ++strategyReqSeq.current;
+    const mutTicket = onStrategyMutationStartRef.current
+      ? onStrategyMutationStartRef.current()
+      : seq;
     strategyMutationCountRef.current += 1;
     try {
       const next = await bridge.resetPaperPortfolio(parsedValue);
-      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      if (seq !== strategyReqSeq.current) return;
+      const resetMsg =
+        next.config.mode === 'BinanceTestnet'
+          ? `Testnet 风控基准资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`
+          : `模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`;
+      if (!mountedRef.current) {
+        onStrategyMutationPatchRef.current?.(mutTicket, {
+          state: next,
+          stateUpdatedAtMs: Date.now(),
+          mutationError: null,
+          mutationStatusMessage: resetMsg,
+        });
+        return;
+      }
       dirtyResetCapitalRef.current = false;
       stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
       setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
-      setStatusMessage(
-        next.config.mode === 'BinanceTestnet'
-          ? `Testnet 风控基准资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`
-          : `模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`,
-      );
+      setStatusMessage(resetMsg);
     } catch (err) {
-      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
-      showLocalError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      if (seq !== strategyReqSeq.current) return;
+      const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      if (!mountedRef.current) {
+        onStrategyMutationPatchRef.current?.(mutTicket, {
+          mutationError: { message: msg, allowNetworkAction: false },
+        });
+        return;
+      }
+      showLocalError(msg);
     } finally {
       strategyMutationPendingRef.current = false;
       strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
@@ -1035,16 +1280,18 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       bridge,
       toSave.map((item) => ({ key: item.entry.key, value: item.trimmed })),
     );
-    if (!mountedRef.current) return;
-    for (const item of toSave) {
-      item.entry.clear();
+    if (mountedRef.current) {
+      for (const item of toSave) {
+        item.entry.clear();
+      }
     }
     try {
       const refreshed = await bridge.getSecretStatus();
-      if (!mountedRef.current || secSeq !== secretStatusSeqRef.current) return;
+      if (secSeq !== secretStatusSeqRef.current) return;
+      onSecretStatusChangeRef.current?.(refreshed);
+      if (!mountedRef.current) return;
       secretStatusUpdatedAtMsRef.current = Date.now();
       setSecretStatus(refreshed);
-      onSecretStatusChange?.(refreshed);
     } catch (refreshErr) {
       console.warn('[AutoStrategyView] refresh secret status after save failed:', refreshErr);
     }
@@ -1200,22 +1447,35 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       </div>
 
       {strategyTab === 'meme' ? (
-        <Suspense
-          fallback={
-            <div style={{ padding: 24, color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-              正在加载链上金狗雷达...
-            </div>
-          }
+        <ErrorBoundary
+          scope="page"
+          pageLabel="链上金狗雷达"
+          resetKey={`${strategyTab}:${memeResetSeq}`}
+          cacheKeys={[]}
+          onReset={() => setMemeResetSeq((n) => n + 1)}
+          onBackHome={() => setStrategyTab('quant')}
+          backLabel="返回合约量化"
         >
-          <LazyMemeRadarTab
-            bridge={bridge}
-            proxyMode={proxyMode}
-            cacheEpoch={cacheEpoch}
-            initialCache={memeCache}
-            onCacheUpdate={setMemeCache}
-            onOpenNetworkSettings={onOpenNetworkSettings}
-          />
-        </Suspense>
+          <Suspense
+            fallback={
+              <div style={{ padding: 24, color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                正在加载链上金狗雷达...
+              </div>
+            }
+          >
+            <LazyMemeRadarTab
+              bridge={bridge}
+              proxyMode={proxyMode}
+              cacheEpoch={cacheEpoch}
+              initialCache={memeCache}
+              onCacheUpdate={setMemeCache}
+              onScanStart={onMemeScanStart}
+              onScanPatch={onMemeScanPatch}
+              scanSyncSeq={localMemeScanSyncSeq}
+              onOpenNetworkSettings={onOpenNetworkSettings}
+            />
+          </Suspense>
+        </ErrorBoundary>
       ) : (
         <>
           {/* Top Safety Banner & Kill Switch */}
@@ -1376,28 +1636,58 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           }}
         >
           <span>{errorMessage ?? statusMessage}</span>
-          {errorMessage && ((errorAllowsNetworkAction && onOpenNetworkSettings) || stateLoadError) && (
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-              {stateLoadError && (
-                <button
-                  type="button"
-                  className="bn-tiny-btn"
-                  onClick={() => void loadStrategyState()}
-                >
-                  重试加载
-                </button>
-              )}
-              {errorAllowsNetworkAction && onOpenNetworkSettings && (
-                <button
-                  type="button"
-                  className="bn-tiny-btn"
-                  onClick={onOpenNetworkSettings}
-                >
-                  打开免梯网络
-                </button>
-              )}
-            </div>
-          )}
+          {errorMessage &&
+            ((errorAllowsNetworkAction && onOpenNetworkSettings) ||
+              stateLoadError ||
+              backtestError ||
+              mutationError?.retryKind === 'kill') && (
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                {stateLoadError && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => void loadStrategyState()}
+                  >
+                    重试加载
+                  </button>
+                )}
+                {backtestError && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={comparing}
+                    onClick={() =>
+                      void handleCompareBacktest({
+                        symbol: backtestError.symbol,
+                        interval: backtestError.interval,
+                        limit: backtestError.limit,
+                      })
+                    }
+                  >
+                    重试回测
+                  </button>
+                )}
+                {mutationError?.retryKind === 'kill' && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={mutatingStrategy}
+                    onClick={() => void handleKillSwitch()}
+                  >
+                    重试一键全平
+                  </button>
+                )}
+                {errorAllowsNetworkAction && onOpenNetworkSettings && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={onOpenNetworkSettings}
+                  >
+                    打开免梯网络
+                  </button>
+                )}
+              </div>
+            )}
         </div>
       )}
 

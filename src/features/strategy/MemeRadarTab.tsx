@@ -28,6 +28,9 @@ import type {
 export interface MemeRadarViewCache {
   state: MemeRadarDashboardState | null;
   updatedAtMs: number;
+  scanError?: string | null;
+  scanErrorAllowNetwork?: boolean;
+  scanStatus?: string | null;
 }
 
 const MEME_STATE_CACHE_TTL_MS = 30_000;
@@ -38,6 +41,9 @@ interface MemeRadarTabProps {
   cacheEpoch?: number;
   initialCache?: MemeRadarViewCache;
   onCacheUpdate?: (cache: MemeRadarViewCache) => void;
+  onScanStart?: () => number;
+  onScanPatch?: (ticket: number, patch: Partial<MemeRadarViewCache>) => void;
+  scanSyncSeq?: number;
   onOpenNetworkSettings?: () => void;
 }
 
@@ -143,6 +149,9 @@ export function MemeRadarTab({
   cacheEpoch = 0,
   initialCache,
   onCacheUpdate,
+  onScanStart,
+  onScanPatch,
+  scanSyncSeq = 0,
   onOpenNetworkSettings,
 }: MemeRadarTabProps) {
   const proxyModeRef = useRef(proxyMode);
@@ -173,20 +182,32 @@ export function MemeRadarTab({
   const [resetting, setResetting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [errorAllowsNetworkAction, setErrorAllowsNetworkAction] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(
+    () => initialCache?.scanStatus ?? null,
+  );
+  const [errorMsg, setErrorMsg] = useState<string | null>(
+    () => initialCache?.scanError ?? null,
+  );
+  const [errorAllowsNetworkAction, setErrorAllowsNetworkAction] = useState<boolean>(
+    () => Boolean(initialCache?.scanErrorAllowNetwork),
+  );
+  const [scanFailedRetryable, setScanFailedRetryable] = useState<boolean>(
+    () => Boolean(initialCache?.scanError),
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
   const clearBannerError = () => {
     setErrorAllowsNetworkAction(false);
+    setScanFailedRetryable(false);
     setErrorMsg(null);
   };
   const showLocalError = (msg: string) => {
     setErrorAllowsNetworkAction(false);
+    setScanFailedRetryable(false);
     setErrorMsg(msg);
   };
-  const showNetworkError = (msg: string) => {
+  const showNetworkError = (msg: string, retryScan = false) => {
     setErrorAllowsNetworkAction(true);
+    setScanFailedRetryable(retryScan);
     setErrorMsg(msg);
   };
   const [copyStatusMsg, setCopyStatusMsg] = useState<string | null>(null);
@@ -208,6 +229,24 @@ export function MemeRadarTab({
   const updatedAtMsRef = useRef<number>(initialCache?.updatedAtMs ?? 0);
   const onCacheUpdateRef = useRef(onCacheUpdate);
   onCacheUpdateRef.current = onCacheUpdate;
+  const onScanStartRef = useRef(onScanStart);
+  onScanStartRef.current = onScanStart;
+  const onScanPatchRef = useRef(onScanPatch);
+  onScanPatchRef.current = onScanPatch;
+  const latestCacheRef = useRef<MemeRadarViewCache>({
+    state: radarState,
+    updatedAtMs: updatedAtMsRef.current,
+    scanError: initialCache?.scanError ?? null,
+    scanErrorAllowNetwork: initialCache?.scanErrorAllowNetwork ?? false,
+    scanStatus: initialCache?.scanStatus ?? null,
+  });
+  latestCacheRef.current = {
+    state: radarState,
+    updatedAtMs: updatedAtMsRef.current,
+    scanError: scanFailedRetryable ? errorMsg : null,
+    scanErrorAllowNetwork: scanFailedRetryable ? errorAllowsNetworkAction : false,
+    scanStatus: statusMsg,
+  };
 
   const commitEpochRef = useRef(0);
 
@@ -224,9 +263,39 @@ export function MemeRadarTab({
 
   useEffect(() => {
     if (commitEpochRef.current > 0 && radarState) {
-      onCacheUpdateRef.current?.({ state: radarState, updatedAtMs: updatedAtMsRef.current });
+      onCacheUpdateRef.current?.({
+        state: radarState,
+        updatedAtMs: updatedAtMsRef.current,
+        scanError: scanFailedRetryable ? errorMsg : null,
+        scanErrorAllowNetwork: scanFailedRetryable ? errorAllowsNetworkAction : false,
+        scanStatus: statusMsg,
+      });
     }
-  }, [radarState]);
+  }, [radarState, scanFailedRetryable, errorMsg, errorAllowsNetworkAction, statusMsg]);
+
+  useEffect(() => {
+    if (scanSyncSeq === 0 || !initialCache) return;
+    if (initialCache.state) {
+      updatedAtMsRef.current = initialCache.updatedAtMs;
+      setRadarState(initialCache.state);
+      if (!dirtyDraftRef.current) {
+        syncDraftFromConfig(initialCache.state.config);
+        setResetCapInput(String(initialCache.state.config.initial_capital_usdt));
+      }
+    }
+    if (initialCache.scanError) {
+      setStatusMsg(null);
+      setErrorAllowsNetworkAction(Boolean(initialCache.scanErrorAllowNetwork));
+      setScanFailedRetryable(true);
+      setErrorMsg(initialCache.scanError);
+    } else if (initialCache.scanStatus) {
+      setErrorAllowsNetworkAction(false);
+      setScanFailedRetryable(false);
+      setErrorMsg(null);
+      setStatusMsg(initialCache.scanStatus);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanSyncSeq]);
 
   const syncDraftFromConfig = (cfg: MemeSniperConfig) => {
     dirtyDraftRef.current = false;
@@ -329,6 +398,7 @@ export function MemeRadarTab({
   const handleScanNow = async () => {
     if (scanning) return;
     const seq = ++scanSeqRef.current;
+    const ticket = onScanStartRef.current ? onScanStartRef.current() : seq;
     const startConfigSeq = configSeqRef.current;
     const startTradeSeq = tradeSeqRef.current;
     loadSeqRef.current += 1;
@@ -340,28 +410,60 @@ export function MemeRadarTab({
     setCopyStatusMsg(null);
     try {
       const next = await bridge.scanGoldenDogsNow();
-      if (!mountedRef.current || seq !== scanSeqRef.current) return;
-      loadSeqRef.current += 1;
-      commitRadarState((prev) => {
-        if (!prev) return next;
-        const configChangedDuringScan = configSeqRef.current !== startConfigSeq;
-        const tradeChangedDuringScan = tradeSeqRef.current !== startTradeSeq;
-        if (!configChangedDuringScan && !tradeChangedDuringScan) {
-          return next;
+      if (seq !== scanSeqRef.current) return;
+      const doneMsg = `扫链完成：共发现 ${next.candidates.length} 个候选代币`;
+      if (mountedRef.current) {
+        loadSeqRef.current += 1;
+        commitRadarState((prev) => {
+          if (!prev) return next;
+          const configChangedDuringScan = configSeqRef.current !== startConfigSeq;
+          const tradeChangedDuringScan = tradeSeqRef.current !== startTradeSeq;
+          if (!configChangedDuringScan && !tradeChangedDuringScan) {
+            return next;
+          }
+          return {
+            ...next,
+            config: configChangedDuringScan ? prev.config : next.config,
+            portfolio: tradeChangedDuringScan ? prev.portfolio : next.portfolio,
+          };
+        });
+        if (!dirtyDraftRef.current && configSeqRef.current === startConfigSeq) {
+          syncDraftFromConfig(next.config);
         }
-        return {
-          ...next,
-          config: configChangedDuringScan ? prev.config : next.config,
-          portfolio: tradeChangedDuringScan ? prev.portfolio : next.portfolio,
+        setStatusMsg(doneMsg);
+      } else {
+        const nextCache: MemeRadarViewCache = {
+          state: next,
+          updatedAtMs: Date.now(),
+          scanError: null,
+          scanErrorAllowNetwork: false,
+          scanStatus: doneMsg,
         };
-      });
-      if (!dirtyDraftRef.current && configSeqRef.current === startConfigSeq) {
-        syncDraftFromConfig(next.config);
+        if (onScanPatchRef.current) {
+          onScanPatchRef.current(ticket, nextCache);
+        } else {
+          onCacheUpdateRef.current?.(nextCache);
+        }
       }
-      setStatusMsg(`扫链完成：共发现 ${next.candidates.length} 个候选代币`);
     } catch (err) {
-      if (!mountedRef.current || seq !== scanSeqRef.current) return;
-      showNetworkError(`链上扫链失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
+      if (seq !== scanSeqRef.current) return;
+      const errZh = `链上扫链失败: ${formatUserErrorZh(err, { proxyMode: proxyModeRef.current, source: 'onchain' })}`;
+      if (mountedRef.current) {
+        showNetworkError(errZh, true);
+      } else if (onScanPatchRef.current) {
+        onScanPatchRef.current(ticket, {
+          scanError: errZh,
+          scanErrorAllowNetwork: true,
+          scanStatus: null,
+        });
+      } else {
+        onCacheUpdateRef.current?.({
+          ...latestCacheRef.current,
+          scanError: errZh,
+          scanErrorAllowNetwork: true,
+          scanStatus: null,
+        });
+      }
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -732,7 +834,7 @@ export function MemeRadarTab({
             }}
           >
             <span>{displayError}</span>
-            {((errorMsg && !draftConfig) || showNetworkAction) && (
+            {((errorMsg && !draftConfig) || scanFailedRetryable || showNetworkAction) && (
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 {errorMsg && !draftConfig && (
                   <button
@@ -741,6 +843,16 @@ export function MemeRadarTab({
                     onClick={() => void loadRadarState()}
                   >
                     重试加载
+                  </button>
+                )}
+                {scanFailedRetryable && errorMsg && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={scanning}
+                    onClick={() => void handleScanNow()}
+                  >
+                    重试扫链
                   </button>
                 )}
                 {showNetworkAction && (

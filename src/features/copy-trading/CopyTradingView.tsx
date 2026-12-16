@@ -21,6 +21,7 @@ import type {
   WatchTier,
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
+import { ErrorBoundary } from '../../design-system/ErrorBoundary';
 import { HelpTip } from '../../design-system/HelpTip';
 import {
   canTriggerGlobalSearchFromTarget,
@@ -49,6 +50,19 @@ import {
 } from './traderDisplay';
 import { getLobbySectionTitle, sortLobbyCards } from './lobbySort';
 
+export interface CopyActionRetryPayload {
+  kind: 'upsert' | 'remove';
+  portfolioId: string;
+  record?: WatchedTraderRecord;
+}
+
+export interface CopyPersistedActionError {
+  id: number;
+  tab: 'all' | 'watched';
+  message: string;
+  retry?: CopyActionRetryPayload;
+}
+
 interface CopyTradingProps {
   bridge: BcmBridge;
   watched: WatchedTraderRecord[];
@@ -67,6 +81,13 @@ interface CopyTradingProps {
   onOpenNotifySettings?: () => void;
   popupEnabled?: boolean;
   onEnablePopup?: () => void | Promise<void>;
+  persistedActionError?: CopyPersistedActionError | null;
+  onWatchMutationStart?: () => number;
+  onWatchMutationSuccess?: (ticket: number | null, list: WatchedTraderRecord[]) => void;
+  onPersistActionError?: (
+    ticket: number | null,
+    err: Omit<CopyPersistedActionError, 'id'> | null,
+  ) => void;
 }
 
 function LeadDetailLoadingSkeleton({
@@ -256,10 +277,29 @@ export const CopyTradingView = memo(function CopyTradingView({
   onOpenNotifySettings,
   popupEnabled,
   onEnablePopup,
+  persistedActionError = null,
+  onWatchMutationStart,
+  onWatchMutationSuccess,
+  onPersistActionError,
 }: CopyTradingProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
-  const [lobbyTab, setLobbyTab] = useState<'all' | 'watched'>('all');
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const onWatchMutationStartRef = useRef(onWatchMutationStart);
+  onWatchMutationStartRef.current = onWatchMutationStart;
+  const onWatchMutationSuccessRef = useRef(onWatchMutationSuccess);
+  onWatchMutationSuccessRef.current = onWatchMutationSuccess;
+  const onPersistActionErrorRef = useRef(onPersistActionError);
+  onPersistActionErrorRef.current = onPersistActionError;
+  const [lobbyTab, setLobbyTab] = useState<'all' | 'watched'>(
+    () => persistedActionError?.tab ?? 'all',
+  );
   const [timeRange, setTimeRange] = useState('30D');
   const [dataType, setDataType] = useState('PNL');
   const [hideFull, setHideFull] = useState(false);
@@ -314,6 +354,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   const restoreWatchedTabUnwatchFocusPidRef = useRef<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailBoundaryResetSeq, setDetailBoundaryResetSeq] = useState(0);
   const [detailFocusSeq, setDetailFocusSeq] = useState(0);
   const [detailRange, setDetailRange] = useState('30D');
   const [failedDetailRange, setFailedDetailRange] = useState<string | null>(null);
@@ -325,7 +366,38 @@ export const CopyTradingView = memo(function CopyTradingView({
   const pendingCardWatchRef = useRef<Set<string>>(new Set());
   const pendingRemoveRef = useRef<Set<string>>(new Set());
   const pendingUpdateRef = useRef<Set<string>>(new Set());
-  const [watchedActionError, setWatchedActionError] = useState<string | null>(null);
+  const [lobbyMutationError, setLobbyMutationError] = useState<{
+    message: string;
+    retry?: CopyActionRetryPayload;
+  } | null>(() =>
+    persistedActionError?.tab === 'all'
+      ? { message: persistedActionError.message, retry: persistedActionError.retry }
+      : null,
+  );
+  const [watchedActionError, setWatchedActionError] = useState<string | null>(() =>
+    persistedActionError?.tab === 'watched' ? persistedActionError.message : null,
+  );
+  const [watchedActionRetry, setWatchedActionRetry] = useState<CopyActionRetryPayload | null>(() =>
+    persistedActionError?.tab === 'watched' ? (persistedActionError.retry ?? null) : null,
+  );
+  const [retryingAction, setRetryingAction] = useState(false);
+  const retryingActionRef = useRef(false);
+  const lastAppliedPersistedErrorIdRef = useRef<number | null>(persistedActionError?.id ?? null);
+  useEffect(() => {
+    if (!persistedActionError) return;
+    if (lastAppliedPersistedErrorIdRef.current === persistedActionError.id) return;
+    lastAppliedPersistedErrorIdRef.current = persistedActionError.id;
+    setLobbyTab(persistedActionError.tab);
+    if (persistedActionError.tab === 'all') {
+      setLobbyMutationError({
+        message: persistedActionError.message,
+        retry: persistedActionError.retry,
+      });
+    } else {
+      setWatchedActionError(persistedActionError.message);
+      setWatchedActionRetry(persistedActionError.retry ?? null);
+    }
+  }, [persistedActionError]);
   const lobbyContainerRef = useRef<HTMLDivElement | null>(null);
   const cardDetailBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const cardRootRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -923,6 +995,43 @@ export const CopyTradingView = memo(function CopyTradingView({
   const hasMoreLobby =
     hasLiveLobbyResult && !lobbyState.noMorePages && lobbyState.total > lobbyState.items.length;
 
+  const isPidMutating = (pid: string) =>
+    pendingCardWatchRef.current.has(pid) ||
+    pendingUpdateRef.current.has(pid) ||
+    pendingRemoveRef.current.has(pid);
+
+  const commitWatchedMutationSuccess = (
+    ticket: number | null,
+    mutSeq: number,
+    nextList: WatchedTraderRecord[],
+  ) => {
+    if (mutSeq !== watchMutationSeqRef.current) return;
+    if (onWatchMutationSuccessRef.current) {
+      onWatchMutationSuccessRef.current(ticket, nextList);
+      return;
+    }
+    onPersistActionErrorRef.current?.(ticket, null);
+    onRefreshWatched(nextList);
+  };
+
+  const reportWatchMutationError = (
+    tab: 'all' | 'watched',
+    ticket: number | null,
+    msg: string,
+    retry: CopyActionRetryPayload,
+  ) => {
+    if (mountedRef.current) {
+      if (tab === 'all') {
+        setLobbyMutationError({ message: msg, retry });
+      } else {
+        setWatchedActionError(msg);
+        setWatchedActionRetry(retry);
+      }
+    } else {
+      onPersistActionErrorRef.current?.(ticket, { tab, message: msg, retry });
+    }
+  };
+
   if (selectedId) {
     const activeSnap = cachedSnapshots[selectedId];
     const watchedRec = watched.find((w) => w.portfolio_id === selectedId);
@@ -984,37 +1093,48 @@ export const CopyTradingView = memo(function CopyTradingView({
             </span>
           </div>
         )}
-        <Suspense
-          fallback={
-            <div
-              ref={(el) => {
-                if (el && detailFocusSeq > 0) {
-                  el.focus({ preventScroll: true });
-                }
-              }}
-              tabIndex={-1}
-              className="ct-container"
-              style={{ color: 'var(--color-SecondaryText)', fontSize: 13, outline: 'none' }}
-            >
-              正在加载带单员详情面板...
-            </div>
-          }
+        <ErrorBoundary
+          scope="page"
+          pageLabel="带单员详情面板"
+          resetKey={`${selectedId}:${detailBoundaryResetSeq}`}
+          cacheKeys={[]}
+          onReset={() => setDetailBoundaryResetSeq((n) => n + 1)}
+          onBackHome={handleBackToLobby}
+          backLabel="返回带单列表"
         >
-          <LazyLeadTraderDetailView
-            snapshot={activeSnap}
-            timeRange={detailRange}
-            loadingTimeRange={loadingDetail && Boolean(activeSnap.time_range && activeSnap.time_range !== detailRange)}
-            onChangeTimeRange={(nextRange) => {
-              void openTraderDetail(selectedId, nextRange);
-            }}
-            watchedRecord={watchedRec}
-            proxyMode={proxyMode}
-            voicePhoneEnabled={voicePhoneEnabled}
-            onOpenNotifySettings={onOpenNotifySettings}
-            onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
-              const mutSeq = ++watchMutationSeqRef.current;
-              try {
-                const nextList = await bridge.upsertWatchedTrader({
+          <Suspense
+            fallback={
+              <div
+                ref={(el) => {
+                  if (el && detailFocusSeq > 0) {
+                    el.focus({ preventScroll: true });
+                  }
+                }}
+                tabIndex={-1}
+                className="ct-container"
+                style={{ color: 'var(--color-SecondaryText)', fontSize: 13, outline: 'none' }}
+              >
+                正在加载带单员详情面板...
+              </div>
+            }
+          >
+            <LazyLeadTraderDetailView
+              snapshot={activeSnap}
+              timeRange={detailRange}
+              loadingTimeRange={loadingDetail && Boolean(activeSnap.time_range && activeSnap.time_range !== detailRange)}
+              onChangeTimeRange={(nextRange) => {
+                void openTraderDetail(selectedId, nextRange);
+              }}
+              watchedRecord={watchedRec}
+              proxyMode={proxyMode}
+              voicePhoneEnabled={voicePhoneEnabled}
+              onOpenNotifySettings={onOpenNotifySettings}
+              onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
+                const mutSeq = ++watchMutationSeqRef.current;
+                const ticket = onWatchMutationStartRef.current
+                  ? onWatchMutationStartRef.current()
+                  : null;
+                const record: WatchedTraderRecord = {
                   portfolio_id: activeSnap.portfolio_id,
                   nickname: activeSnap.nickname,
                   avatar_url: activeSnap.avatar_url,
@@ -1022,63 +1142,126 @@ export const CopyTradingView = memo(function CopyTradingView({
                   alerts_enabled: true,
                   phone_call_enabled: phoneEnabled,
                   added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
-                });
-                if (mutSeq === watchMutationSeqRef.current) {
-                  onRefreshWatched(nextList);
+                };
+                try {
+                  const nextList = await bridge.upsertWatchedTrader(record);
+                  commitWatchedMutationSuccess(ticket, mutSeq, nextList);
+                } catch (err) {
+                  const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+                  const retry: CopyActionRetryPayload = {
+                    kind: 'upsert',
+                    portfolioId: activeSnap.portfolio_id,
+                    record,
+                  };
+                  if (!mountedRef.current) {
+                    onPersistActionErrorRef.current?.(ticket, {
+                      tab: lobbyTabRef.current,
+                      message: msg,
+                      retry,
+                    });
+                  } else if (selectedIdRef.current !== activeSnap.portfolio_id) {
+                    reportWatchMutationError(lobbyTabRef.current, ticket, msg, retry);
+                  }
+                  throw new Error(msg);
                 }
-              } catch (err) {
-                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
-              }
-            }}
-            onRemoveWatch={async () => {
-              const mutSeq = ++watchMutationSeqRef.current;
-              try {
-                const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
-                if (mutSeq === watchMutationSeqRef.current) {
-                  onRefreshWatched(nextList);
+              }}
+              onRemoveWatch={async () => {
+                const mutSeq = ++watchMutationSeqRef.current;
+                const ticket = onWatchMutationStartRef.current
+                  ? onWatchMutationStartRef.current()
+                  : null;
+                try {
+                  const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
+                  commitWatchedMutationSuccess(ticket, mutSeq, nextList);
+                } catch (err) {
+                  const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+                  const retry: CopyActionRetryPayload = {
+                    kind: 'remove',
+                    portfolioId: activeSnap.portfolio_id,
+                  };
+                  if (!mountedRef.current) {
+                    onPersistActionErrorRef.current?.(ticket, {
+                      tab: lobbyTabRef.current,
+                      message: msg,
+                      retry,
+                    });
+                  } else if (selectedIdRef.current !== activeSnap.portfolio_id) {
+                    reportWatchMutationError(lobbyTabRef.current, ticket, msg, retry);
+                  }
+                  throw new Error(msg);
                 }
-              } catch (err) {
-                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
-              }
-            }}
-            onBack={handleBackToLobby}
-            onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
-            focusBackSeq={detailFocusSeq}
-          />
-        </Suspense>
+              }}
+              onBack={handleBackToLobby}
+              onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
+              focusBackSeq={detailFocusSeq}
+            />
+          </Suspense>
+        </ErrorBoundary>
       </>
     );
   }
 
+  const handleRetryWatchedMutation = async (retry: CopyActionRetryPayload) => {
+    if (retryingActionRef.current || isPidMutating(retry.portfolioId)) {
+      return;
+    }
+    retryingActionRef.current = true;
+    setRetryingAction(true);
+    const ticket = onWatchMutationStartRef.current ? onWatchMutationStartRef.current() : null;
+    const mutSeq = ++watchMutationSeqRef.current;
+    const activeTab = lobbyTabRef.current;
+    try {
+      const nextList =
+        retry.kind === 'upsert' && retry.record
+          ? await bridge.upsertWatchedTrader(retry.record)
+          : await bridge.removeWatchedTrader(retry.portfolioId);
+      commitWatchedMutationSuccess(ticket, mutSeq, nextList);
+      if (mountedRef.current) {
+        setLobbyMutationError(null);
+        setWatchedActionError(null);
+        setWatchedActionRetry(null);
+      }
+    } catch (err) {
+      const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      reportWatchMutationError(activeTab, ticket, msg, retry);
+    } finally {
+      retryingActionRef.current = false;
+      if (mountedRef.current) {
+        setRetryingAction(false);
+      }
+    }
+  };
+
   const handleConfirmUnwatch = async (portfolioId: string) => {
-    if (
-      pendingCardWatchRef.current.has(portfolioId) ||
-      pendingUpdateRef.current.has(portfolioId) ||
-      pendingRemoveRef.current.has(portfolioId)
-    ) {
+    if (isPidMutating(portfolioId)) {
       return;
     }
     pendingCardWatchRef.current.add(portfolioId);
     setPendingCardWatchPids((prev) => ({ ...prev, [portfolioId]: true }));
     setLobbyError(null);
+    setLobbyMutationError(null);
     const mutSeq = ++watchMutationSeqRef.current;
+    const ticket = onWatchMutationStartRef.current ? onWatchMutationStartRef.current() : null;
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
-      if (mutSeq === watchMutationSeqRef.current) {
-        onRefreshWatched(nextList);
+      commitWatchedMutationSuccess(ticket, mutSeq, nextList);
+      if (mountedRef.current) {
+        restoreUnwatchFocusPidRef.current = portfolioId;
+        setConfirmUnwatchPid((prev) => (prev === portfolioId ? null : prev));
+        setWatchFeedback((prev) => (prev?.card.portfolio_id === portfolioId ? null : prev));
       }
-      restoreUnwatchFocusPidRef.current = portfolioId;
-      setConfirmUnwatchPid((prev) => (prev === portfolioId ? null : prev));
-      setWatchFeedback((prev) => (prev?.card.portfolio_id === portfolioId ? null : prev));
     } catch (err) {
-      setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      reportWatchMutationError('all', ticket, msg, { kind: 'remove', portfolioId });
     } finally {
       pendingCardWatchRef.current.delete(portfolioId);
-      setPendingCardWatchPids((prev) => {
-        const next = { ...prev };
-        delete next[portfolioId];
-        return next;
-      });
+      if (mountedRef.current) {
+        setPendingCardWatchPids((prev) => {
+          const next = { ...prev };
+          delete next[portfolioId];
+          return next;
+        });
+      }
     }
   };
 
@@ -1091,47 +1274,53 @@ export const CopyTradingView = memo(function CopyTradingView({
       setConfirmUnwatchPid(card.portfolio_id);
       return;
     }
-    if (
-      pendingCardWatchRef.current.has(card.portfolio_id) ||
-      pendingUpdateRef.current.has(card.portfolio_id) ||
-      pendingRemoveRef.current.has(card.portfolio_id)
-    ) {
+    if (isPidMutating(card.portfolio_id)) {
       return;
     }
     pendingCardWatchRef.current.add(card.portfolio_id);
     setPendingCardWatchPids((prev) => ({ ...prev, [card.portfolio_id]: true }));
     setLobbyError(null);
+    setLobbyMutationError(null);
     const existing = watched.find((w) => w.portfolio_id === card.portfolio_id);
     const tier: WatchTier = overrideTier ?? 'StandardSilent';
     const nextPhoneEnabled =
       overrideTier === 'VipSubSecond'
         ? true
         : (existing?.phone_call_enabled ?? false);
+    const record: WatchedTraderRecord = {
+      portfolio_id: card.portfolio_id,
+      nickname: card.nickname,
+      avatar_url: card.avatar_url,
+      tier,
+      alerts_enabled: existing?.alerts_enabled ?? true,
+      phone_call_enabled: nextPhoneEnabled,
+      added_at_ms: existing?.added_at_ms ?? Date.now(),
+    };
     const mutSeq = ++watchMutationSeqRef.current;
+    const ticket = onWatchMutationStartRef.current ? onWatchMutationStartRef.current() : null;
     try {
-      const nextList = await bridge.upsertWatchedTrader({
-        portfolio_id: card.portfolio_id,
-        nickname: card.nickname,
-        avatar_url: card.avatar_url,
-        tier,
-        alerts_enabled: existing?.alerts_enabled ?? true,
-        phone_call_enabled: nextPhoneEnabled,
-        added_at_ms: existing?.added_at_ms ?? Date.now(),
-      });
-      if (mutSeq === watchMutationSeqRef.current) {
-        onRefreshWatched(nextList);
+      const nextList = await bridge.upsertWatchedTrader(record);
+      commitWatchedMutationSuccess(ticket, mutSeq, nextList);
+      if (mountedRef.current) {
+        setConfirmUnwatchPid(null);
+        setWatchFeedback({ card, tier });
       }
-      setConfirmUnwatchPid(null);
-      setWatchFeedback({ card, tier });
     } catch (err) {
-      setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      reportWatchMutationError('all', ticket, msg, {
+        kind: 'upsert',
+        portfolioId: card.portfolio_id,
+        record,
+      });
     } finally {
       pendingCardWatchRef.current.delete(card.portfolio_id);
-      setPendingCardWatchPids((prev) => {
-        const next = { ...prev };
-        delete next[card.portfolio_id];
-        return next;
-      });
+      if (mountedRef.current) {
+        setPendingCardWatchPids((prev) => {
+          const next = { ...prev };
+          delete next[card.portfolio_id];
+          return next;
+        });
+      }
     }
   };
 
@@ -1140,67 +1329,71 @@ export const CopyTradingView = memo(function CopyTradingView({
     patch: Partial<Pick<WatchedTraderRecord, 'tier' | 'phone_call_enabled'>>,
   ) => {
     const pid = record.portfolio_id;
-    if (
-      pendingUpdateRef.current.has(pid) ||
-      pendingRemoveRef.current.has(pid) ||
-      pendingCardWatchRef.current.has(pid)
-    ) {
+    if (isPidMutating(pid)) {
       return;
     }
     pendingUpdateRef.current.add(pid);
     setUpdatingWatchedPids((prev) => ({ ...prev, [pid]: true }));
     setWatchedActionError(null);
+    setWatchedActionRetry(null);
+    const nextRecord: WatchedTraderRecord = { ...record, ...patch };
     const mutSeq = ++watchMutationSeqRef.current;
+    const ticket = onWatchMutationStartRef.current ? onWatchMutationStartRef.current() : null;
     try {
-      const nextList = await bridge.upsertWatchedTrader({
-        ...record,
-        ...patch,
-      });
-      if (mutSeq === watchMutationSeqRef.current && !pendingRemoveRef.current.has(pid)) {
-        onRefreshWatched(nextList);
+      const nextList = await bridge.upsertWatchedTrader(nextRecord);
+      if (!pendingRemoveRef.current.has(pid)) {
+        commitWatchedMutationSuccess(ticket, mutSeq, nextList);
       }
     } catch (err) {
-      setWatchedActionError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      reportWatchMutationError('watched', ticket, msg, {
+        kind: 'upsert',
+        portfolioId: pid,
+        record: nextRecord,
+      });
     } finally {
       pendingUpdateRef.current.delete(pid);
-      setUpdatingWatchedPids((prev) => {
-        const next = { ...prev };
-        delete next[pid];
-        return next;
-      });
+      if (mountedRef.current) {
+        setUpdatingWatchedPids((prev) => {
+          const next = { ...prev };
+          delete next[pid];
+          return next;
+        });
+      }
     }
   };
 
   const handleQuickUnwatch = async (portfolioId: string) => {
-    if (
-      pendingRemoveRef.current.has(portfolioId) ||
-      pendingUpdateRef.current.has(portfolioId) ||
-      pendingCardWatchRef.current.has(portfolioId)
-    ) {
+    if (isPidMutating(portfolioId)) {
       return;
     }
     const removeIdx = watched.findIndex((w) => w.portfolio_id === portfolioId);
     pendingRemoveRef.current.add(portfolioId);
     setRemovingPids((prev) => ({ ...prev, [portfolioId]: true }));
     setWatchedActionError(null);
+    setWatchedActionRetry(null);
     pendingQuickUnwatchIdxRef.current = removeIdx >= 0 ? removeIdx : 0;
     const mutSeq = ++watchMutationSeqRef.current;
+    const ticket = onWatchMutationStartRef.current ? onWatchMutationStartRef.current() : null;
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
-      if (mutSeq === watchMutationSeqRef.current) {
-        onRefreshWatched(nextList);
+      commitWatchedMutationSuccess(ticket, mutSeq, nextList);
+      if (mountedRef.current) {
+        setConfirmWatchedTabUnwatchPid((prev) => (prev === portfolioId ? null : prev));
       }
-      setConfirmWatchedTabUnwatchPid((prev) => (prev === portfolioId ? null : prev));
     } catch (err) {
       pendingQuickUnwatchIdxRef.current = null;
-      setWatchedActionError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      const msg = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      reportWatchMutationError('watched', ticket, msg, { kind: 'remove', portfolioId });
     } finally {
       pendingRemoveRef.current.delete(portfolioId);
-      setRemovingPids((prev) => {
-        const next = { ...prev };
-        delete next[portfolioId];
-        return next;
-      });
+      if (mountedRef.current) {
+        setRemovingPids((prev) => {
+          const next = { ...prev };
+          delete next[portfolioId];
+          return next;
+        });
+      }
     }
   };
 
@@ -1514,6 +1707,9 @@ export const CopyTradingView = memo(function CopyTradingView({
           className={`bn-line-tab ${lobbyTab === 'all' ? 'active' : ''}`}
           onClick={() => {
             setWatchedActionError(null);
+            setWatchedActionRetry(null);
+            setLobbyMutationError(null);
+            onPersistActionErrorRef.current?.(null, null);
             setLobbyTab('all');
           }}
         >
@@ -1527,6 +1723,9 @@ export const CopyTradingView = memo(function CopyTradingView({
           className={`bn-line-tab num ${lobbyTab === 'watched' ? 'active' : ''}`}
           onClick={() => {
             setWatchedActionError(null);
+            setWatchedActionRetry(null);
+            setLobbyMutationError(null);
+            onPersistActionErrorRef.current?.(null, null);
             restoreUnwatchFocusPidRef.current = null;
             setConfirmUnwatchPid(null);
             setLobbyTab('watched');
@@ -1746,6 +1945,55 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
           )}
 
+          {lobbyMutationError && (
+            <div
+              className="ct-empty-msg ct-error-banner"
+              role="alert"
+              style={{
+                color: 'var(--color-Sell)',
+                marginBottom: 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>监控操作失败：{lobbyMutationError.message}</span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                {lobbyMutationError.retry && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={retryingAction}
+                    onClick={() => void handleRetryWatchedMutation(lobbyMutationError.retry!)}
+                  >
+                    {retryingAction ? '重试中...' : '重试操作'}
+                  </button>
+                )}
+                {onOpenNetworkSettings && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={onOpenNetworkSettings}
+                  >
+                    打开免梯网络
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => {
+                    setLobbyMutationError(null);
+                    onPersistActionErrorRef.current?.(null, null);
+                  }}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          )}
+
           {lobbyError && (
             <div
               className="ct-empty-msg ct-error-banner"
@@ -1912,9 +2160,46 @@ export const CopyTradingView = memo(function CopyTradingView({
                 border: '1px solid var(--color-Sell)',
                 color: 'var(--color-Sell)',
                 fontSize: 12,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
               }}
             >
-              监控操作失败：{watchedActionError}
+              <span>监控操作失败：{watchedActionError}</span>
+              <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                {watchedActionRetry && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={retryingAction}
+                    onClick={() => void handleRetryWatchedMutation(watchedActionRetry)}
+                  >
+                    {retryingAction ? '重试中...' : '重试操作'}
+                  </button>
+                )}
+                {onOpenNetworkSettings && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={onOpenNetworkSettings}
+                  >
+                    打开免梯网络
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => {
+                    setWatchedActionError(null);
+                    setWatchedActionRetry(null);
+                    onPersistActionErrorRef.current?.(null, null);
+                  }}
+                >
+                  关闭
+                </button>
+              </span>
             </div>
           )}
           {watched.length > 0 && popupEnabled === false && onEnablePopup && (

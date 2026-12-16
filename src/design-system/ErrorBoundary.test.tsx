@@ -59,6 +59,9 @@ describe('ErrorBoundary (#266)', () => {
   it('clears disposable UI cache keys while preserving Academy progress in global scope fallback action (#390)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     window.localStorage.setItem('bcm_futures_copy_sizer_v1', '{"capitalInput":"1000"}');
+    window.localStorage.setItem('bcm.ignored_update_version', '0.5.0');
+    window.localStorage.setItem('bcm.onboarding_dismissed_v1', '1');
+    window.localStorage.setItem('bcm.android_notif_perm_prompted', '1');
     window.localStorage.setItem(
       'bcm_academy_completed_v1',
       JSON.stringify({ version: 1, completedIds: ['lesson-01', 'lesson-02'] }),
@@ -75,8 +78,42 @@ describe('ErrorBoundary (#266)', () => {
     expect(screen.getByText('客户端界面运行异常')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '清理视图缓存并刷新' }));
     expect(window.localStorage.getItem('bcm_futures_copy_sizer_v1')).toBeNull();
+    expect(window.localStorage.getItem('bcm.ignored_update_version')).toBeNull();
+    expect(window.localStorage.getItem('bcm.onboarding_dismissed_v1')).toBeNull();
+    expect(window.localStorage.getItem('bcm.android_notif_perm_prompted')).toBeNull();
     expect(window.localStorage.getItem('bcm_academy_completed_v1')).toContain('lesson-01');
     expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports page-level cache clear & retry with profile-scoped cacheKeys (#638)', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    window.localStorage.setItem(
+      'bcm_academy_completed_v1:profile:dogfood',
+      '{corrupt-academy-cache',
+    );
+    window.localStorage.setItem('bcm_academy_completed_v1', '{"version":1,"completedIds":["lesson-01"]}');
+
+    function PageWrapper() {
+      const [shouldExplode, setShouldExplode] = useState(true);
+      return (
+        <ErrorBoundary
+          scope="page"
+          pageLabel="交易学院"
+          storageProfile="dogfood"
+          cacheKeys={['bcm_academy_completed_v1']}
+          onReset={() => setShouldExplode(false)}
+        >
+          <Bomb explode={shouldExplode} />
+        </ErrorBoundary>
+      );
+    }
+
+    render(<PageWrapper />);
+    expect(screen.getByTestId('page-error-boundary')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '清理视图缓存并重试' }));
+    expect(window.localStorage.getItem('bcm_academy_completed_v1:profile:dogfood')).toBeNull();
+    expect(window.localStorage.getItem('bcm_academy_completed_v1')).toContain('lesson-01');
+    expect(screen.getByText('正常内容')).toBeInTheDocument();
   });
 
   it('redacts local filesystem paths and proxy credentials in displayed errorMessage (#411)', () => {

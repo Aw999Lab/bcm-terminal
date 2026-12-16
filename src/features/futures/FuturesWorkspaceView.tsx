@@ -20,6 +20,7 @@ import type {
   TraderPosition,
   WatchedTraderRecord,
 } from '../../bridge/types';
+import { ErrorBoundary } from '../../design-system/ErrorBoundary';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
 import { lazyWithRetry } from '../../design-system/lazyWithRetry';
 import { canvasFont } from '../../design-system/fonts';
@@ -2287,6 +2288,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
   onNavigateCopy,
   onOpenDrawer,
 }: FuturesBottomPanelProps) {
+  const [personalCompareResetSeq, setPersonalCompareResetSeq] = useState(0);
   return (
     <div ref={bottomPanelRef} className="f-panel f-bottom-panel" style={{ minHeight: 150 }}>
       <div
@@ -2594,27 +2596,37 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
       )}
 
       {bottomTab === 'personal_compare' && (
-        <Suspense
-          fallback={
-            <div style={{ padding: 12, color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-              正在加载个人仓位对照面板...
-            </div>
-          }
+        <ErrorBoundary
+          scope="page"
+          pageLabel="个人仓位对照面板"
+          resetKey={`${bottomTab}:${personalCompareResetSeq}`}
+          cacheKeys={[]}
+          onReset={() => setPersonalCompareResetSeq((n) => n + 1)}
+          onBackHome={() => onChangeBottomTab('watched_positions')}
+          backLabel="返回持仓对照"
         >
-          <LazyPersonalComparePanel
-            personalReadonlyApiEnabled={personalReadonlyApiEnabled}
-            comparisonReport={comparisonReport}
-            compareError={compareError}
-            comparingPersonal={comparingPersonal}
-            hasTargetComparePid={hasTargetComparePid}
-            activeBenchNickname={activeBenchNickname}
-            copyRatio={copyRatio}
-            onRunPersonalComparison={onRunPersonalComparison}
-            onChangeSymbol={onChangeSymbol}
-            onOpenDrawer={onOpenDrawer}
-            onNavigateCopy={onNavigateCopy}
-          />
-        </Suspense>
+          <Suspense
+            fallback={
+              <div style={{ padding: 12, color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                正在加载个人仓位对照面板...
+              </div>
+            }
+          >
+            <LazyPersonalComparePanel
+              personalReadonlyApiEnabled={personalReadonlyApiEnabled}
+              comparisonReport={comparisonReport}
+              compareError={compareError}
+              comparingPersonal={comparingPersonal}
+              hasTargetComparePid={hasTargetComparePid}
+              activeBenchNickname={activeBenchNickname}
+              copyRatio={copyRatio}
+              onRunPersonalComparison={onRunPersonalComparison}
+              onChangeSymbol={onChangeSymbol}
+              onOpenDrawer={onOpenDrawer}
+              onNavigateCopy={onNavigateCopy}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );
