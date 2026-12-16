@@ -160,7 +160,6 @@ describe('Issues #515 & #518 Resilience Regression', () => {
         foregroundServiceActive: true,
         ignoringBatteryOptimizations: true,
         sdkInt: 35,
-        lastStopReason: null,
       }),
       onMobileMonitoringStatus: vi.fn().mockImplementation(async (cb) => {
         emitMobileStatus = cb;
@@ -213,7 +212,6 @@ describe('Issues #515 & #518 Resilience Regression', () => {
       foregroundServiceActive: false,
       ignoringBatteryOptimizations: false,
       sdkInt: 34,
-      lastStopReason: null,
     });
     const bridge: BcmBridge = {
       ...defaultBridge,
@@ -223,7 +221,6 @@ describe('Issues #515 & #518 Resilience Regression', () => {
         foregroundServiceActive: false,
         ignoringBatteryOptimizations: false,
         sdkInt: 34,
-        lastStopReason: null,
       }),
       requestMobileNotificationPermission,
       onAndroidNotificationStatus: vi.fn().mockImplementation(async (cb) => {

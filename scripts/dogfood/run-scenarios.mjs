@@ -366,23 +366,21 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
   const consoleErrors = [];
   const pageErrors = [];
   const requestFailures = [];
-  let browser;
-  let report;
-
-  try {
-    const conn = await connectFn(args.port, 15000);
-    browser = conn.browser;
-    const page = conn.page;
-
-    page.on('console', (msg) => {
+  const attachedPages = new WeakSet();
+  const attachPageListeners = (targetPage) => {
+    if (!targetPage || typeof targetPage.on !== 'function' || attachedPages.has(targetPage)) {
+      return;
+    }
+    attachedPages.add(targetPage);
+    targetPage.on('console', (msg) => {
       if (msg.type() === 'error') {
         consoleErrors.push({ at: new Date().toISOString(), text: msg.text() });
       }
     });
-    page.on('pageerror', (err) => {
+    targetPage.on('pageerror', (err) => {
       pageErrors.push({ at: new Date().toISOString(), text: String(err) });
     });
-    page.on('requestfailed', (req) => {
+    targetPage.on('requestfailed', (req) => {
       const failureText = req.failure()?.errorText || 'unknown';
       if (/net::ERR_ABORTED/i.test(failureText)) return;
       requestFailures.push({
@@ -393,6 +391,29 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         failureText,
       });
     });
+  };
+  let browser;
+  let report;
+
+  try {
+    const conn = await connectFn(args.port, 15000, { onPageAttached: attachPageListeners });
+    browser = conn.browser;
+    const page = conn.page;
+    attachPageListeners(page);
+
+    if (!deps.skipColdStartReload && typeof page?.reload === 'function') {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 });
+      if (typeof page.waitForFunction === 'function') {
+        await page.waitForFunction(
+          () => {
+            const root = document.getElementById('root');
+            return Boolean(root && root.innerText && root.innerText.trim().length > 0);
+          },
+          null,
+          { timeout: 10000 },
+        );
+      }
+    }
 
     report = await executeFn({
       browser,

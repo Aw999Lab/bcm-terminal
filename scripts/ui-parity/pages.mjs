@@ -60,6 +60,16 @@ export const PAGES = [
       mobile: 'AI 策略',
     },
   },
+  {
+    id: 'strategy-meme',
+    label: 'AI 策略 · 链上 P 小将',
+    officialUrl: 'https://www.binance.com/zh-CN/trading-bots',
+    oursTabs: {
+      desktop: 'AI 策略',
+      mobile: 'AI 策略',
+    },
+    oursSubTab: '链上 P 小将 · 枯坐抓金狗',
+  },
 ];
 
 export const BRAND_TOKENS = [

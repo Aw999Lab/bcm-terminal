@@ -4,7 +4,10 @@ import { run as runAiStrategyScenario } from './scenarios/07-ai-strategy.mjs';
 function createFakePage({
   overflowPx = 0,
   alertText = '',
-  rowCount = 5,
+  rowCount = 6,
+  hasSnipe = true,
+  hasBlockedRug = true,
+  blockedDisabled = true,
 } = {}) {
   let subTab = 'quant';
   const compareBtn = {
@@ -24,14 +27,17 @@ function createFakePage({
     }),
   };
   const makeBtn = (opts = {}) => ({
-    waitFor: vi.fn(async () => {}),
-    isVisible: vi.fn(async () => true),
+    waitFor: vi.fn(async () => {
+      if (opts.visible === false) throw new Error('button not visible');
+    }),
+    isVisible: vi.fn(async () => opts.visible !== false),
     isDisabled: vi.fn(async () => Boolean(opts.disabled)),
     click: vi.fn(async () => {}),
     first() { return this; },
   });
 
   return {
+    setViewportSize: vi.fn(async () => {}),
     getByLabel: vi.fn(() => ({
       waitFor: vi.fn(async () => {}),
       isVisible: vi.fn(async () => true),
@@ -60,7 +66,11 @@ function createFakePage({
         }
         return quantBtn;
       }
-      if (name === '高危禁止冲') return makeBtn({ disabled: true });
+      if (name === '模拟冲狗') return makeBtn({ visible: hasSnipe });
+      if (name === '高危禁止冲') return makeBtn({ visible: hasBlockedRug, disabled: blockedDisabled });
+      if (name instanceof RegExp && name.test('模拟冲狗')) {
+        return makeBtn({ visible: hasSnipe || hasBlockedRug });
+      }
       return makeBtn();
     }),
     getByText: vi.fn(() => ({
@@ -121,7 +131,7 @@ function createFakePage({
         expect(result).toBe(false);
 
         mockContainer = makeContainer(8, rowCount, Boolean(alertText));
-        expect(predicate()).toBe(Boolean(rowCount >= 4 || alertText));
+        expect(predicate()).toBe(Boolean(rowCount >= 6 || alertText));
       } finally {
         globalThis.document = prevDoc;
       }
@@ -130,18 +140,44 @@ function createFakePage({
 }
 
 describe('07-ai-strategy dogfood scenario', () => {
-  it('verifies AI Strategy backtest comparison, RiskGuard view, and Meme sub-tab switch', async () => {
-    const page = createFakePage({ rowCount: 5 });
+  it('verifies AI Strategy 6-preset backtest comparison, RiskGuard view, MemeRadarTab, and mobile 390x844 parity', async () => {
+    const page = createFakePage({ rowCount: 6 });
     const ctx = { screenshot: vi.fn(async () => '07-ai-strategy.png') };
     const result = await runAiStrategyScenario(page, ctx);
-    expect(result.backtestRows).toBe(5);
+    expect(result.backtestRows).toBe(6);
     expect(result.overflowPx).toBe(0);
     expect(result.memeVerified).toBe(true);
+    expect(result.snipeExercised).toBe(true);
+    expect(ctx.screenshot).toHaveBeenCalledWith('07-meme-radar');
     expect(ctx.screenshot).toHaveBeenCalledWith('07-ai-strategy');
+    expect(page.setViewportSize).toHaveBeenNthCalledWith(1, { width: 390, height: 844 });
+    expect(page.setViewportSize).toHaveBeenNthCalledWith(2, { width: 1440, height: 900 });
+  });
+
+  it('fails when fewer than 6 strategy backtest rows are rendered (#614)', async () => {
+    const page = createFakePage({ rowCount: 5 });
+    await expect(
+      runAiStrategyScenario(page, { screenshot: vi.fn() }),
+    ).rejects.toThrow(/expected 6 backtest strategy rows/);
+  });
+
+  it('tolerates live scan returning only safe candidates or only disabled honeypot candidates (#614)', async () => {
+    const safeOnlyPage = createFakePage({ rowCount: 6, hasSnipe: true, hasBlockedRug: false });
+    const resSafe = await runAiStrategyScenario(safeOnlyPage, { screenshot: vi.fn() });
+    expect(resSafe.snipeExercised).toBe(true);
+
+    const rugOnlyPage = createFakePage({ rowCount: 6, hasSnipe: false, hasBlockedRug: true, blockedDisabled: true });
+    const resRug = await runAiStrategyScenario(rugOnlyPage, { screenshot: vi.fn() });
+    expect(resRug.snipeExercised).toBe(false);
+
+    const enabledRugPage = createFakePage({ rowCount: 6, hasSnipe: false, hasBlockedRug: true, blockedDisabled: false });
+    await expect(
+      runAiStrategyScenario(enabledRugPage, { screenshot: vi.fn() }),
+    ).rejects.toThrow(/must remain disabled/);
   });
 
   it('fails when MemeRadar sub-tab button is missing instead of silently skipping (#376)', async () => {
-    const page = createFakePage({ rowCount: 5 });
+    const page = createFakePage({ rowCount: 6 });
     const origGetByRole = page.getByRole;
     page.getByRole = vi.fn((role, opts) => {
       if (opts?.name instanceof RegExp && opts.name.test('链上 P 小将')) {
@@ -171,7 +207,7 @@ describe('07-ai-strategy dogfood scenario', () => {
   });
 
   it('surfaces restore-save banner timeout instead of silently swallowing it when main test succeeded (#591)', async () => {
-    const page = createFakePage({ rowCount: 5 });
+    const page = createFakePage({ rowCount: 6 });
     let savedBannerCount = 0;
     const origGetByText = page.getByText;
     page.getByText = vi.fn((text, opts) => {

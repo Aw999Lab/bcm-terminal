@@ -1,8 +1,10 @@
 import { chromium } from 'playwright-core';
 
-export async function connectMainPage(port = 9333, timeoutMs = 15000) {
+export async function connectMainPage(port = 9333, timeoutMs = 15000, options = {}) {
   const endpoint = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + timeoutMs;
+  const onPageAttached =
+    typeof options === 'function' ? options : options?.onPageAttached;
   let lastErr = null;
 
   while (Date.now() < deadline) {
@@ -16,6 +18,9 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000) {
         }) || pages.find((p) => !p.url().includes('#alert-overlay'));
 
       if (mainPage) {
+        if (typeof onPageAttached === 'function') {
+          onPageAttached(mainPage);
+        }
         await mainPage.bringToFront().catch(() => { /* best-effort window focus during CDP attach */ });
         await mainPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => { /* best-effort load wait during CDP attach */ });
         const hasRoot = await mainPage
@@ -41,6 +46,7 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000) {
 }
 
 export const DEFAULT_DESKTOP_VIEWPORT = { width: 1440, height: 900 };
+export const MOBILE_VIEWPORT = { width: 390, height: 844, mobile: true };
 
 // Keep CDP sessions alive per page because detaching a CDPSession reverts
 // session-scoped Emulation.setDeviceMetricsOverride in Chromium/WebView2.
@@ -82,7 +88,10 @@ async function getOrCreateViewportCdpSession(page) {
   return cdp;
 }
 
-async function restoreDesktopViewport(page) {
+export async function setScenarioViewport(
+  page,
+  { width, height, mobile = false } = DEFAULT_DESKTOP_VIEWPORT,
+) {
   let cdp = null;
   let applied = false;
   let lastErr = null;
@@ -91,10 +100,10 @@ async function restoreDesktopViewport(page) {
     if (cdp) {
       await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => { /* ignore if no active override */ });
       await cdp.send('Emulation.setDeviceMetricsOverride', {
-        width: DEFAULT_DESKTOP_VIEWPORT.width,
-        height: DEFAULT_DESKTOP_VIEWPORT.height,
+        width,
+        height,
         deviceScaleFactor: 1,
-        mobile: false,
+        mobile: Boolean(mobile),
       });
       applied = true;
     }
@@ -108,12 +117,21 @@ async function restoreDesktopViewport(page) {
 
   if (!applied && typeof page.setViewportSize === 'function') {
     try {
-      await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT);
+      await page.setViewportSize({ width, height });
       applied = true;
     } catch (err) {
       lastErr = err;
     }
   }
+
+  return { applied, lastErr };
+}
+
+async function restoreDesktopViewport(page) {
+  const { applied, lastErr } = await setScenarioViewport(page, {
+    ...DEFAULT_DESKTOP_VIEWPORT,
+    mobile: false,
+  });
 
   if (!applied && lastErr !== null) {
     throw new Error(

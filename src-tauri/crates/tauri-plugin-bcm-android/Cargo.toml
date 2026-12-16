@@ -6,10 +6,14 @@ license.workspace = true
 links = "tauri-plugin-bcm-android"
 build = "build.rs"
 
+[features]
+ts-export = ["dep:ts-rs"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.2", default-features = false }
+ts-rs = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [build-dependencies]

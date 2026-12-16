@@ -22,13 +22,14 @@ import { BRAND_TOKENS, LIGHT_BRAND_TOKENS, PAGES, VIEWPORTS } from './pages.mjs'
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export function parseArgs(argv) {
-  const { values } = parseCliArgs(argv);
+  const { values } = parseCliArgs(argv, { flags: ['allow-official-blocked'] });
   const opts = {
     pages: PAGES.map((p) => p.id),
     viewport: 'all',
     theme: 'all',
     outDir: '',
     port: 0,
+    allowOfficialBlocked: Boolean(values['allow-official-blocked']),
   };
   if (typeof values.pages === 'string' && values.pages) {
     opts.pages = values.pages.split(',').map((s) => s.trim()).filter(Boolean);
@@ -411,7 +412,7 @@ async function extractPageProbe(page, tokens) {
   };
 }
 
-export function evaluateProbeChecks(probe) {
+export function evaluateProbeChecks(probe, options = {}) {
   const vw = Math.max(Number(probe?.clientWidth) || 0, Number(probe?.vw) || 0);
   const scrollWidth = Number(probe?.scrollWidth) || 0;
   const overflowPx = Math.max(0, scrollWidth - vw);
@@ -420,13 +421,48 @@ export function evaluateProbeChecks(probe) {
     (c) => c.visible && (c.width <= 0 || c.height <= 0 || c.attrWidth <= 0 || c.attrHeight <= 0),
   );
   const outOfBoundsOverlays = Array.isArray(probe?.outOfBoundsOverlays) ? probe.outOfBoundsOverlays : [];
+  const hasFontProbe = Boolean(
+    probe?.body && (probe.body.fontStatus !== undefined || probe.body.hasBinanceNova !== undefined),
+  );
+  const requireBinanceNova = options.requireBinanceNova ?? hasFontProbe;
+  const binanceNovaLoaded = Boolean(probe?.body?.fontStatus?.loaded ?? probe?.body?.hasBinanceNova);
+  const fontFailed = Boolean(requireBinanceNova && !binanceNovaLoaded);
   return {
-    passed: !hasHorizontalOverflow && zeroSizedCanvases.length === 0 && outOfBoundsOverlays.length === 0,
+    passed:
+      !hasHorizontalOverflow &&
+      zeroSizedCanvases.length === 0 &&
+      outOfBoundsOverlays.length === 0 &&
+      !fontFailed,
     hasHorizontalOverflow,
     overflowPx,
     zeroSizedCanvases,
     outOfBoundsOverlays,
+    requireBinanceNova,
+    binanceNovaLoaded,
+    fontFailed,
   };
+}
+
+export function evaluateRuntimeErrors(consoleErrors = [], pageErrors = []) {
+  const consoleList = Array.isArray(consoleErrors) ? consoleErrors : [];
+  const pageList = Array.isArray(pageErrors) ? pageErrors : [];
+  return {
+    passed: consoleList.length === 0 && pageList.length === 0,
+    consoleErrorCount: consoleList.length,
+    pageErrorCount: pageList.length,
+    consoleErrors: consoleList,
+    pageErrors: pageList,
+  };
+}
+
+export function resolveUiParityExitCode({
+  checksFailedCount = 0,
+  allOfficialBlocked = false,
+  allowOfficialBlocked = false,
+} = {}) {
+  if (checksFailedCount > 0) return 1;
+  if (allOfficialBlocked && !allowOfficialBlocked) return 1;
+  return 0;
 }
 
 export function escapeHtml(value) {
@@ -627,10 +663,22 @@ async function run() {
         let oursChecks = null;
         let oursLightChecks = null;
         let drawerCheck = null;
+        let runtimeCheck = null;
+        const consoleErrors = [];
+        const pageErrors = [];
         const oursLightShotName = `ours-${pg.id}-${vp.name}-light.png`;
         const oursLightShotPath = path.join(opts.outDir, oursLightShotName);
         try {
           const ourPage = await ourCtx.newPage();
+          ourPage.on('console', (msg) => {
+            if (msg.type() === 'error') {
+              const loc = msg.location()?.url;
+              consoleErrors.push(loc ? `${msg.text()} (${loc})` : msg.text());
+            }
+          });
+          ourPage.on('pageerror', (err) => {
+            pageErrors.push(err instanceof Error ? err.message : String(err));
+          });
           await ourPage.goto(previewBaseUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
           await ourPage.waitForFunction(
             () => {
@@ -642,12 +690,21 @@ async function run() {
           const tabLabel = pg.oursTabs[vp.name] || pg.oursTabs.desktop;
           const tabBtn = ourPage.getByRole('button', { name: tabLabel, exact: true }).first();
           await tabBtn.click({ timeout: 5000 });
+          if (pg.oursSubTab) {
+            const subTabBtn = ourPage.getByRole('tab', { name: pg.oursSubTab, exact: true }).first();
+            await subTabBtn.waitFor({ state: 'visible', timeout: 5000 });
+            await subTabBtn.click({ timeout: 5000 });
+            await ourPage
+              .getByText(/链上 P 小将 · 枯坐抓金狗雷达/)
+              .first()
+              .waitFor({ state: 'visible', timeout: 8000 });
+          }
           await ourPage.waitForTimeout(2000);
 
           if (selectedThemes.includes('dark')) {
             await ourPage.screenshot({ path: oursShotPath, fullPage: false });
             oursProbe = await extractPageProbe(ourPage, BRAND_TOKENS);
-            oursChecks = evaluateProbeChecks(oursProbe);
+            oursChecks = evaluateProbeChecks(oursProbe, { requireBinanceNova: true });
             oursRenderedCount += 1;
             const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
             try {
@@ -669,7 +726,7 @@ async function run() {
             await ourPage.waitForTimeout(300);
             await ourPage.screenshot({ path: oursLightShotPath, fullPage: false });
             oursLightProbe = await extractPageProbe(ourPage, LIGHT_BRAND_TOKENS);
-            oursLightChecks = evaluateProbeChecks(oursLightProbe);
+            oursLightChecks = evaluateProbeChecks(oursLightProbe, { requireBinanceNova: true });
             oursRenderedCount += 1;
             if (!fs.existsSync(oursWirePath)) {
               const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
@@ -688,12 +745,13 @@ async function run() {
             await settingsBtn.click({ timeout: 5000 });
             await ourPage.waitForSelector('[role="dialog"]', { timeout: 5000 });
             const drawerProbe = await extractPageProbe(ourPage, selectedThemes.includes('light') ? LIGHT_BRAND_TOKENS : BRAND_TOKENS);
-            drawerCheck = evaluateProbeChecks(drawerProbe);
+            drawerCheck = evaluateProbeChecks(drawerProbe, { requireBinanceNova: true });
             await ourPage.keyboard.press('Escape');
             await ourPage.waitForSelector('[role="dialog"]', { state: 'detached', timeout: 5000 }).catch((err) => {
               console.warn(`[ui-parity] Settings dialog detach wait timed out: ${err instanceof Error ? err.message : String(err)}`);
             });
           }
+          runtimeCheck = evaluateRuntimeErrors(consoleErrors, pageErrors);
         } finally {
           await ourCtx.close();
         }
@@ -771,6 +829,7 @@ async function run() {
             dark: oursChecks,
             light: oursLightChecks,
             drawer: drawerCheck,
+            runtime: runtimeCheck,
           },
           probes: {
             dark: oursProbe ? { body: oursProbe.body, tokenCounts: oursProbe.tokenCounts, topFontSizes: oursProbe.topFontSizes, canvasCount: oursProbe.canvases.length } : null,
@@ -791,13 +850,18 @@ async function run() {
       (r) =>
         (r.checks.dark && !r.checks.dark.passed) ||
         (r.checks.light && !r.checks.light.passed) ||
-        (r.checks.drawer && !r.checks.drawer.passed),
+        (r.checks.drawer && !r.checks.drawer.passed) ||
+        (r.checks.runtime && !r.checks.runtime.passed),
+    ).length;
+    const runtimeErrorsCount = results.filter(
+      (r) => r.checks.runtime && !r.checks.runtime.passed,
     ).length;
     const report = {
       generatedAt: new Date().toISOString(),
       comparedCount,
       allOfficialBlocked,
       checksFailedCount,
+      runtimeErrorsCount,
       results,
     };
     writeFileAtomic(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
@@ -807,9 +871,10 @@ async function run() {
       md.push(`## ${r.label} (\`${r.page}\` · \`${r.viewport}\` ${r.size})`);
       md.push(`- Compare Image: \`${r.images.compare}\``);
       const checkBadges = [
-        r.checks.dark ? `dark=${r.checks.dark.passed ? 'PASS' : `FAIL(overflow=${r.checks.dark.overflowPx}px,zeroCanvas=${r.checks.dark.zeroSizedCanvases.length},outOverlays=${r.checks.dark.outOfBoundsOverlays.length})`}` : null,
-        r.checks.light ? `light=${r.checks.light.passed ? 'PASS' : `FAIL(overflow=${r.checks.light.overflowPx}px,zeroCanvas=${r.checks.light.zeroSizedCanvases.length},outOverlays=${r.checks.light.outOfBoundsOverlays.length})`}` : null,
-        r.checks.drawer ? `drawer=${r.checks.drawer.passed ? 'PASS' : 'FAIL'}` : null,
+        r.checks.dark ? `dark=${r.checks.dark.passed ? 'PASS' : `FAIL(overflow=${r.checks.dark.overflowPx}px,zeroCanvas=${r.checks.dark.zeroSizedCanvases.length},outOverlays=${r.checks.dark.outOfBoundsOverlays.length},fontFailed=${Boolean(r.checks.dark.fontFailed)})`}` : null,
+        r.checks.light ? `light=${r.checks.light.passed ? 'PASS' : `FAIL(overflow=${r.checks.light.overflowPx}px,zeroCanvas=${r.checks.light.zeroSizedCanvases.length},outOverlays=${r.checks.light.outOfBoundsOverlays.length},fontFailed=${Boolean(r.checks.light.fontFailed)})`}` : null,
+        r.checks.drawer ? `drawer=${r.checks.drawer.passed ? 'PASS' : `FAIL(fontFailed=${Boolean(r.checks.drawer.fontFailed)})`}` : null,
+        r.checks.runtime ? `runtime=${r.checks.runtime.passed ? 'PASS' : `FAIL(console=${r.checks.runtime.consoleErrorCount},pageerror=${r.checks.runtime.pageErrorCount})`}` : null,
       ].filter(Boolean);
       if (checkBadges.length > 0) {
         md.push(`- Runtime Checks: ${checkBadges.join(' · ')}`);
@@ -874,9 +939,18 @@ async function run() {
       console.warn('WARN: All official Binance pages were BLOCKED; 0 layout comparisons completed.');
     }
     if (checksFailedCount > 0) {
-      console.warn(`WARN: ${checksFailedCount} page/viewport checks failed overflow/canvas/overlay assertions.`);
+      console.warn(`WARN: ${checksFailedCount} page/viewport checks failed overflow/canvas/overlay/font/runtime assertions.`);
     }
-    console.log(JSON.stringify({ ok: !allOfficialBlocked && checksFailedCount === 0, comparedCount, allOfficialBlocked, checksFailedCount, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
+    const exitCode = resolveUiParityExitCode({
+      checksFailedCount,
+      allOfficialBlocked,
+      allowOfficialBlocked: opts.allowOfficialBlocked,
+    });
+    const ok = exitCode === 0;
+    console.log(JSON.stringify({ ok, comparedCount, allOfficialBlocked, checksFailedCount, runtimeErrorsCount, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
+    if (exitCode !== 0) {
+      process.exitCode = exitCode;
+    }
   } finally {
     if (browser) {
       await browser.close().catch(() => { /* best-effort browser close */ });

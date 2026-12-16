@@ -52,19 +52,10 @@ pub fn ensure_rustls_provider() {
 
 pub use bcm_core::{
     sanitize_trusted_media_url, sanitize_trusted_media_url_opt,
-    validate_optional_trusted_https_url, TRUSTED_BINANCE_LINK_DOMAINS,
-    TRUSTED_BINANCE_MEDIA_DOMAINS, TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+    validate_optional_square_web_link, validate_optional_trusted_https_url,
+    TRUSTED_BINANCE_LINK_DOMAINS, TRUSTED_BINANCE_MEDIA_DOMAINS,
+    TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
 };
-
-fn parse_trusted_https_url(
-    val: Option<&serde_json::Value>,
-    allowed_domains: &[&str],
-) -> Option<String> {
-    let raw = val.and_then(|v| v.as_str())?;
-    validate_optional_trusted_https_url(Some(raw), "链接", usize::MAX, allowed_domains, &[])
-        .ok()
-        .flatten()
-}
 
 /// Sanitizes all cached media URLs and permalinks inside a `SquarePost` so stale SQLite rows
 /// cannot trigger WebView2 CSP errors or open untrusted external links.
@@ -87,17 +78,11 @@ pub fn sanitize_square_post_media(post: &mut SquarePost) {
     }
 }
 
-/// Validates Binance Square post permalinks (`https://` + official Binance domains).
+/// Validates Binance Square post permalinks (`https://` + official Binance domains or `/zh-CN/...` relative paths).
 pub fn sanitize_trusted_square_web_link(raw: &str) -> Option<String> {
-    validate_optional_trusted_https_url(
-        Some(raw),
-        "链接",
-        usize::MAX,
-        TRUSTED_BINANCE_LINK_DOMAINS,
-        &[],
-    )
-    .ok()
-    .flatten()
+    validate_optional_square_web_link(Some(raw), "链接", usize::MAX)
+        .ok()
+        .flatten()
 }
 
 /// Validates and normalizes Binance Square remote image / icon URLs (`https://` + trusted CDN allowlist).
@@ -106,9 +91,10 @@ pub(crate) fn parse_square_media_url(val: Option<&serde_json::Value>) -> Option<
     sanitize_trusted_media_url(raw)
 }
 
-/// Validates Binance Square post permalinks (`https://` + official Binance domains).
+/// Validates Binance Square post permalinks (`https://` + official Binance domains or relative paths).
 pub(crate) fn parse_square_web_link(val: Option<&serde_json::Value>) -> Option<String> {
-    parse_trusted_https_url(val, TRUSTED_BINANCE_LINK_DOMAINS)
+    let raw = val.and_then(|v| v.as_str())?;
+    sanitize_trusted_square_web_link(raw)
 }
 
 /// Normalizes remote avatar URLs using the same `https://` + CSP-aligned CDN allowlist as Square media.

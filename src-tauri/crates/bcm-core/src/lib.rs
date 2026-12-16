@@ -536,6 +536,8 @@ pub const ALLOWED_EXTERNAL_DOMAINS: &[&str] = &[
     "birdeye.so",
     "binance.com",
     "binance.info",
+    "binance.org",
+    "binance.vision",
     "github.com",
 ];
 
@@ -667,6 +669,52 @@ pub fn validate_optional_trusted_https_url(
         Some(max_len),
         allowed_domains,
         allowed_exact_hosts,
+    )
+}
+
+/// Validates and normalizes an optional Binance Square permalink (`https://` or `/zh-CN/...` relative path).
+pub fn validate_optional_square_web_link(
+    raw: Option<&str>,
+    field_label: &str,
+    max_len: usize,
+) -> Result<Option<String>, String> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(format!("{field_label} 长度不得超过 {max_len} 个字符"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{field_label} 不得包含空格或控制字符"));
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        if trimmed.contains('\\')
+            || trimmed.split('/').any(|seg| {
+                let lower = seg.to_ascii_lowercase();
+                lower == "." || lower == ".." || lower.contains("%2e")
+            })
+        {
+            return Err(format!("{field_label} 包含非法路径段"));
+        }
+        let joined = format!("https://www.binance.com{trimmed}");
+        return validate_optional_trusted_https_url(
+            Some(&joined),
+            field_label,
+            max_len.saturating_add("https://www.binance.com".len()),
+            TRUSTED_BINANCE_LINK_DOMAINS,
+            &[],
+        );
+    }
+    validate_optional_trusted_https_url(
+        Some(trimmed),
+        field_label,
+        max_len,
+        TRUSTED_BINANCE_LINK_DOMAINS,
+        &[],
     )
 }
 
@@ -1057,6 +1105,8 @@ mod tests {
             "https://gmgn.ai/sol/token/1",
             "https://birdeye.so/token/1",
             "https://binance.info/en",
+            "https://www.binance.org/en",
+            "https://academy.binance.vision/zh-CN",
             "https://github.com/Aw999Lab/bcm-terminal/releases",
         ] {
             assert!(validate_allowed_external_url(ok).is_ok(), "expected ok for {ok}");
@@ -1079,5 +1129,24 @@ mod tests {
             assert!(validate_allowed_external_url(bad).is_err(), "expected err for {bad}");
             assert_eq!(sanitize_allowed_external_url(bad), "", "expected empty for {bad}");
         }
+    }
+
+    #[test]
+    fn test_validate_optional_square_web_link_normalizes_relative_paths() {
+        assert_eq!(
+            validate_optional_square_web_link(Some("/zh-CN/square/post/12345"), "链接", 512)
+                .unwrap()
+                .as_deref(),
+            Some("https://www.binance.com/zh-CN/square/post/12345")
+        );
+        assert_eq!(
+            validate_optional_square_web_link(Some("https://www.binance.vision/post/1"), "链接", 512)
+                .unwrap()
+                .as_deref(),
+            Some("https://www.binance.vision/post/1")
+        );
+        assert!(validate_optional_square_web_link(Some("//evil.example/a"), "链接", 512).is_err());
+        assert!(validate_optional_square_web_link(Some("/zh-CN/../admin"), "链接", 512).is_err());
+        assert!(validate_optional_square_web_link(Some("/zh-CN/%2e%2e/admin"), "链接", 512).is_err());
     }
 }

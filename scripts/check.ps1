@@ -6,6 +6,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or [bool]$IsWindows
+$hadPath = Test-Path Env:PATH
+$prevPath = $env:PATH
 $cargoHomeDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
     $env:CARGO_HOME
 } else {
@@ -267,8 +269,13 @@ try {
                 Remove-Item -LiteralPath $_.FullName -Force
             }
 
-            Write-Host ("==> [4/6] cargo test ({0})" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan
-            cargo test --manifest-path src-tauri/Cargo.toml @rustScopeArgs
+            $rustTestFeatureArgs = if ($isWorkspaceScope) {
+                @("--features", "bcm-app/ts-export")
+            } else {
+                @("--features", "ts-export")
+            }
+            Write-Host ("==> [4/6] cargo test ({0} {1})" -f ($rustScopeArgs -join ' '), ($rustTestFeatureArgs -join ' ')) -ForegroundColor Cyan
+            cargo test --manifest-path src-tauri/Cargo.toml @rustScopeArgs @rustTestFeatureArgs
             $cargoTestExit = $LASTEXITCODE
             if ($cargoTestExit -ne 0) {
                 & $restoreBindings
@@ -359,6 +366,11 @@ try {
         $env:BCM_VITEST_MAX_WORKERS = $prevVitestMaxWorkers
     } else {
         Remove-Item Env:BCM_VITEST_MAX_WORKERS -ErrorAction SilentlyContinue
+    }
+    if ($hadPath) {
+        $env:PATH = $prevPath
+    } else {
+        Remove-Item Env:PATH -ErrorAction SilentlyContinue
     }
     Pop-Location
 }

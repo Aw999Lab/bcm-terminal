@@ -97,6 +97,7 @@ import type { DispatchOutcome } from '../../src-tauri/crates/bcm-notify/bindings
 import type { StoredAlertRecord } from '../../src-tauri/crates/bcm-storage/bindings/StoredAlertRecord';
 import type { WatchedSquareCreatorRecord } from '../../src-tauri/crates/bcm-storage/bindings/WatchedSquareCreatorRecord';
 import type { WatchedTraderRecord } from '../../src-tauri/crates/bcm-storage/bindings/WatchedTraderRecord';
+import type { MobileMonitoringStatus } from '../../src-tauri/crates/tauri-plugin-bcm-android/bindings/MobileMonitoringStatus';
 
 export type {
   AiFilterConfig,
@@ -144,6 +145,7 @@ export type {
   MemeSecurityAudit,
   MemeSniperConfig,
   MemeSniperPortfolio,
+  MobileMonitoringStatus,
   OiSeriesPoint,
   OnchainChain,
   OrderBookLevel,
@@ -213,15 +215,6 @@ export type SecretKey =
   | 'binance_testnet_api_key'
   | 'binance_testnet_api_secret'
   | 'ai_filter_api_key';
-
-export interface MobileMonitoringStatus {
-  supported: boolean;
-  postNotificationsGranted: boolean;
-  foregroundServiceActive: boolean;
-  ignoringBatteryOptimizations: boolean;
-  sdkInt: number;
-  lastStopReason?: string | null;
-}
 
 export interface SecretBatchEntry {
   key: SecretKey;

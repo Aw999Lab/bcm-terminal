@@ -1531,13 +1531,25 @@ mod tests {
                         "content": "恶意链接过滤",
                         "authorName": "测试2",
                         "webLink": "javascript:alert(document.cookie)"
+                    },
+                    {
+                        "id": "p-sec-3",
+                        "content": "相对路径链接归一化",
+                        "authorName": "测试3",
+                        "webLink": "/zh-CN/square/post/998877"
+                    },
+                    {
+                        "id": "p-sec-4",
+                        "content": "非法相对路径过滤",
+                        "authorName": "测试4",
+                        "webLink": "/zh-CN/../secret"
                     }
                 ]
             },
             "success": true
         });
         let page = parse_community_feed_response(&root, 20).expect("parse");
-        assert_eq!(page.posts.len(), 2);
+        assert_eq!(page.posts.len(), 4);
 
         let p1 = &page.posts[0];
         assert_eq!(
@@ -1563,6 +1575,15 @@ mod tests {
 
         let p2 = &page.posts[1];
         assert_eq!(p2.web_link, None);
+
+        let p3 = &page.posts[2];
+        assert_eq!(
+            p3.web_link.as_deref(),
+            Some("https://www.binance.com/zh-CN/square/post/998877")
+        );
+
+        let p4 = &page.posts[3];
+        assert_eq!(p4.web_link, None);
     }
 
     #[tokio::test]

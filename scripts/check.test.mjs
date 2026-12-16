@@ -722,4 +722,44 @@ describe.skipIf(!PWSH_BIN)('scripts/check.ps1 stale ts-rs bindings detection (#6
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('restores caller $env:PATH in finally after prepending $CARGO_HOME/bin (#620)', () => {
+    const tmpBase = makeTmpBase('bcm-check-path-restore-');
+    try {
+      const repoDir = path.join(tmpBase, 'repo');
+      const stubCargoHome = path.join(tmpBase, 'stub-cargo-home');
+      const stubBin = path.join(stubCargoHome, 'bin');
+      fs.mkdirSync(stubBin, { recursive: true });
+      initGitRepoWithCommit(repoDir, createCheckStubFiles());
+
+      const checkScript = path.join(repoDir, 'scripts', 'check.ps1');
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        $beforePath = $env:PATH;
+        & '${escapePsSingleQuote(checkScript)}' -SkipRust;
+        $exit = $LASTEXITCODE;
+        $afterPath = $env:PATH;
+        [pscustomobject]@{
+          exit = $exit
+          same = ($beforePath -eq $afterPath)
+          leaked = $afterPath.Contains('${escapePsSingleQuote(stubBin)}')
+        } | ConvertTo-Json -Compress
+      `;
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        cwd: repoDir,
+        env: { ...process.env, CARGO_HOME: stubCargoHome },
+        encoding: 'utf8',
+        timeout: 45000,
+      });
+      const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+      expect(res.status, out).toBe(0);
+      const lastJsonLine = (res.stdout || '').trim().split(/\r?\n/).pop();
+      const parsed = JSON.parse(lastJsonLine);
+      expect(parsed.exit).toBe(0);
+      expect(parsed.same).toBe(true);
+      expect(parsed.leaked).toBe(false);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 60000);
 });

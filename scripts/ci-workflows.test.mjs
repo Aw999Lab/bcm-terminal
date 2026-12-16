@@ -432,6 +432,18 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
     const feExactHosts = [...feExactBlockMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
     expect(feExactHosts).toEqual(rustExactHosts);
 
+    const rustExtBlockMatch = coreLibRs.match(
+      /ALLOWED_EXTERNAL_DOMAINS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
+    );
+    expect(rustExtBlockMatch).not.toBeNull();
+    const rustExtDomains = [...rustExtBlockMatch[1].replace(/\/\/[^\n]*/g, '').matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const feExtBlockMatch = frontendUrlTs.match(
+      /ALLOWED_EXTERNAL_DOMAINS\s*=\s*\[([\s\S]*?)\]\s*as\s*const;/,
+    );
+    expect(feExtBlockMatch).not.toBeNull();
+    const feExtDomains = [...feExtBlockMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    expect(feExtDomains).toEqual(rustExtDomains);
+
     const csp = String(tauriConf.app?.security?.csp || '');
     const imgSrcMatch = csp.match(/\bimg-src\s+([^;]+)/);
     expect(imgSrcMatch).not.toBeNull();
@@ -480,6 +492,7 @@ describe('Rust release optimization & single-stack reqwest/ts-rs gating (#280)',
       'bcm-notify',
       'bcm-strategy',
       'bcm-app',
+      'tauri-plugin-bcm-android',
     ]) {
       const crateToml = fs.readFileSync(
         path.join(REPO_ROOT, 'src-tauri', 'crates', crateName, 'Cargo.toml'),
@@ -489,7 +502,26 @@ describe('Rust release optimization & single-stack reqwest/ts-rs gating (#280)',
         /ts-rs\s*=\s*\{[^}]*optional\s*=\s*true/,
       );
       expect(crateToml, `${crateName}/Cargo.toml must declare ts-export feature`).toMatch(/\[features\][\s\S]*?ts-export\s*=/);
+      expect(
+        crateToml,
+        `${crateName}/Cargo.toml must NOT self-enable ts-export in [dev-dependencies] (#620)`,
+      ).not.toMatch(/\[dev-dependencies\][\s\S]*?features\s*=\s*\[\s*["']ts-export["']/);
     }
+
+    expect(appToml, 'bcm-app/Cargo.toml must omit unused staticlib crate-type (#620)').not.toMatch(
+      /crate-type\s*=\s*\[[^\]]*staticlib/,
+    );
+    expect(appToml, 'bcm-app/Cargo.toml must not enable tauri-plugin-updater on Linux (#620)').not.toMatch(
+      /target_os\s*=\s*"linux"[^\]]*\](?:(?!^\[)[\s\S])*?tauri-plugin-updater/m,
+    );
+    expect(appToml, 'bcm-app/Cargo.toml must enable tauri-plugin-updater only on Windows/macOS (#620)').toMatch(
+      /\[target\.'cfg\(any\(target_os\s*=\s*"windows",\s*target_os\s*=\s*"macos"\)\)'\.dependencies\](?:(?!^\[)[\s\S])*?tauri-plugin-updater/m,
+    );
+
+    const macosConf = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.macos.conf.json'), 'utf8'),
+    );
+    expect(macosConf.bundle?.targets).toEqual(['app']);
 
     // Ensure no Rust source file uses ungated #[ts(...)] or #[derive(..., TS)]
     const walkRs = (dir) => {

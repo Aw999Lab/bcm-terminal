@@ -17,10 +17,10 @@ use bcm_binance::{
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, sanitize_error_for_ui,
-    validate_optional_trusted_https_url, AlertCategory, AlertEvent, AlertSeverity, AppSettings,
-    EndpointHealth, KlineBar, OrderBookSnapshot, PersonalAccountSnapshot,
-    PositionComparisonReport, ProxyMode, PublicTradeTick, SymbolTradeSpec, ThemeMode,
-    TickerTick, TraderComparisonInput, TRUSTED_BINANCE_LINK_DOMAINS,
+    validate_optional_square_web_link, validate_optional_trusted_https_url, AlertCategory,
+    AlertEvent, AlertSeverity, AppSettings, EndpointHealth, KlineBar, OrderBookSnapshot,
+    PersonalAccountSnapshot, PositionComparisonReport, ProxyMode, PublicTradeTick,
+    SymbolTradeSpec, ThemeMode, TickerTick, TraderComparisonInput,
     TRUSTED_BINANCE_MEDIA_DOMAINS, TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
@@ -656,51 +656,6 @@ fn sanitize_watched_creators(
         creator.avatar_url = sanitize_trusted_media_url_opt(creator.avatar_url.as_deref());
     }
     list
-}
-
-fn validate_optional_square_web_link(
-    raw: Option<&str>,
-    field_label: &str,
-    max_len: usize,
-) -> Result<Option<String>, String> {
-    let Some(raw_str) = raw else {
-        return Ok(None);
-    };
-    let trimmed = raw_str.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().count() > max_len {
-        return Err(format!("{field_label} 长度不得超过 {max_len} 个字符"));
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("{field_label} 不得包含空格或控制字符"));
-    }
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-        if trimmed.contains('\\')
-            || trimmed.split('/').any(|seg| {
-                let lower = seg.to_ascii_lowercase();
-                lower == "." || lower == ".." || lower.contains("%2e")
-            })
-        {
-            return Err(format!("{field_label} 包含非法路径段"));
-        }
-        let joined = format!("https://www.binance.com{trimmed}");
-        return validate_optional_trusted_https_url(
-            Some(&joined),
-            field_label,
-            max_len + "https://www.binance.com".len(),
-            TRUSTED_BINANCE_LINK_DOMAINS,
-            &[],
-        );
-    }
-    validate_optional_trusted_https_url(
-        Some(trimmed),
-        field_label,
-        max_len,
-        TRUSTED_BINANCE_LINK_DOMAINS,
-        &[],
-    )
 }
 
 pub fn validate_lobby_query(query: &LobbyQuery) -> Result<LobbyQuery, String> {
@@ -7234,12 +7189,12 @@ pub async fn compare_personal_with_trader(
     )
 }
 
-#[cfg(desktop)]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> String {
     format_updater_error_zh_with_phase(action, err, false)
 }
 
-#[cfg(desktop)]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn format_updater_error_zh_with_phase(
     action: &str,
     err: &tauri_plugin_updater::Error,
@@ -7281,7 +7236,7 @@ fn format_updater_error_zh_with_phase(
     }
 }
 
-#[cfg(desktop)]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UpdaterProxyStrategy {
     Direct,
@@ -7289,7 +7244,7 @@ enum UpdaterProxyStrategy {
     Custom(tauri::Url),
 }
 
-#[cfg(desktop)]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 fn has_effective_system_proxy() -> bool {
     bcm_binance::has_usable_static_system_proxy()
 }
@@ -7302,7 +7257,7 @@ fn plan_updater_passes(
     plan_updater_passes_ordered(proxy_mode, has_system_proxy, false)
 }
 
-#[cfg(desktop)]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 fn plan_updater_passes_ordered(
     proxy_mode: &ProxyMode,
     has_system_proxy: bool,
@@ -7332,7 +7287,7 @@ fn plan_updater_passes_ordered(
     }
 }
 
-#[cfg(desktop)]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn is_retryable_updater_error(err: &tauri_plugin_updater::Error) -> bool {
     matches!(
         err,
@@ -7342,7 +7297,7 @@ fn is_retryable_updater_error(err: &tauri_plugin_updater::Error) -> bool {
     )
 }
 
-#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn is_retryable_download_error(err: &tauri_plugin_updater::Error, finished_download: bool) -> bool {
     if finished_download {
         return false;
@@ -7375,14 +7330,14 @@ fn try_begin_update_install(flag: &AtomicBool) -> Result<UpdateInstallGuard<'_>,
     Ok(UpdateInstallGuard(flag))
 }
 
-#[cfg(any(test, desktop))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppUpdaterCapability {
     InAppInstall,
     ReadOnlyReleaseNotify,
 }
 
-#[cfg(any(test, desktop))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetPlatformKind {
     Windows,
@@ -7391,7 +7346,7 @@ enum TargetPlatformKind {
     Other,
 }
 
-#[cfg(any(test, desktop))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 impl TargetPlatformKind {
     const fn current() -> Self {
         if cfg!(target_os = "windows") {
@@ -7406,7 +7361,7 @@ impl TargetPlatformKind {
     }
 }
 
-#[cfg(any(test, desktop))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 fn resolve_updater_capability(
     is_desktop: bool,
     platform: TargetPlatformKind,
@@ -7434,7 +7389,7 @@ fn resolve_updater_capability(
     }
 }
 
-#[cfg(any(test, desktop))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 fn current_updater_capability(is_sandbox: bool) -> AppUpdaterCapability {
     resolve_updater_capability(
         cfg!(desktop),
@@ -7602,7 +7557,7 @@ fn perform_windows_update_before_exit<R: tauri::Runtime>(
     }
 }
 
-#[cfg(desktop)]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
     app: &AppHandle<R>,
     strategy: &UpdaterProxyStrategy,
@@ -7666,7 +7621,7 @@ fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
         .map_err(|e| format_updater_error_zh("初始化在线更新器失败", &e))
 }
 
-#[cfg(desktop)]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn check_desktop_updater_with_passes<R: tauri::Runtime>(
     app: &AppHandle<R>,
     passes: Vec<UpdaterProxyStrategy>,
@@ -7720,7 +7675,7 @@ async fn check_desktop_updater_with_passes<R: tauri::Runtime>(
     Err(last_err.unwrap_or_else(|| "检查版本更新失败：未能完成更新检查".into()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
 async fn check_desktop_updater<R: tauri::Runtime>(
     app: &AppHandle<R>,
     proxy_mode: &ProxyMode,
@@ -7739,7 +7694,7 @@ async fn check_desktop_updater<R: tauri::Runtime>(
     .await
 }
 
-#[cfg(desktop)]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn check_desktop_updater_ordered<R: tauri::Runtime>(
     app: &AppHandle<R>,
     proxy_mode: &ProxyMode,
@@ -7763,14 +7718,15 @@ pub async fn check_app_update(
         .map(|s| s.proxy_mode)
         .unwrap_or_default();
 
-    #[cfg(not(desktop))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
+        let _ = app;
         sanitize_ui_result(
             check_readonly_release_manifest(&current_version, &proxy_mode, None).await,
         )
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         if current_updater_capability(state.is_sandbox())
             == AppUpdaterCapability::ReadOnlyReleaseNotify
@@ -7819,17 +7775,17 @@ pub async fn check_app_update(
     }
 }
 
-#[cfg(all(desktop, not(target_os = "linux")))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const OVERALL_UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(240);
 
-#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct UpdateProgressThrottle {
     last_emitted_pct: i64,
     last_emitted_bytes: u64,
     last_emitted_at: Option<Instant>,
 }
 
-#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl UpdateProgressThrottle {
     const UNKNOWN_TOTAL_MIN_BYTES_DELTA: u64 = 64 * 1024;
     const UNKNOWN_TOTAL_MIN_INTERVAL: Duration = Duration::from_millis(100);
@@ -7861,7 +7817,7 @@ impl UpdateProgressThrottle {
     }
 }
 
-#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn await_download_with_phase_timeout<F>(
     timeout_dur: Duration,
     download_finished: &std::sync::atomic::AtomicBool,
@@ -7908,7 +7864,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
 async fn await_download_with_overall_timeout<F>(
     timeout_dur: Duration,
     download_finished: &std::sync::atomic::AtomicBool,
@@ -7988,7 +7944,7 @@ async fn run_desktop_download_and_install(
     .await
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(all(test, any(target_os = "windows", target_os = "macos")), target_os = "macos"))]
 fn can_auto_restart_from_current_binary<T, E: std::fmt::Display>(
     current_bin_res: Result<T, E>,
 ) -> Result<(), String> {
@@ -11474,7 +11430,7 @@ mod tests {
         assert!(persisted_port.kill_switch_triggered);
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     async fn spawn_mock_http_204_server() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -11502,7 +11458,7 @@ mod tests {
         (addr, hit)
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     async fn spawn_mock_socks5_relay(
         target: std::net::SocketAddr,
     ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
@@ -11573,7 +11529,7 @@ mod tests {
         (addr, hit)
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn build_mock_updater_app() -> tauri::App<tauri::test::MockRuntime> {
         let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
         ctx.config_mut().plugins.0.insert(
@@ -11589,7 +11545,7 @@ mod tests {
             .expect("build mock tauri app")
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test]
     async fn test_updater_supports_socks5_custom_proxy_end_to_end() {
         let (http_addr, http_hit) = spawn_mock_http_204_server().await;
@@ -11631,7 +11587,7 @@ mod tests {
         }
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test]
     async fn test_updater_system_strategy_honors_explicit_socks5_and_fails_closed_on_invalid() {
         let (http_addr, http_hit) = spawn_mock_http_204_server().await;
@@ -11726,7 +11682,7 @@ mod tests {
         );
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test]
     async fn test_updater_direct_first_auto_prefers_direct_and_falls_back_on_error() {
         let (http_addr, http_hit) = spawn_mock_http_204_server().await;
@@ -11783,7 +11739,7 @@ mod tests {
         assert!(http_hit.load(Ordering::SeqCst));
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test]
     async fn test_updater_custom_proxy_never_falls_back_to_direct() {
         let (http_addr, http_hit) = spawn_mock_http_204_server().await;
@@ -13057,21 +13013,24 @@ mod tests {
             "remote http:// proxy with credentials must be rejected by updater"
         );
 
-        let win_dir = "Users";
-        let raw_leak_err = tauri_plugin_updater::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                r"cannot write C:\{win_dir}\secretuser\AppData\Local\bcm\tmp via https://alice:s3cr3t_pass@proxy.example.com:8443"
-            ),
-        ));
-        let formatted = format_updater_error_zh("下载并安装更新失败", &raw_leak_err);
-        assert!(
-            !formatted.contains("secretuser")
-                && !formatted.contains(win_dir)
-                && !formatted.contains("alice")
-                && !formatted.contains("s3cr3t_pass"),
-            "format_updater_error_zh must sanitize local paths and credentials, got: {formatted}"
-        );
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let win_dir = "Users";
+            let raw_leak_err = tauri_plugin_updater::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    r"cannot write C:\{win_dir}\secretuser\AppData\Local\bcm\tmp via https://alice:s3cr3t_pass@proxy.example.com:8443"
+                ),
+            ));
+            let formatted = format_updater_error_zh("下载并安装更新失败", &raw_leak_err);
+            assert!(
+                !formatted.contains("secretuser")
+                    && !formatted.contains(win_dir)
+                    && !formatted.contains("alice")
+                    && !formatted.contains("s3cr3t_pass"),
+                "format_updater_error_zh must sanitize local paths and credentials, got: {formatted}"
+            );
+        }
     }
 
     #[test]
@@ -13620,7 +13579,7 @@ mod tests {
             AppUpdaterCapability::ReadOnlyReleaseNotify
         );
 
-        #[cfg(desktop)]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let io_err = tauri_plugin_updater::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -15004,6 +14963,7 @@ mod tests {
         cancel1.cancel();
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test]
     async fn test_updater_passes_order_and_overall_download_timeout() {
         let passes =
@@ -15028,6 +14988,7 @@ mod tests {
         assert!(err.0.to_string().contains("timed out"));
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test]
     async fn test_issue_580_download_finish_disengages_240s_network_timeout_during_local_auth() {
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));

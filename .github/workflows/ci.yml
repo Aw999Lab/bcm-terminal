@@ -221,7 +221,7 @@ jobs:
           Get-ChildItem -Path 'src-tauri/crates' -Filter '*.ts' -Recurse -File -ErrorAction SilentlyContinue |
             Where-Object { $_.Directory.Name -eq 'bindings' } |
             Remove-Item -Force
-          cargo test --manifest-path src-tauri/Cargo.toml --workspace
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace --features bcm-app/ts-export
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bindingsDrift = & git status --porcelain -- 'src-tauri/crates/*/bindings'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -291,7 +291,7 @@ jobs:
       - name: Run Rust workspace tests, Clippy, and custom-protocol check on Linux
         run: |
           find src-tauri/crates -path '*/bindings/*.ts' -type f -delete
-          cargo test --manifest-path src-tauri/Cargo.toml --workspace
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace --features bcm-app/ts-export
           BINDINGS_DRIFT="$(git status --porcelain -- 'src-tauri/crates/*/bindings')"
           if [ -n "$BINDINGS_DRIFT" ]; then
             echo "::error::ts-rs bindings are out of date after cargo test. Run cargo test locally and commit updated bindings/*.ts:" >&2
@@ -333,7 +333,7 @@ jobs:
       - name: Run Rust workspace tests, Clippy, and dual-arch macOS check
         run: |
           find src-tauri/crates -path '*/bindings/*.ts' -type f -delete
-          cargo test --manifest-path src-tauri/Cargo.toml --workspace
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace --features bcm-app/ts-export
           BINDINGS_DRIFT="$(git status --porcelain -- 'src-tauri/crates/*/bindings')"
           if [ -n "$BINDINGS_DRIFT" ]; then
             echo "::error::ts-rs bindings are out of date after cargo test. Run cargo test locally and commit updated bindings/*.ts:" >&2
