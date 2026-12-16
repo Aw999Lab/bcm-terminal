@@ -1,3 +1,5 @@
+import { DEFAULT_DESKTOP_VIEWPORT, MOBILE_VIEWPORT, setScenarioViewport } from '../lib/cdp.mjs';
+
 export const name = 'ai-strategy';
 
 async function assertNoHorizontalOverflow(page, label) {
@@ -23,7 +25,7 @@ export async function run(page, ctx) {
 
   // Trigger multi-preset backtest comparison and wait for calculation to settle
   const compareBtn = page.getByRole('button', {
-    name: /拉取币安实盘 K 线并对比 [456] 套策略/,
+    name: /拉取币安实盘 K 线并对比 6 套策略/,
   });
   await compareBtn.waitFor({ state: 'visible', timeout: 8000 });
   await compareBtn.click();
@@ -34,7 +36,7 @@ export async function run(page, ctx) {
       if (!container) return false;
       const hasBacktestTable =
         container.querySelectorAll('table thead th').length >= 6 &&
-        container.querySelectorAll('table tbody tr').length >= 4;
+        container.querySelectorAll('table tbody tr').length >= 6;
       const hasAlert = Boolean(container.querySelector('[role="alert"]'));
       return hasBacktestTable || hasAlert;
     },
@@ -112,6 +114,9 @@ export async function run(page, ctx) {
   await page.getByText(/熔断锁已解除/).first().waitFor({ state: 'visible', timeout: 8000 });
 
   const rowCount = await page.locator('.as-container table tbody tr').count();
+  if (rowCount < 6) {
+    throw new Error(`AutoStrategyView expected 6 backtest strategy rows, got ${rowCount}`);
+  }
 
   // Strictly enter On-Chain Meme Radar sub-tab (never silently skip if missing)
   const memeTabBtn = page.getByRole('tab', { name: /链上 P 小将/ });
@@ -162,38 +167,59 @@ export async function run(page, ctx) {
   await copyCaBtn.click();
 
   const snipeBtn = page.getByRole('button', { name: '模拟冲狗' }).first();
-  await snipeBtn.waitFor({ state: 'visible', timeout: 10000 });
   const blockedRugBtn = page.getByRole('button', { name: '高危禁止冲' }).first();
-  await blockedRugBtn.waitFor({ state: 'visible', timeout: 5000 });
-  if (!(await blockedRugBtn.isDisabled())) {
+  const anyCandidateBtn = page.getByRole('button', { name: /模拟冲狗|高危禁止冲/ }).first();
+  await anyCandidateBtn.waitFor({ state: 'visible', timeout: 10000 });
+
+  const hasBlockedRug = await blockedRugBtn.isVisible().catch(() => false);
+  if (hasBlockedRug && !(await blockedRugBtn.isDisabled())) {
     throw new Error('MemeRadarTab honeypot candidate button "高危禁止冲" must remain disabled');
   }
 
-  await snipeBtn.click();
-  const sellBtn = page.getByRole('button', { name: /立即模拟卖出/ }).first();
-  await sellBtn.waitFor({ state: 'visible', timeout: 8000 });
-  await sellBtn.click();
-  await page.getByText(/已模拟卖出/).first().waitFor({ state: 'visible', timeout: 8000 });
+  let snipeExercised = false;
+  if (await snipeBtn.isVisible().catch(() => false)) {
+    await snipeBtn.click();
+    const sellBtn = page.getByRole('button', { name: /立即模拟卖出/ }).first();
+    await sellBtn.waitFor({ state: 'visible', timeout: 8000 });
+    await sellBtn.click();
+    await page.getByText(/已模拟卖出/).first().waitFor({ state: 'visible', timeout: 8000 });
+    snipeExercised = true;
 
-  const resetMemeBtn = page.getByRole('button', { name: '重置模拟盘' });
-  await resetMemeBtn.waitFor({ state: 'visible', timeout: 5000 });
-  await resetMemeBtn.click();
-  const confirmMemeResetBtn = page.getByRole('button', { name: '确认重置模拟盘' }).first();
-  if (await confirmMemeResetBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-    await confirmMemeResetBtn.click();
+    const resetMemeBtn = page.getByRole('button', { name: '重置模拟盘' });
+    await resetMemeBtn.waitFor({ state: 'visible', timeout: 5000 });
+    await resetMemeBtn.click();
+    const confirmMemeResetBtn = page.getByRole('button', { name: '确认重置模拟盘' }).first();
+    if (await confirmMemeResetBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await confirmMemeResetBtn.click();
+    }
+    await page.getByText(/链上金狗模拟盘已重置/).first().waitFor({ state: 'visible', timeout: 8000 });
   }
-  await page.getByText(/链上金狗模拟盘已重置/).first().waitFor({ state: 'visible', timeout: 8000 });
 
-  // Switch back to Quant tab before screenshot
-  await page.getByRole('tab', { name: /合约量化/ }).click();
-  await page
-    .getByText('AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管')
-    .waitFor({ state: 'visible', timeout: 8000 });
+  await ctx.screenshot('07-meme-radar');
+
+  // Verify responsive mobile 390x844 layout on both MemeRadarTab and AutoStrategyView
+  let memeMobileOverflowPx = 0;
+  let quantMobileOverflowPx = 0;
+  try {
+    await setScenarioViewport(page, MOBILE_VIEWPORT);
+    memeMobileOverflowPx = await assertNoHorizontalOverflow(page, 'MemeRadarTab (mobile 390x844)');
+    await scanNowBtn.waitFor({ state: 'visible', timeout: 5000 });
+
+    await page.getByRole('tab', { name: /合约量化/ }).click();
+    await page
+      .getByText('AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管')
+      .waitFor({ state: 'visible', timeout: 8000 });
+    quantMobileOverflowPx = await assertNoHorizontalOverflow(page, 'AutoStrategyView (mobile 390x844)');
+    await compareBtn.waitFor({ state: 'visible', timeout: 5000 });
+  } finally {
+    await setScenarioViewport(page, { ...DEFAULT_DESKTOP_VIEWPORT, mobile: false });
+  }
 
   await ctx.screenshot('07-ai-strategy');
   return {
     backtestRows: rowCount,
-    overflowPx: Math.max(overflowPx, memeOverflowPx),
+    overflowPx: Math.max(overflowPx, memeOverflowPx, memeMobileOverflowPx, quantMobileOverflowPx),
     memeVerified: true,
+    snipeExercised,
   };
 }

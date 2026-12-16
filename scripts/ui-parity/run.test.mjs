@@ -173,4 +173,83 @@ describe('ui-parity runner isolation and error classification (#316)', () => {
     expect(ok.loaded).toBe(true);
     expect(ok.loadedCount).toBe(1);
   });
+
+  it('enforces BinanceNova font loading, runtime console/pageerror checks, MemeRadarTab page coverage, and non-zero exit codes (#614)', () => {
+    // 1. evaluateProbeChecks fails when BinanceNova font fails to load or is required
+    const fontFailFromProbe = uiParity.evaluateProbeChecks({
+      vw: 1440,
+      vh: 900,
+      scrollWidth: 1440,
+      clientWidth: 1440,
+      canvases: [],
+      outOfBoundsOverlays: [],
+      body: {
+        hasBinanceNova: false,
+        fontStatus: { declared: true, loadedCount: 0, failedCount: 1, loaded: false },
+      },
+    });
+    expect(fontFailFromProbe.passed).toBe(false);
+    expect(fontFailFromProbe.fontFailed).toBe(true);
+
+    const fontRequiredMissingBody = uiParity.evaluateProbeChecks(
+      {
+        vw: 1440,
+        vh: 900,
+        scrollWidth: 1440,
+        clientWidth: 1440,
+        canvases: [],
+        outOfBoundsOverlays: [],
+      },
+      { requireBinanceNova: true },
+    );
+    expect(fontRequiredMissingBody.passed).toBe(false);
+    expect(fontRequiredMissingBody.fontFailed).toBe(true);
+
+    const fontPass = uiParity.evaluateProbeChecks(
+      {
+        vw: 1440,
+        vh: 900,
+        scrollWidth: 1440,
+        clientWidth: 1440,
+        canvases: [],
+        outOfBoundsOverlays: [],
+        body: {
+          hasBinanceNova: true,
+          fontStatus: { declared: true, loadedCount: 2, failedCount: 0, loaded: true },
+        },
+      },
+      { requireBinanceNova: true },
+    );
+    expect(fontPass.passed).toBe(true);
+    expect(fontPass.fontFailed).toBe(false);
+
+    // 2. Runtime console.error / pageerror capture helper
+    expect(uiParity.evaluateRuntimeErrors([], []).passed).toBe(true);
+    const badRuntime = uiParity.evaluateRuntimeErrors(['CSP violation'], ['Uncaught TypeError']);
+    expect(badRuntime.passed).toBe(false);
+    expect(badRuntime.consoleErrorCount).toBe(1);
+    expect(badRuntime.pageErrorCount).toBe(1);
+
+    // 3. Non-zero exit code on check failures or allOfficialBlocked (unless --allow-official-blocked)
+    expect(uiParity.resolveUiParityExitCode({ checksFailedCount: 1, allOfficialBlocked: false })).toBe(1);
+    expect(uiParity.resolveUiParityExitCode({ checksFailedCount: 0, allOfficialBlocked: true })).toBe(1);
+    expect(
+      uiParity.resolveUiParityExitCode({
+        checksFailedCount: 0,
+        allOfficialBlocked: true,
+        allowOfficialBlocked: true,
+      }),
+    ).toBe(0);
+    expect(uiParity.resolveUiParityExitCode({ checksFailedCount: 0, allOfficialBlocked: false })).toBe(0);
+
+    const parsedAllow = parseArgs(['--pages', 'strategy-meme', '--allow-official-blocked']);
+    expect(parsedAllow.allowOfficialBlocked).toBe(true);
+    expect(parsedAllow.pages).toEqual(['strategy-meme']);
+
+    // 4. MemeRadarTab sub-page is included in PAGES
+    const memePage = PAGES.find((p) => p.id === 'strategy-meme');
+    expect(memePage).toBeDefined();
+    expect(memePage.oursTabs.desktop).toBe('AI 策略');
+    expect(memePage.oursSubTab).toBe('链上 P 小将 · 枯坐抓金狗');
+  });
 });

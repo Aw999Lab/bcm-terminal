@@ -166,6 +166,8 @@ describe('Issue #412 URL & secret validation utilities', () => {
       'https://gmgn.ai/sol/token/1',
       'https://birdeye.so/token/1',
       'https://binance.info/en',
+      'https://www.binance.org/en',
+      'https://academy.binance.vision/zh-CN',
       'https://github.com/Aw999Lab/bcm-terminal/releases',
     ]) {
       expect(validateAllowedExternalUrl(ok).ok, ok).toBe(true);

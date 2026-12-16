@@ -28,5 +28,4 @@ security-framework = "3"
 zbus = "5"
 
 [dev-dependencies]
-bcm-storage = { path = ".", features = ["ts-export"] }
 tempfile.workspace = true

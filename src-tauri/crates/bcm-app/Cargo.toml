@@ -10,7 +10,7 @@ default-run = "binance-copy-monitor"
 
 [lib]
 name = "bcm_app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "binance-copy-monitor"
@@ -26,6 +26,7 @@ ts-export = [
     "bcm-notify/ts-export",
     "bcm-storage/ts-export",
     "bcm-strategy/ts-export",
+    "tauri-plugin-bcm-android/ts-export",
 ]
 
 [build-dependencies]
@@ -51,13 +52,14 @@ zeroize.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tauri-plugin-updater = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
 [dev-dependencies]
-bcm-app = { path = ".", features = ["ts-export"] }
 rusqlite.workspace = true
 tauri = { version = "2.2", features = ["test"] }
 tempfile.workspace = true

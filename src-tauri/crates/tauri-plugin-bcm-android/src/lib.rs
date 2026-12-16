@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::{plugin::TauriPlugin, Manager, Runtime};
+#[cfg(feature = "ts-export")]
+use ts_rs::TS;
 use zeroize::Zeroizing;
 
 #[cfg(target_os = "android")]
@@ -9,6 +11,8 @@ use tauri::plugin::PluginHandle;
 const PLUGIN_IDENTIFIER: &str = "com.bcm.terminal.android";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct MobileMonitoringStatus {
     pub supported: bool,
@@ -17,6 +21,7 @@ pub struct MobileMonitoringStatus {
     pub ignoring_battery_optimizations: bool,
     pub sdk_int: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
     pub last_stop_reason: Option<String>,
 }
 
@@ -421,6 +426,16 @@ mod tests {
         assert!(json.contains(r#""ignoringBatteryOptimizations":false"#));
         assert!(json.contains(r#""sdkInt":34"#));
         assert!(json.contains(r#""lastStopReason":"timeout_data_sync_6h""#));
+
+        let st_none = MobileMonitoringStatus {
+            last_stop_reason: None,
+            ..st
+        };
+        let json_none = serde_json::to_string(&st_none).expect("serialize none");
+        assert!(
+            !json_none.contains("lastStopReason"),
+            "lastStopReason must be omitted when None, got: {json_none}"
+        );
     }
 
     #[test]

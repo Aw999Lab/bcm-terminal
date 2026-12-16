@@ -508,4 +508,67 @@ describe('dogfood scenario runner disconnect handling', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('attaches listeners via onPageAttached before hydration and catches cold-start reload CSP/page errors (#614)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-cold-start-reload-'));
+    const prevExitCode = process.exitCode;
+    try {
+      const listeners = {};
+      let reloaded = false;
+      const fakePage = {
+        on: vi.fn((event, handler) => {
+          listeners[event] = listeners[event] || [];
+          listeners[event].push(handler);
+        }),
+        reload: vi.fn(async () => {
+          reloaded = true;
+          for (const fn of listeners.console || []) {
+            fn({
+              type: () => 'error',
+              text: () =>
+                "Refused to load the script 'https://evil.example/boot.js' because it violates the following Content Security Policy directive",
+            });
+          }
+        }),
+        waitForFunction: vi.fn(async () => {}),
+        url: () => 'http://tauri.localhost/',
+        locator: () => ({ isVisible: async () => false }),
+        evaluate: async () => ({}),
+        bringToFront: async () => {},
+        screenshot: async () => {},
+        keyboard: { press: async () => {} },
+      };
+      const fakeBrowser = {
+        isConnected: () => true,
+        close: vi.fn(async () => {}),
+      };
+
+      const { runCli, executeScenarios } = await import('./run-scenarios.mjs');
+      await runCli(['--port', '19556', '--out', tmpDir, '--version', 'v0.5.37'], {
+        connectMainPage: async (_port, _timeout, opts) => {
+          opts?.onPageAttached?.(fakePage);
+          expect(fakePage.on).toHaveBeenCalledWith('console', expect.any(Function));
+          expect(fakePage.on).toHaveBeenCalledWith('pageerror', expect.any(Function));
+          expect(fakePage.on).toHaveBeenCalledWith('requestfailed', expect.any(Function));
+          return { browser: fakeBrowser, page: fakePage };
+        },
+        executeScenarios: (params) =>
+          executeScenarios({
+            ...params,
+            scenarios: [{ file: '01-ok.mjs', name: 'ok', run: async () => ({ ok: true }) }],
+          }),
+      });
+
+      expect(reloaded).toBe(true);
+      const report = JSON.parse(fs.readFileSync(path.join(tmpDir, 'report.json'), 'utf8'));
+      expect(report.status).toBe('failed');
+      const gate = report.scenarios.find((s) => s.name === 'console-errors-gate');
+      expect(gate).toBeDefined();
+      expect(gate.error).toMatch(/Content Security Policy/i);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prevExitCode;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1289,10 +1289,11 @@ impl Storage {
                 };
                 let alerts_int: i32 = row.get(4)?;
                 let phone_int: i32 = row.get(5)?;
+                let raw_avatar: Option<String> = row.get(2)?;
                 Ok(WatchedTraderRecord {
                     portfolio_id: row.get(0)?,
                     nickname: row.get(1)?,
-                    avatar_url: row.get(2)?,
+                    avatar_url: sanitize_trusted_media_url_opt(raw_avatar.as_deref()),
                     tier,
                     alerts_enabled: alerts_int != 0,
                     phone_call_enabled: phone_int != 0,
@@ -1884,11 +1885,12 @@ impl Storage {
             .query_map([], |row| {
                 let alerts_int: i32 = row.get(4)?;
                 let phone_int: i32 = row.get(5)?;
+                let raw_avatar: Option<String> = row.get(3)?;
                 Ok(WatchedSquareCreatorRecord {
                     author_id: row.get(0)?,
                     username: row.get(1)?,
                     author_name: row.get(2)?,
-                    avatar_url: row.get(3)?,
+                    avatar_url: sanitize_trusted_media_url_opt(raw_avatar.as_deref()),
                     alerts_enabled: alerts_int != 0,
                     phone_call_enabled: phone_int != 0,
                     last_seen_post_id: row.get(6)?,
@@ -3509,6 +3511,31 @@ mod tests {
         assert_eq!(
             good_row.avatar_url.as_deref(),
             Some("https://public.bnbstatic.com/good.png")
+        );
+
+        // Even if raw untrusted URLs are injected directly into SQLite after migration,
+        // list_watched_* read paths must sanitize them out instead of leaking dirty URLs.
+        {
+            let conn = migrated.lock_conn().expect("lock");
+            conn.execute_batch(
+                "
+                UPDATE watched_square_creators SET avatar_url = 'https://evil.read-bypass.example/a.png' WHERE author_id = 'dirty_host';
+                UPDATE watched_traders SET avatar_url = 'http://evil.read-bypass.example/t.png' WHERE portfolio_id = 'p_dirty';
+                ",
+            )
+            .expect("inject raw dirty rows");
+        }
+        let read_creators = migrated.list_watched_square_creators().expect("list creators");
+        assert_eq!(
+            read_creators.iter().find(|c| c.author_id == "dirty_host").unwrap().avatar_url,
+            None,
+            "Storage::list_watched_square_creators must sanitize dirty avatar_url on read"
+        );
+        let read_traders = migrated.list_watched_traders().expect("list traders");
+        assert_eq!(
+            read_traders.iter().find(|t| t.portfolio_id == "p_dirty").unwrap().avatar_url,
+            None,
+            "Storage::list_watched_traders must sanitize dirty avatar_url on read"
         );
     }
 

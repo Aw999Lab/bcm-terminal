@@ -18,5 +18,4 @@ tokio.workspace = true
 ts-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
-bcm-strategy = { path = ".", features = ["ts-export"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }

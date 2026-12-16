@@ -1038,7 +1038,7 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_bcm_android::init());
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let builder = if !is_sandbox {
         builder.plugin(tauri_plugin_updater::Builder::new().build())
     } else {

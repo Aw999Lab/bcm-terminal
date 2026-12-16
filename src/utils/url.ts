@@ -188,6 +188,8 @@ export const ALLOWED_EXTERNAL_DOMAINS = [
   'birdeye.so',
   'binance.com',
   'binance.info',
+  'binance.org',
+  'binance.vision',
   'github.com',
 ] as const;
 

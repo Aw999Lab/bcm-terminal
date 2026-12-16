@@ -254,7 +254,6 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "bcm-anomaly"
 version = "0.5.37"
 dependencies = [
- "bcm-anomaly",
  "bcm-core",
  "serde",
  "serde_json",
@@ -266,7 +265,6 @@ name = "bcm-app"
 version = "0.5.37"
 dependencies = [
  "bcm-anomaly",
- "bcm-app",
  "bcm-binance",
  "bcm-core",
  "bcm-notify",
@@ -295,7 +293,6 @@ name = "bcm-binance"
 version = "0.5.37"
 dependencies = [
  "bcm-anomaly",
- "bcm-binance",
  "bcm-core",
  "futures-util",
  "reqwest",
@@ -322,7 +319,6 @@ dependencies = [
 name = "bcm-core"
 version = "0.5.37"
 dependencies = [
- "bcm-core",
  "serde",
  "serde_json",
  "ts-rs",
@@ -335,7 +331,6 @@ version = "0.5.37"
 dependencies = [
  "bcm-binance",
  "bcm-core",
- "bcm-notify",
  "chrono",
  "futures-util",
  "reqwest",
@@ -354,7 +349,6 @@ version = "0.5.37"
 dependencies = [
  "bcm-anomaly",
  "bcm-core",
- "bcm-storage",
  "ring",
  "rusqlite",
  "security-framework",
@@ -374,7 +368,6 @@ version = "0.5.37"
 dependencies = [
  "bcm-binance",
  "bcm-core",
- "bcm-strategy",
  "reqwest",
  "serde",
  "serde_json",
@@ -3851,6 +3844,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-plugin",
+ "ts-rs",
  "zeroize",
 ]
 

@@ -24,7 +24,7 @@ debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
