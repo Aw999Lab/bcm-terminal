@@ -171,8 +171,8 @@ describe('AnomalyRadarView OI trend scales & 1H liquidation scope (#139)', () =>
     const liveLabels = await screen.findAllByText(/启动后实时累计/);
     expect(liveLabels).toHaveLength(2);
 
-    const longTipBtn = screen.getByRole('button', { name: '解释：1H 多单强平爆仓' });
-    const shortTipBtn = screen.getByRole('button', { name: '解释：1H 空单强平爆仓' });
+    const longTipBtn = screen.getByRole('button', { name: '解释：1h 多单强平爆仓' });
+    const shortTipBtn = screen.getByRole('button', { name: '解释：1h 空单强平爆仓' });
     await user.click(longTipBtn);
     const tip = await screen.findByRole('tooltip');
     expect(tip).toHaveTextContent('!forceOrder@arr');
@@ -191,7 +191,7 @@ describe('AnomalyRadarView OI trend scales & 1H liquidation scope (#139)', () =>
     });
     renderRadar(enhanced);
     expect(await screen.findAllByText('CoinGlass 汇总')).toHaveLength(2);
-    expect(screen.getAllByText(/当前币种跨所 1H 汇总/)).toHaveLength(2);
+    expect(screen.getAllByText(/当前币种跨所 1h 汇总/)).toHaveLength(2);
   });
 });
 
@@ -969,10 +969,10 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     });
     renderRadar(overview);
 
-    expect(await screen.findByText('ETHUSDT 1H 多单强平爆仓')).toBeInTheDocument();
-    expect(screen.getByText('ETHUSDT 1H 空单强平爆仓')).toBeInTheDocument();
+    expect(await screen.findByText('ETHUSDT 1h 多单强平爆仓')).toBeInTheDocument();
+    expect(screen.getByText('ETHUSDT 1h 空单强平爆仓')).toBeInTheDocument();
 
-    const longTipBtn = screen.getByRole('button', { name: '解释：1H 多单强平爆仓' });
+    const longTipBtn = screen.getByRole('button', { name: '解释：1h 多单强平爆仓' });
     await user.click(longTipBtn);
     const tip = await screen.findByRole('tooltip');
     expect(tip).toHaveTextContent('当前选中合约');
@@ -1323,8 +1323,8 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     expect(rangeEl).toHaveTextContent('97,095.44 ~ 97,432.92');
 
     // KPI titles keep wordBreak: keep-all so single-char CJK "爆\n仓" wrapping cannot occur
-    expect(screen.getByText('BTCUSDT 1H 多单强平爆仓')).toHaveStyle({ wordBreak: 'keep-all' });
-    expect(screen.getByText('BTCUSDT 1H 空单强平爆仓')).toHaveStyle({ wordBreak: 'keep-all' });
+    expect(screen.getByText('BTCUSDT 1h 多单强平爆仓')).toHaveStyle({ wordBreak: 'keep-all' });
+    expect(screen.getByText('BTCUSDT 1h 空单强平爆仓')).toHaveStyle({ wordBreak: 'keep-all' });
     expect(screen.getByText('BTCUSDT 合约持仓量 (OI)')).toHaveStyle({ wordBreak: 'keep-all' });
 
     const css = Array.from(document.querySelectorAll('style'))

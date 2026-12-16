@@ -339,6 +339,7 @@ pub async fn sync_futures_server_clock(
 pub struct FuturesMarketClient {
     pool: Arc<EndpointPool>,
     specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+    specs_inflight: Arc<tokio::sync::Mutex<()>>,
     clock: Arc<FuturesServerClock>,
 }
 
@@ -347,6 +348,7 @@ impl FuturesMarketClient {
         Self {
             pool,
             specs_cache: Arc::new(RwLock::new(HashMap::new())),
+            specs_inflight: Arc::new(tokio::sync::Mutex::new(())),
             clock: Arc::new(FuturesServerClock::new()),
         }
     }
@@ -358,6 +360,7 @@ impl FuturesMarketClient {
         Self {
             pool,
             specs_cache,
+            specs_inflight: Arc::new(tokio::sync::Mutex::new(())),
             clock: Arc::new(FuturesServerClock::new()),
         }
     }
@@ -370,8 +373,14 @@ impl FuturesMarketClient {
         Self {
             pool,
             specs_cache,
+            specs_inflight: Arc::new(tokio::sync::Mutex::new(())),
             clock,
         }
+    }
+
+    pub fn with_specs_inflight(mut self, specs_inflight: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.specs_inflight = specs_inflight;
+        self
     }
 
     pub fn server_now_ms(&self) -> i64 {
@@ -534,8 +543,31 @@ impl FuturesMarketClient {
         Ok(map)
     }
 
+    pub async fn get_or_fetch_exchange_specs(
+        &self,
+    ) -> Result<HashMap<String, SymbolTradeSpec>, BinanceNetError> {
+        {
+            let guard = self.specs_cache.read().await;
+            if !guard.is_empty() {
+                return Ok(guard.clone());
+            }
+        }
+        let _inflight_guard = self.specs_inflight.lock().await;
+        {
+            let guard = self.specs_cache.read().await;
+            if !guard.is_empty() {
+                return Ok(guard.clone());
+            }
+        }
+        self.fetch_exchange_specs().await
+    }
+
     pub async fn get_or_fetch_spec(&self, symbol: &str) -> SymbolTradeSpec {
         let sym = symbol.trim().to_ascii_uppercase();
+        if let Some(cached) = self.specs_cache.read().await.get(&sym).cloned() {
+            return cached;
+        }
+        let _inflight_guard = self.specs_inflight.lock().await;
         if let Some(cached) = self.specs_cache.read().await.get(&sym).cloned() {
             return cached;
         }
@@ -1173,5 +1205,55 @@ mod tests {
         assert_eq!(eth.max_qty, Some(10000.0));
         assert_eq!(eth.market_max_qty, Some(2000.0));
         assert_eq!(eth.effective_market_max_qty(), Some(2000.0));
+    }
+
+    #[tokio::test]
+    async fn test_issue_547_singleflight_exchange_specs_cold_cache() {
+        let lok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lok.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = lok.accept().await {
+                let h = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await.unwrap_or(0);
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = r#"{
+                        "symbols": [
+                            {"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","pricePrecision":1,"quantityPrecision":3,"filters":[]},
+                            {"symbol":"ETHUSDT","baseAsset":"ETH","quoteAsset":"USDT","pricePrecision":2,"quantityPrecision":3,"filters":[]}
+                        ]
+                    }"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = FuturesMarketClient::new(pool);
+        let syms = ["BTCUSDT", "ETHUSDT", "BTCUSDT", "ETHUSDT", "BTCUSDT", "ETHUSDT"];
+        let specs = futures_util::future::join_all(syms.iter().map(|s| client.get_or_fetch_spec(s))).await;
+        assert_eq!(specs[0].price_precision, 1);
+        assert_eq!(specs[1].price_precision, 2);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent cold get_or_fetch_spec calls must coalesce into 1 exchangeInfo request"
+        );
+        srv.abort();
     }
 }

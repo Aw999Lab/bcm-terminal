@@ -38,12 +38,11 @@ import {
 import type { AcademyJumpTarget } from './features/academy/lessons';
 import type { AcademyViewContext } from './features/academy/AcademyView';
 import { mergeElfAnomalies, mergeElfAnomaly } from './features/anomaly-radar/elfFeed';
-import {
-  type FuturesDerivativesCacheEntry,
-  type FuturesInterval,
-  type FuturesMarketCacheEntry,
-  type FuturesViewPrefs,
-  FuturesWorkspaceView,
+import type {
+  FuturesDerivativesCacheEntry,
+  FuturesInterval,
+  FuturesMarketCacheEntry,
+  FuturesViewPrefs,
 } from './features/futures/FuturesWorkspaceView';
 import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer';
 import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
@@ -61,6 +60,11 @@ import {
 } from './utils/storageNamespace';
 import { mapSymbolToUsdmChart, parseFuturesSymbolInput, resolveFuturesSymbolInput } from './utils/symbolInput';
 
+const FuturesWorkspaceView = lazyWithRetry(() =>
+  import('./features/futures/FuturesWorkspaceView').then((m) => ({
+    default: m.FuturesWorkspaceView,
+  })),
+);
 const CopyTradingView = lazyWithRetry(() =>
   import('./features/copy-trading/CopyTradingView').then((m) => ({
     default: m.CopyTradingView,
@@ -3320,44 +3324,55 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
       {section === 'futures' && (
         <ErrorBoundary scope="page" pageLabel="合约图表工作台" resetKey={`${section}:${activeSymbol}:${futuresInterval}`}>
-          <FuturesWorkspaceView
-            bridge={bridge}
-            settings={settings}
-            activeSymbol={activeSymbol}
-            onChangeSymbol={setActiveSymbol}
-            interval={futuresInterval}
-            onChangeInterval={setFuturesInterval}
-            getCachedMarket={getCachedMarket}
-            onCacheMarket={handleCacheMarket}
-            getCachedDerivatives={getCachedDerivatives}
-            onCacheDerivatives={handleCacheDerivatives}
-            initialViewPrefs={futuresViewPrefsRef.current}
-            onChangeViewPrefs={handleChangeViewPrefs}
-            tickerStore={tickerStore}
-            alertHistory={alertHistory}
-            watchedTraders={watchedTraders}
-            traderSnapshots={traderSnapshots}
-            benchmarkTraderId={benchmarkTraderId}
-            onChangeBenchmarkTrader={setBenchmarkTraderId}
-            elfAnomalies={elfAnomalies}
-            btcDerivatives={btcDerivatives}
-            onBtcDerivativesLoaded={handleBtcDerivativesLoaded}
-            bottomTab={bottomTab}
-            onChangeBottomTab={setBottomTab}
-            scrollToBottomSeq={futuresBottomJumpSeq}
-            traderOverlayJumpSeq={futuresTraderOverlayJumpSeq}
-            traderOverlayClearSeq={futuresTraderOverlayClearSeq}
-            resumeResyncSeq={resumeResyncSeq}
-            storageProfile={runtimeProfile.profile}
-            storageProfileReady={runtimeProfileLoaded}
-            onlineResyncSeq={onlineResyncSeq}
-            cacheEpoch={proxyCacheEpoch}
-            personalApiEpoch={personalApiEpoch}
-            isOffline={isOffline}
-            onNavigateCopy={handleNavigateCopy}
-            onNavigateData={handleNavigateData}
-            onOpenDrawer={handleOpenFuturesDrawer}
-          />
+          <Suspense
+            fallback={
+              <div
+                className="loading-state"
+                style={{ padding: 24, textAlign: 'center', color: 'var(--color-SecondaryText)' }}
+              >
+                正在加载合约图表工作台...
+              </div>
+            }
+          >
+            <FuturesWorkspaceView
+              bridge={bridge}
+              settings={settings}
+              activeSymbol={activeSymbol}
+              onChangeSymbol={setActiveSymbol}
+              interval={futuresInterval}
+              onChangeInterval={setFuturesInterval}
+              getCachedMarket={getCachedMarket}
+              onCacheMarket={handleCacheMarket}
+              getCachedDerivatives={getCachedDerivatives}
+              onCacheDerivatives={handleCacheDerivatives}
+              initialViewPrefs={futuresViewPrefsRef.current}
+              onChangeViewPrefs={handleChangeViewPrefs}
+              tickerStore={tickerStore}
+              alertHistory={alertHistory}
+              watchedTraders={watchedTraders}
+              traderSnapshots={traderSnapshots}
+              benchmarkTraderId={benchmarkTraderId}
+              onChangeBenchmarkTrader={setBenchmarkTraderId}
+              elfAnomalies={elfAnomalies}
+              btcDerivatives={btcDerivatives}
+              onBtcDerivativesLoaded={handleBtcDerivativesLoaded}
+              bottomTab={bottomTab}
+              onChangeBottomTab={setBottomTab}
+              scrollToBottomSeq={futuresBottomJumpSeq}
+              traderOverlayJumpSeq={futuresTraderOverlayJumpSeq}
+              traderOverlayClearSeq={futuresTraderOverlayClearSeq}
+              resumeResyncSeq={resumeResyncSeq}
+              storageProfile={runtimeProfile.profile}
+              storageProfileReady={runtimeProfileLoaded}
+              onlineResyncSeq={onlineResyncSeq}
+              cacheEpoch={proxyCacheEpoch}
+              personalApiEpoch={personalApiEpoch}
+              isOffline={isOffline}
+              onNavigateCopy={handleNavigateCopy}
+              onNavigateData={handleNavigateData}
+              onOpenDrawer={handleOpenFuturesDrawer}
+            />
+          </Suspense>
         </ErrorBoundary>
       )}
 

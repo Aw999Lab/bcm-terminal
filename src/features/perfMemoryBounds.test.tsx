@@ -191,14 +191,14 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
 
     // 4) Visit AI 策略 -> fetches state & secrets once; switch away and back -> skips duplicate calls
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
     await waitFor(() => {
       expect(getStrategyState).toHaveBeenCalledTimes(1);
       expect(getSecretStatus).toHaveBeenCalledTimes(1);
     });
     await user.click(screen.getByRole('button', { name: '合约' }));
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
     expect(getStrategyState).toHaveBeenCalledTimes(1);
     expect(getSecretStatus).toHaveBeenCalledTimes(1);
   }, 30000);

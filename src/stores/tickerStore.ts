@@ -149,3 +149,37 @@ export function useTicker(
   );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
+
+/**
+ * Subscribe to the first available symbol among candidate ticker keys with a single
+ * `useSyncExternalStore` subscription (deduplicating identical candidate symbols).
+ */
+export function useFirstTicker(
+  store: TickerStore | undefined,
+  candidates: readonly string[],
+): TickerTick | undefined {
+  const key = candidates
+    .map((s) => s.trim().toUpperCase())
+    .filter((s, idx, arr) => Boolean(s) && arr.indexOf(s) === idx)
+    .join('\0');
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!store || !key) return () => {};
+      const syms = key.split('\0');
+      const unsubs = syms.map((s) => store.subscribeSymbol(s, onStoreChange));
+      return () => {
+        for (const unsub of unsubs) unsub();
+      };
+    },
+    [store, key],
+  );
+  const getSnapshot = useCallback(() => {
+    if (!store || !key) return undefined;
+    for (const s of key.split('\0')) {
+      const tick = store.getTick(s);
+      if (tick) return tick;
+    }
+    return undefined;
+  }, [store, key]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}

@@ -895,6 +895,10 @@ export const CopyTradingView = memo(function CopyTradingView({
     () => sortLobbyCards(displayedItems, displayDataType),
     [displayedItems, displayDataType],
   );
+  const watchedByPortfolioId = useMemo(
+    () => new Map(watched.map((w) => [w.portfolio_id, w])),
+    [watched],
+  );
   const hasMoreLobby =
     hasLiveLobbyResult && !lobbyState.noMorePages && lobbyState.total > lobbyState.items.length;
 
@@ -1180,7 +1184,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   };
 
   const renderTraderCard = (card: LobbyTraderCard, cardTimeRange: string) => {
-    const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
+    const isWatched = watchedByPortfolioId.has(card.portfolio_id);
     const localizedTags = formatTraderTagEntries(card.tags);
     const roiText = formatSignedPct(card.roi, 2);
     const pnlPositive = isDisplayNonNegative(card.pnl, 0);
@@ -1386,6 +1390,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                 type="button"
                 className="bn-btn-gray"
                 aria-label={isWatched ? `已监控 ${card.nickname}，点击取消监控` : `加入监控 ${card.nickname}`}
+                title={isWatched ? '点击取消监控' : '加入观察池 (15s 静默轮询，不拨打电话)'}
                 disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
                 style={{ height: 34, fontWeight: 600 }}
                 onClick={() => void handleToggleCardWatch(card, isWatched)}
@@ -1934,7 +1939,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                   flexWrap: 'wrap',
                 }}
               >
-                <span>部分监控带单员已开启电话叫醒，但全局语音电话总开关当前处于关闭状态。</span>
+                <span>部分监控带单员已开启语音电话直呼，但全局语音电话总开关当前处于关闭状态。</span>
                 <button type="button" className="bn-tiny-btn" onClick={onOpenNotifySettings}>
                   去开启电话总开关
                 </button>
@@ -2050,7 +2055,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                   </th>
                   <th className="num-col">持仓数</th>
                   <th className="num-col">名义 / 实际杠杆</th>
-                  <th>电话叫醒</th>
+                  <th>语音电话直呼</th>
                   <th>操作</th>
                 </tr>
               </thead>

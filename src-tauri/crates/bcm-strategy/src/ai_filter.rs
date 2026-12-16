@@ -427,6 +427,19 @@ pub async fn evaluate_with_ai_context_with_proxy(
     .await
 }
 
+fn merge_crowding_guard(mut verdict: AiVerdict, crowding_guard: Option<&AiVerdict>) -> AiVerdict {
+    if let Some(guard) = crowding_guard {
+        if guard.decision == AiDecision::Reject {
+            return guard.clone();
+        }
+        if guard.decision == AiDecision::ReduceHalf && verdict.decision == AiDecision::Allow {
+            verdict.decision = AiDecision::ReduceHalf;
+            verdict.reason = format!("{}（{}）", verdict.reason, guard.reason);
+        }
+    }
+    verdict
+}
+
 /// Full-context AI signal filter with live derivatives microstructure (OI, funding, basis, top L/S, taker flow)
 /// plus deterministic 0-token crowding pre-veto.
 #[allow(clippy::too_many_arguments)]
@@ -461,23 +474,29 @@ pub async fn evaluate_with_ai_full_context_with_proxy(
     }
 
     let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) else {
-        return AiVerdict {
-            decision: AiDecision::Allow,
-            confidence: 0.0,
-            reason: "未配置 AI API Key，安全降级为量化规则放行".into(),
-            used_fallback: true,
-        };
+        return merge_crowding_guard(
+            AiVerdict {
+                decision: AiDecision::Allow,
+                confidence: 0.0,
+                reason: "未配置 AI API Key，安全降级为量化规则放行".into(),
+                used_fallback: true,
+            },
+            crowding_guard.as_ref(),
+        );
     };
 
     let endpoint_url = match crate::risk::validate_ai_endpoint_url(&cfg.endpoint_url) {
         Ok(u) => u,
         Err(err) => {
-            return AiVerdict {
-                decision: AiDecision::Allow,
-                confidence: 0.0,
-                reason: format!("AI 接口地址未通过 HTTPS 安全校验，已拦截请求并降级放行: {err}"),
-                used_fallback: true,
-            };
+            return merge_crowding_guard(
+                AiVerdict {
+                    decision: AiDecision::Allow,
+                    confidence: 0.0,
+                    reason: format!("AI 接口地址未通过 HTTPS 安全校验，已拦截请求并降级放行: {err}"),
+                    used_fallback: true,
+                },
+                crowding_guard.as_ref(),
+            );
         }
     };
 
@@ -491,12 +510,15 @@ pub async fn evaluate_with_ai_full_context_with_proxy(
     {
         Ok(c) => c,
         Err(reason) => {
-            return AiVerdict {
-                decision: AiDecision::Allow,
-                confidence: 0.0,
-                reason: format!("{reason}，降级放行"),
-                used_fallback: true,
-            }
+            return merge_crowding_guard(
+                AiVerdict {
+                    decision: AiDecision::Allow,
+                    confidence: 0.0,
+                    reason: format!("{reason}，降级放行"),
+                    used_fallback: true,
+                },
+                crowding_guard.as_ref(),
+            );
         }
     };
 
@@ -545,45 +567,48 @@ pub async fn evaluate_with_ai_full_context_with_proxy(
     {
         Ok(r) => r,
         Err(e) => {
-            return AiVerdict {
-                decision: AiDecision::Allow,
-                confidence: 0.0,
-                reason: format!(
-                    "AI 接口超时或网络失败，降级按风控放行: {}",
-                    e.without_url()
-                ),
-                used_fallback: true,
-            }
+            return merge_crowding_guard(
+                AiVerdict {
+                    decision: AiDecision::Allow,
+                    confidence: 0.0,
+                    reason: format!(
+                        "AI 接口超时或网络失败，降级按风控放行: {}",
+                        e.without_url()
+                    ),
+                    used_fallback: true,
+                },
+                crowding_guard.as_ref(),
+            );
         }
     };
 
     if !resp.status().is_success() {
         let code = resp.status();
-        return AiVerdict {
-            decision: AiDecision::Allow,
-            confidence: 0.0,
-            reason: format!("AI 接口返回 HTTP {code}，降级放行"),
-            used_fallback: true,
-        };
+        return merge_crowding_guard(
+            AiVerdict {
+                decision: AiDecision::Allow,
+                confidence: 0.0,
+                reason: format!("AI 接口返回 HTTP {code}，降级放行"),
+                used_fallback: true,
+            },
+            crowding_guard.as_ref(),
+        );
     }
 
     let Ok(root) = resp.json::<Value>().await else {
-        return AiVerdict {
-            decision: AiDecision::Allow,
-            confidence: 0.0,
-            reason: "AI 返回非 JSON，降级放行".into(),
-            used_fallback: true,
-        };
+        return merge_crowding_guard(
+            AiVerdict {
+                decision: AiDecision::Allow,
+                confidence: 0.0,
+                reason: "AI 返回非 JSON，降级放行".into(),
+                used_fallback: true,
+            },
+            crowding_guard.as_ref(),
+        );
     };
 
-    let mut verdict = parse_ai_completion_json(&root);
-    if let Some(ref guard) = crowding_guard {
-        if guard.decision == AiDecision::ReduceHalf && verdict.decision == AiDecision::Allow {
-            verdict.decision = AiDecision::ReduceHalf;
-            verdict.reason = format!("{}（{}）", verdict.reason, guard.reason);
-        }
-    }
-    verdict
+    let verdict = parse_ai_completion_json(&root);
+    merge_crowding_guard(verdict, crowding_guard.as_ref())
 }
 
 fn extract_ai_json_value(content: &str) -> Option<Value> {
@@ -1129,5 +1154,127 @@ mod tests {
             hits_before,
             "cooled-down OKX host must skip HTTP requests immediately"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_632_ai_fallback_paths_preserve_crowding_reduce_half() {
+        let crowded_top = MarketMicrostructureContext {
+            funding_rate_pct: 0.0011,
+            basis_pct: 0.028,
+            current_oi_usdt: 40_000_000.0,
+            oi_change_1h_pct: 0.9,
+            oi_change_4h_pct: 3.49,
+            top_trader_long_pct: 71.2,
+            top_trader_ls_ratio: 2.47,
+            taker_bs_ratio: 0.92,
+            okx_funding_rate_pct: None,
+        };
+        let sig = StrategySignal {
+            regime: MarketRegime::Trending,
+            action: SignalAction::OpenLong,
+            stop_price: Some(90_000.0),
+            take_profit_price: Some(96_000.0),
+            reason: "突破多".into(),
+            sub_mode: None,
+        };
+
+        // 1) Missing API key with enabled=true must still preserve ReduceHalf
+        let cfg_missing_key = AiFilterConfig {
+            enabled: true,
+            endpoint_url: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o-mini".into(),
+            timeout_secs: 2,
+        };
+        let v1 = evaluate_with_ai_full_context_with_proxy(
+            &cfg_missing_key,
+            None,
+            "BTCUSDT",
+            StrategyPreset::TrendBreakout,
+            &sig,
+            92_000.0,
+            None,
+            Some(&crowded_top),
+            &ProxyMode::DirectFirstAuto,
+        )
+        .await;
+        assert_eq!(v1.decision, AiDecision::ReduceHalf);
+        assert!(v1.used_fallback);
+
+        // 2) Invalid URL with enabled=true must still preserve ReduceHalf
+        let cfg_bad_url = AiFilterConfig {
+            enabled: true,
+            endpoint_url: "http://not-local.example.com/v1/chat/completions".into(),
+            model: "gpt-4o-mini".into(),
+            timeout_secs: 2,
+        };
+        let v2 = evaluate_with_ai_full_context_with_proxy(
+            &cfg_bad_url,
+            Some("sk-test"),
+            "BTCUSDT",
+            StrategyPreset::TrendBreakout,
+            &sig,
+            92_000.0,
+            None,
+            Some(&crowded_top),
+            &ProxyMode::DirectFirstAuto,
+        )
+        .await;
+        assert_eq!(v2.decision, AiDecision::ReduceHalf);
+        assert!(v2.used_fallback);
+
+        // 3) HTTP 500 and non-JSON from mock AI endpoint must still preserve ReduceHalf
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let idx = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = if idx == 0 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json"
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let cfg_srv = AiFilterConfig {
+            enabled: true,
+            endpoint_url: format!("http://{addr}/v1/chat/completions"),
+            model: "gpt-4o-mini".into(),
+            timeout_secs: 2,
+        };
+        let v3 = evaluate_with_ai_full_context_with_proxy(
+            &cfg_srv,
+            Some("sk-test"),
+            "BTCUSDT",
+            StrategyPreset::TrendBreakout,
+            &sig,
+            92_000.0,
+            None,
+            Some(&crowded_top),
+            &ProxyMode::DirectFirstAuto,
+        )
+        .await;
+        assert_eq!(v3.decision, AiDecision::ReduceHalf);
+        assert!(v3.used_fallback);
+
+        let v4 = evaluate_with_ai_full_context_with_proxy(
+            &cfg_srv,
+            Some("sk-test"),
+            "BTCUSDT",
+            StrategyPreset::TrendBreakout,
+            &sig,
+            92_000.0,
+            None,
+            Some(&crowded_top),
+            &ProxyMode::DirectFirstAuto,
+        )
+        .await;
+        assert_eq!(v4.decision, AiDecision::ReduceHalf);
+        assert!(v4.used_fallback);
+        srv.abort();
     }
 }

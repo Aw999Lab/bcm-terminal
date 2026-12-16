@@ -429,8 +429,8 @@ describe('Bundle regression tests (#276, #294, #304, #268, #287, #323)', () => {
       expect(crosshairBtn).toHaveAttribute('aria-pressed', 'false');
 
       // #304: Static sizer tags use micro-badge, not .bn-tiny-btn
-      expect(screen.getByText('全仓').className).toContain('micro-badge');
-      expect(screen.getByText('全仓').className).not.toContain('bn-tiny-btn');
+      expect(screen.getByText('演示估算 · 1.00x').className).toContain('micro-badge');
+      expect(screen.getByText('演示估算 · 1.00x').className).not.toContain('bn-tiny-btn');
     } finally {
       getContextSpy.mockRestore();
     }

@@ -694,42 +694,58 @@ impl CopyTradeClient {
     ) -> Result<TraderRangeStats, BinanceNetError> {
         let perf_root = perf_res?;
         ensure_bapi_ok(&perf_root, "lead-portfolio/performance")?;
-        let chart_root = chart_res?;
-        ensure_bapi_ok(&chart_root, "lead-portfolio/chart-data")?;
-        let coin_root = coin_res?;
-        ensure_bapi_ok(&coin_root, "lead-portfolio/performance/coin")?;
 
         let perf_data = perf_root.get("data").unwrap_or(&Value::Null);
 
-        let roi_curve: Vec<SparklinePoint> = chart_root
-            .get("data")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|pt| SparklinePoint {
-                        timestamp_ms: num_i64(pt.get("dateTime")),
-                        value: num_f64(pt.get("value")),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let coin_preferences: Vec<CoinPreferenceItem> = coin_root
-            .get("data")
-            .and_then(|v| v.get("data"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let asset = item.get("asset")?.as_str()?.to_string();
-                        Some(CoinPreferenceItem {
-                            asset,
-                            ratio_pct: num_f64(item.get("volume")),
+        let roi_curve: Vec<SparklinePoint> = match chart_res.and_then(|root| {
+            ensure_bapi_ok(&root, "lead-portfolio/chart-data")?;
+            Ok(root)
+        }) {
+            Ok(chart_root) => chart_root
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|pt| SparklinePoint {
+                            timestamp_ms: num_i64(pt.get("dateTime")),
+                            value: num_f64(pt.get("value")),
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(err) => {
+                eprintln!("[bcm-binance] lead-portfolio/chart-data degraded to empty curve: {err}");
+                Vec::new()
+            }
+        };
+
+        let coin_preferences: Vec<CoinPreferenceItem> = match coin_res.and_then(|root| {
+            ensure_bapi_ok(&root, "lead-portfolio/performance/coin")?;
+            Ok(root)
+        }) {
+            Ok(coin_root) => coin_root
+                .get("data")
+                .and_then(|v| v.get("data"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let asset = item.get("asset")?.as_str()?.to_string();
+                            Some(CoinPreferenceItem {
+                                asset,
+                                ratio_pct: num_f64(item.get("volume")),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(err) => {
+                eprintln!(
+                    "[bcm-binance] lead-portfolio/performance/coin degraded to empty preferences: {err}"
+                );
+                Vec::new()
+            }
+        };
 
         Ok(TraderRangeStats {
             time_range: range.to_string(),
@@ -3616,5 +3632,48 @@ mod tests {
         let val = serde_json::to_value(&parsed[0]).expect("serialize TraderPosition");
         assert!(val["unrealized_pnl"].is_number(), "got {val}");
         assert!(val["roe_pct"].is_number(), "got {val}");
+    }
+
+    #[test]
+    fn test_issue_632_auxiliary_chart_or_coin_failure_degrades_without_failing_stats() {
+        let perf_ok = json!({
+            "code": "000000",
+            "data": {
+                "roi": 42.5,
+                "pnl": 12000.0,
+                "mdd": 4.2,
+                "winRate": 68.0,
+                "sharpRatio": 2.1,
+                "winOrders": 15,
+                "totalOrder": 22
+            }
+        });
+        let chart_err = Err(BinanceNetError::AllEndpointsFailed("HTTP 500".into()));
+        let coin_bad_code = Ok(json!({ "code": "999999", "message": "temporary error" }));
+
+        let stats = CopyTradeClient::parse_range_stats_results(
+            "30D",
+            None,
+            Ok(perf_ok.clone()),
+            chart_err,
+            coin_bad_code,
+            1_796_000_000_000,
+        )
+        .expect("chart/coin auxiliary failure must degrade instead of failing TraderRangeStats");
+        assert!((stats.roi_30d - 42.5).abs() < 1e-6);
+        assert!((stats.pnl_30d - 12000.0).abs() < 1e-6);
+        assert!(stats.roi_curve.is_empty());
+        assert!(stats.coin_preferences.is_empty());
+
+        // Core performance failure must still propagate error
+        let perf_fail = CopyTradeClient::parse_range_stats_results(
+            "30D",
+            None,
+            Err(BinanceNetError::AllEndpointsFailed("HTTP 500".into())),
+            Ok(json!({ "code": "000000", "data": [] })),
+            Ok(json!({ "code": "000000", "data": { "data": [] } })),
+            1_796_000_000_000,
+        );
+        assert!(perf_fail.is_err());
     }
 }

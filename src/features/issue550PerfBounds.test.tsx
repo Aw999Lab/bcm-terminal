@@ -444,6 +444,10 @@ describe('Issue #550 performance bounds, coalescing, and cold startup deferral',
       />,
     );
 
+    await screen.findAllByRole('img', { name: /配图/ });
+    while (screen.queryByRole('button', { name: /展开更多本地动态/ })) {
+      await user.click(screen.getByRole('button', { name: /展开更多本地动态/ }));
+    }
     const imgs = await screen.findAllByRole('img', { name: /配图/ });
     expect(imgs.length).toBe(202);
     const lightboxThumbBtn = imgs[201].closest('button')!;

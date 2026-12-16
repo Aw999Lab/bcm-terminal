@@ -2631,7 +2631,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
 
     // 1) Run 6-preset backtest comparison
     await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
@@ -2661,7 +2661,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(bridge.triggerStrategyKillSwitch).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '确认一键全平' }));
     expect(bridge.triggerStrategyKillSwitch).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText('已熔断 (Kill Switch)')).toBeInTheDocument();
+    expect(await screen.findByText('已触发紧急熔断')).toBeInTheDocument();
 
     // 3) Expand Testnet API & AI Filter drawer and save + test Testnet connectivity
     await user.click(screen.getByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
@@ -3073,7 +3073,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
 
     const riskInput = screen.getByLabelText(/单笔最大止损风险/) as HTMLInputElement;
     const levInput = screen.getByLabelText(/最大杠杆上限/) as HTMLInputElement;
@@ -3146,7 +3146,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const { container } = render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
 
     expect(container.querySelector('.as-container')).toBeTruthy();
     expect(container.querySelector('.as-portfolio-grid')).toBeTruthy();
@@ -3492,7 +3492,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect((await screen.findAllByText('首席操盘手')).length).toBeGreaterThan(0);
 
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
     expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
 
@@ -3595,7 +3595,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // Switch to SOLUSDT (snapshot stays in flight), then immediately switch to AI 策略
     await user.click(screen.getByRole('button', { name: /SOLUSDT/ }));
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
 
     // Return to 合约 and switch back to BTCUSDT: BTCUSDT cache must still have BTC spec/precision
     await user.click(screen.getByRole('button', { name: '合约' }));
@@ -7097,7 +7097,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
-    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安测试网 \(Testnet\) 自动托管/)).toBeInTheDocument();
 
     // 1) Configure EventDrivenAoying + catalyst bias + note and save
     await user.selectOptions(screen.getByLabelText('主执行策略预设'), 'EventDrivenAoying');

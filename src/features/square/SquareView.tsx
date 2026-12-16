@@ -22,7 +22,7 @@ import {
   trapFocusKeyDown,
   tryFocusSearchInput,
 } from '../../design-system/a11y';
-import { type TickerStore, useTicker } from '../../stores/tickerStore';
+import { type TickerStore, useFirstTicker } from '../../stores/tickerStore';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import {
   formatLocaleNumber,
@@ -249,10 +249,11 @@ const SquareCoinTagButton = memo(function SquareCoinTagButton({
   tickerStore?: TickerStore;
   onJumpToFuturesChart: (symbol: string) => void;
 }) {
-  const directTick = useTicker(tickerStore, tag.futures_symbol);
-  const usdtTick = useTicker(tickerStore, `${tag.code}USDT`);
-  const k1000Tick = useTicker(tickerStore, `1000${tag.code}USDT`);
-  const liveTick = directTick ?? usdtTick ?? k1000Tick;
+  const liveTick = useFirstTicker(tickerStore, [
+    tag.futures_symbol,
+    `${tag.code}USDT`,
+    `1000${tag.code}USDT`,
+  ]);
 
   let livePct: number | null = null;
   if (
@@ -1066,15 +1067,56 @@ export const SquareView = memo(function SquareView({
     }
   };
 
+  const DEFAULT_VISIBLE_POST_WINDOW = 36;
+  const DEFAULT_COMMENT_WINDOW = 40;
+  const [postRenderLimit, setPostRenderLimit] = useState<number>(DEFAULT_VISIBLE_POST_WINDOW);
+  const [commentRenderLimit, setCommentRenderLimit] = useState<number>(DEFAULT_COMMENT_WINDOW);
+
+  const watchedCreatorIndex = useMemo(() => {
+    const byCid = new Map<string, WatchedSquareCreatorRecord>();
+    const byUsername = new Map<string, WatchedSquareCreatorRecord>();
+    const byAuthorName = new Map<string, WatchedSquareCreatorRecord>();
+    const byAuthorId = new Map<string, WatchedSquareCreatorRecord>();
+    for (const c of watchedCreators) {
+      const aid = c.author_id.trim();
+      if (aid) {
+        byAuthorId.set(aid, c);
+        const lower = aid.toLowerCase();
+        if (!byCid.has(lower)) byCid.set(lower, c);
+      }
+      const uname = c.username.trim().toLowerCase();
+      if (uname && !byUsername.has(uname)) byUsername.set(uname, c);
+      const aname = c.author_name.trim().toLowerCase();
+      if (aname && !byAuthorName.has(aname)) byAuthorName.set(aname, c);
+    }
+    return { byCid, byUsername, byAuthorName, byAuthorId };
+  }, [watchedCreators]);
+
+  const findWatchedCreatorForPost = useCallback(
+    (post: SquarePost): WatchedSquareCreatorRecord | undefined => {
+      const postAid = post.author_id.toLowerCase();
+      const postUname = post.username.toLowerCase();
+      const postAname = post.author_name.toLowerCase();
+      return (
+        (postAid ? watchedCreatorIndex.byCid.get(postAid) : undefined) ??
+        (postUname ? watchedCreatorIndex.byCid.get(postUname) : undefined) ??
+        (postAname ? watchedCreatorIndex.byCid.get(postAname) : undefined) ??
+        (postUname ? watchedCreatorIndex.byUsername.get(postUname) : undefined) ??
+        (postAname ? watchedCreatorIndex.byAuthorName.get(postAname) : undefined)
+      );
+    },
+    [watchedCreatorIndex],
+  );
+
   const isPostAuthorWatched = useCallback(
-    (post: SquarePost) => watchedCreators.some((c) => matchesCreatorRecord(post, c)),
-    [watchedCreators],
+    (post: SquarePost) => Boolean(findWatchedCreatorForPost(post)),
+    [findWatchedCreatorForPost],
   );
 
   const getPostWatchLockKey = (post: SquarePost) => post.author_id || post.username;
 
   const handleToggleWatchFromPost = async (post: SquarePost) => {
-    const existing = watchedCreators.find((c) => matchesCreatorRecord(post, c));
+    const existing = findWatchedCreatorForPost(post);
     const lockKey = existing?.author_id ?? getPostWatchLockKey(post);
     if (pendingWatchRef.current.has(lockKey)) return;
     pendingWatchRef.current.add(lockKey);
@@ -1267,10 +1309,10 @@ export const SquareView = memo(function SquareView({
         .filter((p) => {
           if (activeCoin && !postMatchesSquareCoin(p, activeCoin)) return false;
           if (selectedCreatorFilter) {
-            const target = watchedCreators.find((c) => c.author_id === selectedCreatorFilter);
+            const target = watchedCreatorIndex.byAuthorId.get(selectedCreatorFilter);
             if (target) return matchesCreatorRecord(p, target);
           }
-          return watchedCreators.some((c) => matchesCreatorRecord(p, c));
+          return Boolean(findWatchedCreatorForPost(p));
         })
         .sort((a, b) => b.published_at_sec - a.published_at_sec);
     } else {
@@ -1296,21 +1338,39 @@ export const SquareView = memo(function SquareView({
     feedPosts,
     cachedPosts,
     selectedCoin,
-    watchedCreators,
+    watchedCreatorIndex,
+    findWatchedCreatorForPost,
     selectedCreatorFilter,
     debouncedKeyword,
   ]);
+
+  useEffect(() => {
+    setPostRenderLimit(DEFAULT_VISIBLE_POST_WINDOW);
+  }, [leftTab, selectedCoin, selectedCreatorFilter, debouncedKeyword]);
+
+  useEffect(() => {
+    setCommentRenderLimit(DEFAULT_COMMENT_WINDOW);
+  }, [detailPost?.id]);
+
+  const renderedPosts = useMemo(
+    () => visiblePosts.slice(0, postRenderLimit),
+    [visiblePosts, postRenderLimit],
+  );
+  const renderedComments = useMemo(
+    () => comments.slice(0, commentRenderLimit),
+    [comments, commentRenderLimit],
+  );
 
   const postPreviewById = useMemo(() => {
     const map = new Map<
       string,
       { segments: SquareTextSegment[]; truncated: boolean; formattedTitle: string }
     >();
-    for (const post of visiblePosts) {
+    for (const post of renderedPosts) {
       map.set(post.id, getSquarePostPreview(post));
     }
     return map;
-  }, [visiblePosts]);
+  }, [renderedPosts]);
 
   const discoveredAuthors = useMemo(() => {
     const map = new Map<string, SquarePost>();
@@ -1908,7 +1968,7 @@ export const SquareView = memo(function SquareView({
                     style={{ height: 30, fontSize: 12 }}
                     disabled={Boolean(
                       pendingWatchKeys[
-                        watchedCreators.find((c) => matchesCreatorRecord(detailPost, c))?.author_id ??
+                        findWatchedCreatorForPost(detailPost)?.author_id ??
                           getPostWatchLockKey(detailPost)
                       ],
                     )}
@@ -2041,7 +2101,7 @@ export const SquareView = memo(function SquareView({
                   </div>
                 )}
 
-                {comments.map((cmt) => (
+                {renderedComments.map((cmt) => (
                   <div
                     key={cmt.comment_id}
                     style={{
@@ -2110,6 +2170,18 @@ export const SquareView = memo(function SquareView({
                     </div>
                   </div>
                 ))}
+
+                {comments.length > commentRenderLimit && (
+                  <div style={{ padding: '12px 20px', textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      onClick={() => setCommentRenderLimit((n) => n + DEFAULT_COMMENT_WINDOW)}
+                    >
+                      展开更多评论（剩余 {comments.length - commentRenderLimit} 条）
+                    </button>
+                  </div>
+                )}
 
                 {hasMoreComments && comments.length < MAX_SQUARE_COMMENTS && (
                   <div style={{ padding: 16, textAlign: 'center' }}>
@@ -2336,8 +2408,9 @@ export const SquareView = memo(function SquareView({
                 );
               })()}
 
-              {visiblePosts.map((post) => {
-                const watched = isPostAuthorWatched(post);
+              {renderedPosts.map((post) => {
+                const matchedCreator = findWatchedCreatorForPost(post);
+                const watched = Boolean(matchedCreator);
                 const preview = postPreviewById.get(post.id);
                 const previewSegments = preview?.segments ?? [];
                 const isBodyTruncated = preview?.truncated ?? false;
@@ -2377,8 +2450,7 @@ export const SquareView = memo(function SquareView({
                         style={{ height: 26, fontSize: 11, padding: '0 10px', flexShrink: 0 }}
                         disabled={Boolean(
                           pendingWatchKeys[
-                            watchedCreators.find((c) => matchesCreatorRecord(post, c))?.author_id ??
-                              getPostWatchLockKey(post)
+                            matchedCreator?.author_id ?? getPostWatchLockKey(post)
                           ],
                         )}
                         onClick={(ev) => {
@@ -2431,6 +2503,18 @@ export const SquareView = memo(function SquareView({
                   </article>
                 );
               })}
+
+              {visiblePosts.length > postRenderLimit && (
+                <div style={{ display: 'flex', justifyContent: 'center', marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => setPostRenderLimit((n) => n + DEFAULT_VISIBLE_POST_WINDOW)}
+                  >
+                    展开更多本地动态（剩余 {visiblePosts.length - postRenderLimit} 条）
+                  </button>
+                </div>
+              )}
 
               {hasMoreFeed &&
                 feedPosts.length < MAX_SQUARE_FEED_POSTS &&
@@ -2745,7 +2829,7 @@ export const SquareView = memo(function SquareView({
                         style={{ height: 24, fontSize: 11, flexShrink: 0 }}
                         disabled={Boolean(
                           pendingWatchKeys[
-                            watchedCreators.find((c) => matchesCreatorRecord(p, c))?.author_id ??
+                            findWatchedCreatorForPost(p)?.author_id ??
                               getPostWatchLockKey(p)
                           ],
                         )}

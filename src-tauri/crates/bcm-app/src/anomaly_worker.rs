@@ -681,13 +681,13 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                             epoch_changed = true;
                             break;
                         }
-                        let sym_client = state_poll.derivatives_client().await;
                         match state_poll
-                            .get_or_fetch_derivatives_overview_with_client(
-                                &sym_client,
+                            .get_or_fetch_derivatives_overview_with_funding_snapshot(
+                                &client,
                                 focus_sym,
                                 "5m",
-                                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+                                AppCoreState::DERIVATIVES_POLLER_CACHE_TTL_MS,
+                                &rates,
                             )
                             .await
                         {

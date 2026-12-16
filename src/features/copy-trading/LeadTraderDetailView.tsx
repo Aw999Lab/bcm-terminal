@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import './copyTrading.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
@@ -376,18 +376,34 @@ export function LeadTraderDetailView({
 
   const levDisplay = formatLeverageSummaryDisplay(snapshot);
 
-  const totalCoinWeight =
-    snapshot.coin_preferences.reduce(
-      (acc, c) => acc + (isFiniteNumber(c.ratio_pct) && c.ratio_pct > 0 ? c.ratio_pct : 0),
-      0,
-    ) || 100;
+  const DEFAULT_DETAIL_LIST_LIMIT = 40;
+  const [timelineLimit, setTimelineLimit] = useState<number>(DEFAULT_DETAIL_LIST_LIMIT);
+  const [posHistLimit, setPosHistLimit] = useState<number>(DEFAULT_DETAIL_LIST_LIMIT);
+  const [ordersLimit, setOrdersLimit] = useState<number>(DEFAULT_DETAIL_LIST_LIMIT);
+
+  useEffect(() => {
+    setTimelineLimit(DEFAULT_DETAIL_LIST_LIMIT);
+    setPosHistLimit(DEFAULT_DETAIL_LIST_LIMIT);
+    setOrdersLimit(DEFAULT_DETAIL_LIST_LIMIT);
+  }, [snapshot.portfolio_id]);
+
+  const totalCoinWeight = useMemo(
+    () =>
+      snapshot.coin_preferences.reduce(
+        (acc, c) => acc + (isFiniteNumber(c.ratio_pct) && c.ratio_pct > 0 ? c.ratio_pct : 0),
+        0,
+      ) || 100,
+    [snapshot.coin_preferences],
+  );
   let cumulativeDash = 0;
 
   const primaryStatusLabel = snapshot.position_show ? '公开实盘' : '隐藏穿透';
-  const redundantDetailTags = new Set(['公开实盘', '隐藏穿透', '隐藏仓位已穿透']);
-  const localizedTags = formatTraderTagEntries(snapshot.tags).filter(
-    (tag) => !redundantDetailTags.has(tag.label),
-  );
+  const localizedTags = useMemo(() => {
+    const redundantDetailTags = new Set(['公开实盘', '隐藏穿透', '隐藏仓位已穿透']);
+    return formatTraderTagEntries(snapshot.tags).filter(
+      (tag) => !redundantDetailTags.has(tag.label),
+    );
+  }, [snapshot.tags]);
 
   return (
     <main className="ct-container">
@@ -1020,7 +1036,15 @@ export function LeadTraderDetailView({
                   <th>方向</th>
                   <th className="num-col">面板杠杆</th>
                   <th className="num-col">持仓数量</th>
-                  <th className="num-col">开仓均价</th>
+                  <th className="num-col">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
+                      <span>开仓均价</span>
+                      <HelpTip
+                        label="当前移动开仓均价"
+                        text="按近期公开成交逐笔回放推算的当前持仓移动平均成本价（加仓会重算，减仓不变）；非历史仓位累计均值。"
+                      />
+                    </span>
+                  </th>
                   <th className="num-col">标记价格</th>
                   <th className="num-col">未实现盈亏 (回报率)</th>
                 </tr>
@@ -1048,7 +1072,7 @@ export function LeadTraderDetailView({
                       ) : (
                         <span
                           style={{ color: 'var(--color-SecondaryText)' }}
-                          title="全仓模式未返回面板杠杆，回报率 (ROE) 按默认 10x 估算"
+                          title="全仓模式未返回面板杠杆，保证金回报率按默认 10x 估算"
                         >
                           全仓 (按10x估回报率)
                         </span>
@@ -1091,7 +1115,7 @@ export function LeadTraderDetailView({
 
         {bottomTab === 'timeline' && (
           <div className="num" style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {snapshot.timeline.map((node) => {
+            {snapshot.timeline.slice(0, timelineLimit).map((node) => {
               const badge = actionLabelAndColor(node.action, node.side);
               const timeStr = formatDateTimeZh(node.end_time_ms);
               return (
@@ -1161,6 +1185,17 @@ export function LeadTraderDetailView({
                 </div>
               );
             })}
+            {snapshot.timeline.length > timelineLimit && (
+              <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 4 }}>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => setTimelineLimit((n) => n + DEFAULT_DETAIL_LIST_LIMIT)}
+                >
+                  展开更多时间线（剩余 {snapshot.timeline.length - timelineLimit} 条）
+                </button>
+              </div>
+            )}
             {snapshot.timeline.length === 0 && (
               <div style={{ color: 'var(--color-TertiaryText)' }}>暂无近期操作记录</div>
             )}
@@ -1175,14 +1210,22 @@ export function LeadTraderDetailView({
                   <th>合约</th>
                   <th>方向</th>
                   <th className="num-col">面板杠杆</th>
-                  <th className="num-col">开仓均价</th>
+                  <th className="num-col">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
+                      <span>开仓均价</span>
+                      <HelpTip
+                        label="历史开仓参考均价"
+                        text="币安历史仓位记录中的累计开仓参考均价，仅反映历史已平仓周期统计，绝不覆盖当前持仓移动均价。"
+                      />
+                    </span>
+                  </th>
                   <th className="num-col">平仓均价</th>
                   <th className="num-col">已实现盈亏</th>
                   <th>状态</th>
                 </tr>
               </thead>
               <tbody>
-                {snapshot.position_history.map((ph, idx) => (
+                {snapshot.position_history.slice(0, posHistLimit).map((ph, idx) => (
                   <tr key={ph.symbol + '-' + ph.opened_ms + '-' + idx}>
                     <td style={{ whiteSpace: 'nowrap' }}>
                       <button
@@ -1221,6 +1264,17 @@ export function LeadTraderDetailView({
                 )}
               </tbody>
             </table>
+            {snapshot.position_history.length > posHistLimit && (
+              <div style={{ display: 'flex', justifyContent: 'center', padding: '10px 0' }}>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => setPosHistLimit((n) => n + DEFAULT_DETAIL_LIST_LIMIT)}
+                >
+                  展开更多历史仓位（剩余 {snapshot.position_history.length - posHistLimit} 条）
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1238,7 +1292,7 @@ export function LeadTraderDetailView({
                 </tr>
               </thead>
               <tbody>
-                {snapshot.recent_orders.map((ord, idx) => (
+                {snapshot.recent_orders.slice(0, ordersLimit).map((ord, idx) => (
                   <tr key={ord.symbol + '-' + ord.order_update_time_ms + '-' + idx}>
                     <td style={{ whiteSpace: 'nowrap' }}>{formatDateTimeZh(ord.order_update_time_ms)}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>
@@ -1280,6 +1334,17 @@ export function LeadTraderDetailView({
                 )}
               </tbody>
             </table>
+            {snapshot.recent_orders.length > ordersLimit && (
+              <div style={{ display: 'flex', justifyContent: 'center', padding: '10px 0' }}>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => setOrdersLimit((n) => n + DEFAULT_DETAIL_LIST_LIMIT)}
+                >
+                  展开更多成交明细（剩余 {snapshot.recent_orders.length - ordersLimit} 条）
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

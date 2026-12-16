@@ -923,6 +923,13 @@ fn prune_mark_prices_maps(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum CachedCoinglassSecret {
+    Unset,
+    Present(zeroize::Zeroizing<String>),
+    DecryptError(String),
+}
+
 pub struct AppCoreState {
     pub(crate) storage_slot: StdRwLock<Arc<Storage>>,
     pub egress_cooldowns: Arc<EgressCooldownRegistry>,
@@ -951,6 +958,7 @@ pub struct AppCoreState {
     pub trader_snapshot_inflight: tokio::sync::Mutex<TraderInflightLockMap>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
     pub futures_specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+    pub futures_specs_inflight: Arc<tokio::sync::Mutex<()>>,
     pub futures_server_clock: Arc<FuturesServerClock>,
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
     pub futures_app_handle: Mutex<Option<AppHandle>>,
@@ -1022,6 +1030,8 @@ pub struct AppCoreState {
     pub derivatives_http_pool: RwLock<DerivativesHttpPool>,
     pub last_system_proxy_sig: StdRwLock<Option<String>>,
     pub startup_warnings: StdRwLock<Vec<String>>,
+    pub(crate) coinglass_api_key_cache: StdRwLock<Option<CachedCoinglassSecret>>,
+    pub(crate) coinglass_api_key_cache_gen: AtomicU64,
     pub settings_persistence_locked: AtomicBool,
     pub custom_proxy_secret_locked: AtomicBool,
     pub anomaly_cfg_persistence_locked: AtomicBool,
@@ -1973,6 +1983,7 @@ impl AppCoreState {
             trader_snapshot_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
             futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
+            futures_specs_inflight: Arc::new(tokio::sync::Mutex::new(())),
             futures_server_clock,
             futures_ws_cancel: Mutex::new(None),
             futures_app_handle: Mutex::new(None),
@@ -2044,6 +2055,8 @@ impl AppCoreState {
             derivatives_http_pool: RwLock::new(initial_deriv_pool),
             last_system_proxy_sig: StdRwLock::new(initial_sys_sig),
             startup_warnings: StdRwLock::new(startup_warnings),
+            coinglass_api_key_cache: StdRwLock::new(None),
+            coinglass_api_key_cache_gen: AtomicU64::new(0),
             settings_persistence_locked: AtomicBool::new(settings_persistence_locked),
             custom_proxy_secret_locked: AtomicBool::new(custom_proxy_secret_locked),
             anomaly_cfg_persistence_locked: AtomicBool::new(anomaly_cfg_persistence_locked),
@@ -2211,6 +2224,7 @@ impl AppCoreState {
             let mut slot = self.storage_slot.write().unwrap_or_else(|p| p.into_inner());
             *slot = disk_storage;
         }
+        self.invalidate_coinglass_api_key_cache();
         {
             let mut sc = self.settings_cache.write().unwrap_or_else(|p| p.into_inner());
             *sc = settings;
@@ -2463,6 +2477,7 @@ impl AppCoreState {
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 12_000;
+    pub const DERIVATIVES_POLLER_CACHE_TTL_MS: i64 = 40_000;
     pub const FUNDING_CACHE_TTL_MS: i64 = 60_000;
     pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 45_000;
     pub const COPY_LOBBY_CACHE_TTL_MS: i64 = 25_000;
@@ -2757,12 +2772,127 @@ impl AppCoreState {
         (sym, per)
     }
 
+    pub(crate) fn invalidate_coinglass_api_key_cache(&self) {
+        let mut cg = self
+            .coinglass_api_key_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        self.coinglass_api_key_cache_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *cg = None;
+    }
+
+    pub(crate) async fn load_coinglass_api_key_cached(
+        &self,
+    ) -> (Option<zeroize::Zeroizing<String>>, Option<String>) {
+        {
+            let guard = self
+                .coinglass_api_key_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            match guard.as_ref() {
+                Some(CachedCoinglassSecret::Unset) => return (None, None),
+                Some(CachedCoinglassSecret::Present(v)) => return (Some(v.clone()), None),
+                Some(CachedCoinglassSecret::DecryptError(msg)) => {
+                    return (None, Some(msg.clone()));
+                }
+                None => {}
+            }
+        }
+        let gen_before = self
+            .coinglass_api_key_cache_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let storage_cg = self.active_storage();
+        match tokio::task::spawn_blocking(move || storage_cg.get_secret("coinglass_api_key"))
+            .await
+        {
+            Ok(Ok(Some(v))) => {
+                let mut w = self
+                    .coinglass_api_key_cache
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if self
+                    .coinglass_api_key_cache_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == gen_before
+                {
+                    *w = Some(CachedCoinglassSecret::Present(v.clone()));
+                }
+                (Some(v), None)
+            }
+            Ok(Ok(None)) => {
+                let mut w = self
+                    .coinglass_api_key_cache
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if self
+                    .coinglass_api_key_cache_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == gen_before
+                {
+                    *w = Some(CachedCoinglassSecret::Unset);
+                }
+                (None, None)
+            }
+            Ok(Err(err)) => {
+                eprintln!("[bcm-app] failed to decrypt secret 'coinglass_api_key': {err}");
+                let msg = "已保存的 CoinGlass API Key 无法解密，请重新保存".to_string();
+                let mut w = self
+                    .coinglass_api_key_cache
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if self
+                    .coinglass_api_key_cache_gen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == gen_before
+                {
+                    *w = Some(CachedCoinglassSecret::DecryptError(msg.clone()));
+                }
+                (None, Some(msg))
+            }
+            Err(err) => {
+                eprintln!("[bcm-app] spawn_blocking failed for coinglass_api_key: {err}");
+                (None, None)
+            }
+        }
+    }
+
     pub async fn get_or_fetch_derivatives_overview_with_client(
         &self,
         client: &DerivativesClient,
         symbol: &str,
         period: &str,
         max_age_ms: i64,
+    ) -> Result<DerivativesOverview, BinanceNetError> {
+        self.get_or_fetch_derivatives_overview_with_options(client, symbol, period, max_age_ms, None)
+            .await
+    }
+
+    pub async fn get_or_fetch_derivatives_overview_with_funding_snapshot(
+        &self,
+        client: &DerivativesClient,
+        symbol: &str,
+        period: &str,
+        max_age_ms: i64,
+        funding_snapshot: &[FundingRateRankItem],
+    ) -> Result<DerivativesOverview, BinanceNetError> {
+        self.get_or_fetch_derivatives_overview_with_options(
+            client,
+            symbol,
+            period,
+            max_age_ms,
+            Some(funding_snapshot),
+        )
+        .await
+    }
+
+    async fn get_or_fetch_derivatives_overview_with_options(
+        &self,
+        client: &DerivativesClient,
+        symbol: &str,
+        period: &str,
+        max_age_ms: i64,
+        funding_snapshot_override: Option<&[FundingRateRankItem]>,
     ) -> Result<DerivativesOverview, BinanceNetError> {
         let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let clean_sym = bcm_binance::validate_symbol(symbol)?;
@@ -2790,39 +2920,45 @@ impl AppCoreState {
             }
         }
 
-        let cached_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
-        let mut rates = self.funding_cache.read().await.clone();
-        let now_funding_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        if rates.is_empty() || now_funding_ms.saturating_sub(cached_ts) > Self::FUNDING_CACHE_TTL_MS
-        {
-            if let Ok(fresh) = client.fetch_perpetual_funding_rates().await {
-                let fresh_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
-                    let mut w = self.funding_cache.write().await;
+        let (rates, allow_snapshot_price) = if let Some(snapshot) = funding_snapshot_override {
+            (snapshot.to_vec(), !snapshot.is_empty())
+        } else {
+            let cached_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
+            let mut rates = self.funding_cache.read().await.clone();
+            let now_funding_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if rates.is_empty()
+                || now_funding_ms.saturating_sub(cached_ts) > Self::FUNDING_CACHE_TTL_MS
+            {
+                if let Ok(fresh) = client.fetch_perpetual_funding_rates().await {
+                    let fresh_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
                     if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
-                        *w = fresh.clone();
-                        self.funding_cache_updated_at_ms
-                            .store(fresh_ms, Ordering::Relaxed);
+                        let mut w = self.funding_cache.write().await;
+                        if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
+                            *w = fresh.clone();
+                            self.funding_cache_updated_at_ms
+                                .store(fresh_ms, Ordering::Relaxed);
+                        }
                     }
+                    rates = fresh;
                 }
-                rates = fresh;
             }
-        }
-        let funding_now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let funding_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
-        let allow_snapshot_price = max_age_ms > 0
-            && !rates.is_empty()
-            && funding_ts > 0
-            && funding_now_ms.saturating_sub(funding_ts) <= Self::FUNDING_CACHE_TTL_MS;
+            let funding_now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let funding_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
+            let allow_snapshot_price = max_age_ms > 0
+                && !rates.is_empty()
+                && funding_ts > 0
+                && funding_now_ms.saturating_sub(funding_ts) <= Self::FUNDING_CACHE_TTL_MS;
+            (rates, allow_snapshot_price)
+        };
         let server_liq_now_ms = client.server_now_ms();
         let liqs: Vec<LiquidationOrderTick> = {
             let guard = self.recent_liquidations.read().await;
@@ -2838,22 +2974,7 @@ impl AppCoreState {
                 .map(|(_, l)| l.clone())
                 .collect()
         };
-        let storage_cg = self.active_storage();
-        let (cg_key, cg_key_err) = match tokio::task::spawn_blocking(move || {
-            storage_cg.get_secret("coinglass_api_key")
-        })
-        .await
-        {
-            Ok(Ok(v)) => (v, None),
-            Ok(Err(err)) => {
-                eprintln!("[bcm-app] failed to decrypt secret 'coinglass_api_key': {err}");
-                (None, Some("已保存的 CoinGlass API Key 无法解密，请重新保存".to_string()))
-            }
-            Err(err) => {
-                eprintln!("[bcm-app] spawn_blocking failed for coinglass_api_key: {err}");
-                (None, None)
-            }
-        };
+        let (cg_key, cg_key_err) = self.load_coinglass_api_key_cached().await;
         let mut ov = client
             .fetch_derivatives_overview_with_snapshot_freshness(
                 &key.0,
@@ -3278,6 +3399,7 @@ impl AppCoreState {
             self.futures_specs_cache.clone(),
             self.futures_server_clock.clone(),
         )
+        .with_specs_inflight(self.futures_specs_inflight.clone())
     }
 
     pub async fn personal_client(&self) -> PersonalAccountClient {
@@ -3478,6 +3600,7 @@ impl AppCoreState {
         let sub_interval = interval.clone();
         let backfill_pool = Arc::clone(&self.endpoint_pool);
         let backfill_specs = self.futures_specs_cache.clone();
+        let backfill_specs_inflight = self.futures_specs_inflight.clone();
         let backfill_clock = self.futures_server_clock.clone();
 
         let status_app = app.clone();
@@ -3551,6 +3674,7 @@ impl AppCoreState {
                     let pool_holder = backfill_pool.clone();
                     let specs = backfill_specs.clone();
                     let bf_clock = backfill_clock.clone();
+                    let bf_specs_inflight = backfill_specs_inflight.clone();
                     let app_bf = status_app.clone();
                     let cancel_bf = status_cancel.clone();
                     let gen_bf = status_gen_arc.clone();
@@ -3559,7 +3683,9 @@ impl AppCoreState {
                     let seq_guard = active_backfill_seq.clone();
                     tauri::async_runtime::spawn(async move {
                         let pool = pool_holder.read().await.clone();
-                        let client = FuturesMarketClient::with_shared_cache_and_clock(pool, specs, bf_clock);
+                        let client =
+                            FuturesMarketClient::with_shared_cache_and_clock(pool, specs, bf_clock)
+                                .with_specs_inflight(bf_specs_inflight);
                         let snap_opt = fetch_futures_backfill_with_retry(&cancel_bf, || {
                             client.fetch_market_snapshot(&sym_bf, &int_bf)
                         })
@@ -4805,10 +4931,14 @@ impl AppCoreState {
         self.ensure_db_writable()?;
         let normalized = Self::validate_secret_entry(key, value)?;
         let storage = self.active_storage();
-        match normalized {
+        let res = match normalized {
             None => storage.delete_secret(key).map_err(|e| e.to_string()),
             Some(trimmed) => storage.set_secret(key, &trimmed).map_err(|e| e.to_string()),
+        };
+        if res.is_ok() && key == "coinglass_api_key" {
+            self.invalidate_coinglass_api_key_cache();
         }
+        res
     }
 
     pub fn save_secrets_batch_sync(&self, entries: &[(String, String)]) -> Result<(), String> {
@@ -4821,13 +4951,19 @@ impl AppCoreState {
             let trimmed = Self::validate_secret_entry(key, value)?.unwrap_or_default();
             validated.push((key.as_str(), trimmed));
         }
+        let has_cg = validated.iter().any(|(k, _)| *k == "coinglass_api_key");
         let pairs: Vec<(&str, &str)> = validated
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
             .collect();
-        self.active_storage()
+        let res = self
+            .active_storage()
             .set_secrets_batch(&pairs)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        if res.is_ok() && has_cg {
+            self.invalidate_coinglass_api_key_cache();
+        }
+        res
     }
 
     fn read_secret_checked(
@@ -4956,6 +5092,9 @@ impl AppCoreState {
     }
 
     async fn refresh_runtime_system_proxy_pools(&self, proxy_mode: ProxyMode) {
+        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            return;
+        }
         let fapi_pool = self.endpoint_pool.read().await.clone();
         let bapi_pool = self.bapi_pool.read().await.clone();
         let (latest_sig, fapi_refreshed, bapi_refreshed) = tokio::task::spawn_blocking(move || {
@@ -7816,7 +7955,7 @@ impl AppCoreState {
             return cached;
         }
         let client = self.futures_client().await;
-        client.fetch_exchange_specs().await.unwrap_or_default()
+        client.get_or_fetch_exchange_specs().await.unwrap_or_default()
     }
 
     pub async fn get_strategy_dashboard_state(&self) -> StrategyDashboardState {
@@ -16015,6 +16154,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_issue_576_custom_proxy_non_proxy_save_does_not_bump_network_epoch() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let custom_mode = ProxyMode::CustomProxy {
+            url: "http://127.0.0.1:7890".into(),
+        };
+        let mut settings = state.get_settings_sync().expect("settings");
+        settings.proxy_mode = custom_mode.clone();
+        state
+            .apply_and_save_settings_locked(settings.clone())
+            .await
+            .expect("save custom proxy");
+
+        // Simulate missing last_system_proxy_sig while OS has a proxy signature (or clear sig)
+        {
+            let mut sig_w = state
+                .last_system_proxy_sig
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *sig_w = Some("http=127.0.0.1:9999".to_string());
+        }
+        let epoch_before = state.network_epoch();
+        state.refresh_runtime_system_proxy_pools(custom_mode).await;
+        assert_eq!(
+            state.network_epoch(),
+            epoch_before,
+            "refresh_runtime_system_proxy_pools must be a no-op under CustomProxy so saving non-proxy settings never bumps network_epoch"
+        );
+    }
+
+    #[tokio::test]
     async fn test_issue_600_priority_alerts_bypass_saturated_market_anomaly_queue_and_overflow_coalesces() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -16279,5 +16448,60 @@ mod tests {
             "hydrate_strategy_state must refresh stale cross-margin liquidation_price, got {}",
             hydrated_p.open_positions[0].liquidation_price
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_547_coinglass_key_cache_avoids_repeat_decrypt_and_invalidates_on_save() {
+        use bcm_storage::{SecretCipher, Storage, StorageError};
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingCipher(Arc<AtomicUsize>);
+        impl SecretCipher for CountingCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(zeroize::Zeroizing::new(ciphertext.to_vec()))
+            }
+        }
+
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let storage = Arc::new(
+            Storage::open_in_memory(Arc::new(CountingCipher(open_calls.clone())))
+                .expect("in-memory"),
+        );
+        let state = AppCoreState::from_storage(storage).expect("from_storage");
+        state
+            .save_secret_sync("coinglass_api_key", "cg_initial_123456")
+            .expect("save key");
+        open_calls.store(0, Ordering::SeqCst);
+
+        // First call loads from storage (1 decrypt); subsequent calls hit cache (0 decrypts)
+        let (k1, e1) = state.load_coinglass_api_key_cached().await;
+        assert_eq!(k1.as_deref().map(String::as_str), Some("cg_initial_123456"));
+        assert!(e1.is_none());
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+
+        let (k2, _) = state.load_coinglass_api_key_cached().await;
+        let (k3, _) = state.load_coinglass_api_key_cached().await;
+        assert_eq!(k2.as_deref().map(String::as_str), Some("cg_initial_123456"));
+        assert_eq!(k3.as_deref().map(String::as_str), Some("cg_initial_123456"));
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+
+        // Updating via save_secret_sync invalidates cache
+        state
+            .save_secret_sync("coinglass_api_key", "cg_updated_999999")
+            .expect("update key");
+        let (k4, _) = state.load_coinglass_api_key_cached().await;
+        assert_eq!(k4.as_deref().map(String::as_str), Some("cg_updated_999999"));
+        assert_eq!(open_calls.load(Ordering::SeqCst), 2);
+
+        // Clearing via save_secrets_batch_sync invalidates cache and caches Unset
+        state
+            .save_secrets_batch_sync(&[("coinglass_api_key".into(), "".into())])
+            .expect("clear key");
+        let (k5, _) = state.load_coinglass_api_key_cached().await;
+        assert!(k5.is_none());
     }
 }

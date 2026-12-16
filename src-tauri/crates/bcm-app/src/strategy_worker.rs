@@ -362,23 +362,38 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         return;
     }
 
-    let storage_for_secrets = state.active_storage();
-    let (ai_key_res, tn_key_res, tn_sec_res) = tokio::task::spawn_blocking(move || {
-        (
-            storage_for_secrets
-                .get_secret("ai_filter_api_key")
-                .map_err(|e| e.to_string()),
-            storage_for_secrets
-                .get_secret("binance_testnet_api_key")
-                .map_err(|e| e.to_string()),
-            storage_for_secrets
-                .get_secret("binance_testnet_api_secret")
-                .map_err(|e| e.to_string()),
-        )
-    })
-    .await
-    .map_err(|e| format!("读取策略密钥任务异常: {e}"))
-    .unwrap_or_else(|e| (Err(e.clone()), Err(e.clone()), Err(e)));
+    let need_ai_key = cfg.ai_filter.enabled;
+    let need_tn_creds = cfg.mode == ExecutionMode::BinanceTestnet && !state.is_sandbox();
+    let (ai_key_res, tn_key_res, tn_sec_res) = if need_ai_key || need_tn_creds {
+        let storage_for_secrets = state.active_storage();
+        tokio::task::spawn_blocking(move || {
+            let ai_res = if need_ai_key {
+                storage_for_secrets
+                    .get_secret("ai_filter_api_key")
+                    .map_err(|e| e.to_string())
+            } else {
+                Ok(None)
+            };
+            let (tn_k_res, tn_s_res) = if need_tn_creds {
+                (
+                    storage_for_secrets
+                        .get_secret("binance_testnet_api_key")
+                        .map_err(|e| e.to_string()),
+                    storage_for_secrets
+                        .get_secret("binance_testnet_api_secret")
+                        .map_err(|e| e.to_string()),
+                )
+            } else {
+                (Ok(None), Ok(None))
+            };
+            (ai_res, tn_k_res, tn_s_res)
+        })
+        .await
+        .map_err(|e| format!("读取策略密钥任务异常: {e}"))
+        .unwrap_or_else(|e| (Err(e.clone()), Err(e.clone()), Err(e)))
+    } else {
+        (Ok(None), Ok(None), Ok(None))
+    };
     let mut changed = false;
     let ai_key = match ai_key_res {
         Ok(v) => v,
@@ -7337,5 +7352,50 @@ mod tests {
         }
         srv_chunk.abort();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_547_paper_without_ai_skips_strategy_secret_decryption() {
+        use bcm_storage::{SecretCipher, Storage, StorageError};
+
+        struct CountingCipher(Arc<std::sync::atomic::AtomicUsize>);
+        impl SecretCipher for CountingCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(zeroize::Zeroizing::new(ciphertext.to_vec()))
+            }
+        }
+
+        let open_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let storage = Arc::new(
+            Storage::open_in_memory(Arc::new(CountingCipher(open_calls.clone())))
+                .expect("in-memory"),
+        );
+        storage.set_secret("ai_filter_api_key", "ai-k").expect("seed");
+        storage
+            .set_secret("binance_testnet_api_key", "tn-k")
+            .expect("seed");
+        storage
+            .set_secret("binance_testnet_api_secret", "tn-s")
+            .expect("seed");
+
+        let state = Arc::new(AppCoreState::from_storage(storage).expect("from_storage"));
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::Paper;
+            cfg.ai_filter.enabled = false;
+            cfg.symbols.clear();
+        }
+        open_calls.store(0, Ordering::SeqCst);
+        run_strategy_cycle_inner(None, &state).await;
+        assert_eq!(
+            open_calls.load(Ordering::SeqCst),
+            0,
+            "Paper mode with AI filter disabled must not decrypt AI or Testnet secrets"
+        );
     }
 }

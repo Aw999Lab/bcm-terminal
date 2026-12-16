@@ -209,6 +209,7 @@ describe('Performance & Bundle Split Regressions (#421, #422)', () => {
   }, 20000);
 
   it('caps SquareView failedImgUrls at 200 entries so long sessions stay bounded (#421)', async () => {
+    const user = userEvent.setup();
     const posts = Array.from({ length: 60 }, (_, p) =>
       makePostWithImages(`img-${p}`, [
         `https://public.bnbstatic.com/img-${p}-0.png`,
@@ -237,6 +238,10 @@ describe('Performance & Bundle Split Regressions (#421, #422)', () => {
         onJumpToFuturesChart={vi.fn()}
       />,
     );
+    await screen.findAllByRole('img', { name: /配图/ });
+    while (screen.queryByRole('button', { name: /展开更多本地动态/ })) {
+      await user.click(screen.getByRole('button', { name: /展开更多本地动态/ }));
+    }
     const imgs = await screen.findAllByRole('img', { name: /配图/ });
     expect(imgs.length).toBe(240);
     act(() => {
