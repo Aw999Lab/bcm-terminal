@@ -309,4 +309,110 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(isWindows)(
+    'accepts macOS .app bundle directory as -Exe and resolves Info.plist version (#616)',
+    async () => {
+      const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-app-bundle-'));
+      const cdpServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('[{"id":"page-1","type":"page","url":"http://localhost/"}]');
+      });
+      await new Promise((resolve) => cdpServer.listen(0, '127.0.0.1', resolve));
+      const port = cdpServer.address().port;
+      try {
+        const { repoDir, dogfoodDir } = createMockRunRepo(tmpBase);
+        const appBundle = path.join(tmpBase, 'BCM Terminal.app');
+        const appMacOs = path.join(appBundle, 'Contents', 'MacOS');
+        fs.mkdirSync(appMacOs, { recursive: true });
+        fs.writeFileSync(path.join(appMacOs, 'binance-copy-monitor'), 'mock-bin', 'utf8');
+        fs.writeFileSync(
+          path.join(appBundle, 'Contents', 'Info.plist'),
+          '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.5.36</string></dict></plist>\n',
+          'utf8',
+        );
+
+        const res = await runPwshAsync(
+          [
+            '-NoProfile',
+            '-File',
+            path.join(dogfoodDir, 'run.ps1'),
+            '-SkipInstall',
+            '-SkipFileIssues',
+            '-Exe',
+            appBundle,
+            '-Port',
+            String(port),
+          ],
+          {
+            env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_RUN_APPBUNDLE_${process.pid}` },
+          },
+        );
+
+        const runsDir = path.join(repoDir, 'dogfood-runs');
+        const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+        expect(runFolders, `${res.stdout}\n${res.stderr}`).toHaveLength(1);
+        const report = JSON.parse(
+          fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
+        );
+        expect(report.version, `${res.stdout}\n${res.stderr}`).toBe('v0.5.36');
+      } finally {
+        cdpServer.close();
+        fs.rmSync(tmpBase, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('does not misattribute repo HEAD version to external standalone binary without version metadata (#616)', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-external-bin-'));
+    const cdpServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[{"id":"page-1","type":"page","url":"http://localhost/"}]');
+    });
+    await new Promise((resolve) => cdpServer.listen(0, '127.0.0.1', resolve));
+    const port = cdpServer.address().port;
+    try {
+      const { repoDir, dogfoodDir } = createMockRunRepo(tmpBase);
+      const tauriConfPath = path.join(repoDir, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json');
+      fs.mkdirSync(path.dirname(tauriConfPath), { recursive: true });
+      fs.writeFileSync(tauriConfPath, JSON.stringify({ version: '0.5.37' }), 'utf8');
+      fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ version: '0.5.37' }), 'utf8');
+
+      const externalExe = path.join(
+        tmpBase,
+        'external-old-build',
+        isWindows ? 'binance-copy-monitor.exe' : 'binance-copy-monitor',
+      );
+      fs.mkdirSync(path.dirname(externalExe), { recursive: true });
+      fs.writeFileSync(externalExe, 'stale-bin', 'utf8');
+
+      const res = await runPwshAsync(
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodDir, 'run.ps1'),
+          '-SkipInstall',
+          '-SkipFileIssues',
+          '-Exe',
+          externalExe,
+          '-Port',
+          String(port),
+        ],
+        {
+          env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_RUN_EXT_${process.pid}` },
+        },
+      );
+
+      const runsDir = path.join(repoDir, 'dogfood-runs');
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      expect(runFolders, `${res.stdout}\n${res.stderr}`).toHaveLength(1);
+      const report = JSON.parse(
+        fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
+      );
+      expect(report.version, `${res.stdout}\n${res.stderr}`).toBe('unknown');
+    } finally {
+      cdpServer.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

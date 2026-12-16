@@ -105,10 +105,62 @@ $startedFresh = $false
 $sandboxUnsupported = $false
 $RunDir = $null
 
+function Resolve-DogfoodExePath {
+    param(
+        [string]$CandidatePath,
+        [bool]$IsWinHost = (Test-IsWindowsHost)
+    )
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) {
+        return $null
+    }
+    $trimmed = $CandidatePath.Trim().TrimEnd('/', '\')
+    if ([string]::IsNullOrWhiteSpace($trimmed) -or -not (Test-Path -LiteralPath $trimmed)) {
+        return $null
+    }
+    $resolved = (Resolve-Path -LiteralPath $trimmed).Path
+    if ((-not $IsWinHost) -and ($resolved -match '\.app$') -and (Test-Path -LiteralPath $resolved -PathType Container)) {
+        $bundleBin = [System.IO.Path]::Combine($resolved, "Contents", "MacOS", "binance-copy-monitor")
+        if (Test-Path -LiteralPath $bundleBin -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $bundleBin).Path
+        }
+        return $null
+    }
+    if (Test-Path -LiteralPath $resolved -PathType Leaf) {
+        return $resolved
+    }
+    return $null
+}
+
+function Test-DogfoodExeBelongsToWorkspace {
+    param(
+        [string]$ExePath,
+        [string]$RepoRoot,
+        [bool]$IsWinHost = (Test-IsWindowsHost)
+    )
+    if ([string]::IsNullOrWhiteSpace($ExePath) -or [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        return $false
+    }
+    try {
+        $fullExe = [System.IO.Path]::GetFullPath($ExePath).TrimEnd('/', '\')
+        $fullRepo = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('/', '\')
+        $runsRoot = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot "dogfood-runs")).TrimEnd('/', '\')
+        $cmp = if ($IsWinHost) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+        $repoPrefix = $fullRepo + [System.IO.Path]::DirectorySeparatorChar
+        $runsPrefix = $runsRoot + [System.IO.Path]::DirectorySeparatorChar
+        $inRepo = $fullExe.StartsWith($repoPrefix, $cmp)
+        $inRuns = $fullExe.Equals($runsRoot, $cmp) -or $fullExe.StartsWith($runsPrefix, $cmp)
+        return ($inRepo -and -not $inRuns)
+    } catch {
+        return $false
+    }
+}
+
 function Resolve-DogfoodFallbackTag {
     param(
         [string]$ExePath,
-        [string]$RepoRoot
+        [string]$RepoRoot,
+        [bool]$IsWinHost = (Test-IsWindowsHost),
+        [switch]$AllowHeadFallback
     )
     if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
         try {
@@ -138,6 +190,10 @@ function Resolve-DogfoodFallbackTag {
         } catch {
             Write-Warning ("Resolve-DogfoodFallbackTag binary probe warning: {0}" -f $_)
         }
+    }
+    $canUseWorkspaceHead = $AllowHeadFallback -or ($env:BCM_DOGFOOD_ALLOW_HEAD_TAG -eq "1") -or (Test-DogfoodExeBelongsToWorkspace -ExePath $ExePath -RepoRoot $RepoRoot -IsWinHost $IsWinHost)
+    if (-not $canUseWorkspaceHead) {
+        return "unknown"
     }
     if (-not [string]::IsNullOrWhiteSpace($RepoRoot) -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
         try {
@@ -221,7 +277,10 @@ try {
             try {
                 $st = Get-Content $stateFile -Raw | ConvertFrom-Json
                 if (-not $Tag -and $st.tag) { $targetTag = [string]$st.tag }
-                if ($st.exe_path -and (Test-Path $st.exe_path -PathType Leaf)) { $exePath = [string]$st.exe_path }
+                if ($st.exe_path) {
+                    $cachedExe = Resolve-DogfoodExePath -CandidatePath ([string]$st.exe_path) -IsWinHost $isWinHost
+                    if ($cachedExe) { $exePath = $cachedExe }
+                }
             } catch {
                 Write-Warning ("Corrupted state file {0}; ignoring cached path ({1})" -f $stateFile, $_)
             }
@@ -229,7 +288,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($exePath) -and -not $useSandbox -and $isWinHost) {
             foreach ($dirName in @("BCM Terminal", "Binance")) {
                 $fallback = [System.IO.Path]::Combine($env:LOCALAPPDATA, $dirName, "binance-copy-monitor.exe")
-                if (Test-Path $fallback) {
+                if (Test-Path -LiteralPath $fallback -PathType Leaf) {
                     $exePath = $fallback
                     break
                 }
@@ -237,11 +296,13 @@ try {
         }
     }
 
-    if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path $exePath -PathType Leaf)) {
+    $resolvedExeCandidate = Resolve-DogfoodExePath -CandidatePath $exePath -IsWinHost $isWinHost
+    if (-not $resolvedExeCandidate) {
         throw "Target executable not found: '$exePath'"
     }
+    $exePath = $resolvedExeCandidate
     if ($targetTag -eq "unknown" -or [string]::IsNullOrWhiteSpace($targetTag)) {
-        $targetTag = Resolve-DogfoodFallbackTag -ExePath $exePath -RepoRoot $RepoRoot
+        $targetTag = Resolve-DogfoodFallbackTag -ExePath $exePath -RepoRoot $RepoRoot -IsWinHost $isWinHost
     }
     if ($targetTag -ne "unknown" -and $targetTag -notmatch '^v\d+\.\d+\.\d+$') {
         throw "Invalid resolved release tag '$targetTag': expected format ^v\d+\.\d+\.\d+$"

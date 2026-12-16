@@ -5983,35 +5983,65 @@ pub(crate) fn compute_alert_overlay_position(
     }
 }
 
+#[cfg(any(desktop, test))]
+fn advance_overlay_queue_on_timeout(
+    gen_tracker: &OverlayGeneration,
+    pending_alerts: &Mutex<VecDeque<AlertEvent>>,
+    gen_id: u64,
+) -> Option<(Option<u64>, Vec<AlertEvent>)> {
+    let mut guard = pending_alerts.lock().unwrap_or_else(|p| p.into_inner());
+    if !gen_tracker.is_current(gen_id) {
+        return None;
+    }
+    guard.pop_front();
+    if guard.is_empty() {
+        Some((None, Vec::new()))
+    } else {
+        let next_gen = gen_tracker.bump();
+        let snapshot: Vec<AlertEvent> = guard.iter().cloned().collect();
+        Some((Some(next_gen), snapshot))
+    }
+}
+
 #[cfg(desktop)]
 fn schedule_overlay_auto_hide(
     app: AppHandle,
     gen_tracker: Arc<OverlayGeneration>,
     pending_alerts: Arc<Mutex<VecDeque<AlertEvent>>>,
-    gen_id: u64,
+    initial_gen_id: u64,
 ) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let cleared = {
-            let mut guard = pending_alerts.lock().unwrap_or_else(|p| p.into_inner());
-            if gen_tracker.is_current(gen_id) {
-                guard.clear();
-                true
-            } else {
-                false
-            }
-        };
-        if cleared {
-            let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
-            let app_main = app.clone();
-            let gen_check = gen_tracker.clone();
-            let _ = app.run_on_main_thread(move || {
-                if gen_check.is_current(gen_id) {
-                    if let Some(overlay) = app_main.get_webview_window("alert-overlay") {
-                        let _ = overlay.hide();
+        let mut current_gen = initial_gen_id;
+        loop {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            match advance_overlay_queue_on_timeout(&gen_tracker, &pending_alerts, current_gen) {
+                None => break,
+                Some((None, _empty)) => {
+                    if gen_tracker.is_current(current_gen) {
+                        let _ = app.emit_to(
+                            "alert-overlay",
+                            "alert-overlay-sync",
+                            Vec::<AlertEvent>::new(),
+                        );
                     }
+                    let app_main = app.clone();
+                    let gen_check = gen_tracker.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if gen_check.is_current(current_gen) {
+                            if let Some(overlay) = app_main.get_webview_window("alert-overlay") {
+                                let _ = overlay.hide();
+                            }
+                        }
+                    });
+                    break;
                 }
-            });
+                Some((Some(next_gen), snapshot)) => {
+                    if gen_tracker.is_current(next_gen) {
+                        let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
+                    }
+                    current_gen = next_gen;
+                }
+            }
         }
     });
 }
@@ -6100,23 +6130,30 @@ pub fn present_alert_on_host(
         return;
     }
 
-    let (gen_id, snapshot) = state.record_overlay_alert_and_bump(ev.clone());
-    let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
-
     #[cfg(not(desktop))]
-    let _ = gen_id;
+    {
+        let _ = state.record_overlay_alert_and_bump(ev.clone());
+    }
 
     #[cfg(desktop)]
-    if let Some(overlay) = app
-        .get_webview_window("alert-overlay")
-        .or_else(|| {
+    {
+        let overlay_opt = app.get_webview_window("alert-overlay").or_else(|| {
             if !state.is_sandbox() {
                 crate::build_desktop_alert_overlay_window(app)
             } else {
                 None
             }
-        })
-    {
+        });
+        let Some(overlay) = overlay_opt else {
+            if !state.is_sandbox() {
+                let _ = app.emit_to("main", "alert-overlay-fallback", ev);
+            }
+            return;
+        };
+
+        let (gen_id, snapshot) = state.record_overlay_alert_and_bump(ev.clone());
+        let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
+
         let target_monitor = app
             .get_webview_window("main")
             .and_then(|main_win| main_win.current_monitor().ok().flatten())
@@ -9839,6 +9876,70 @@ mod tests {
 
         let g5 = state.clear_overlay_alerts_and_bump();
         assert!(g5 > g4);
+        assert!(state.list_overlay_pending_alerts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_advance_overlay_queue_on_timeout_pops_single_item_and_preserves_remaining() {
+        let state = AppCoreState::new_in_memory().expect("in-memory app state");
+        let make_ev = |id: &str, title: &str| AlertEvent {
+            id: id.to_string(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::CriticalPhone,
+            cooldown_key: format!("k:{id}"),
+            title: title.to_string(),
+            summary: "summary".to_string(),
+            symbol: Some("BTCUSDT".to_string()),
+            timestamp_ms: 1796426900000,
+        };
+
+        let (g1, _) = state.record_overlay_alert_and_bump(make_ev("ev-1", "首条"));
+        let (g2, _) = state.record_overlay_alert_and_bump(make_ev("ev-2", "次条"));
+        let (g3, _) = state.record_overlay_alert_and_bump(make_ev("ev-3", "三条"));
+
+        // Stale generation timer must be a no-op
+        assert!(
+            advance_overlay_queue_on_timeout(
+                &state.overlay_gen,
+                &state.overlay_pending_alerts,
+                g1,
+            )
+            .is_none()
+        );
+        assert_eq!(state.list_overlay_pending_alerts().len(), 3);
+
+        // Current generation pops ONLY the front item and advances to ev-2 with a bumped gen
+        let (next_gen_opt, snap1) = advance_overlay_queue_on_timeout(
+            &state.overlay_gen,
+            &state.overlay_pending_alerts,
+            g3,
+        )
+        .expect("current gen advances");
+        let g4 = next_gen_opt.expect("remaining alerts require next auto-hide generation");
+        assert!(g4 > g3);
+        assert!(!state.overlay_gen.is_current(g2));
+        assert!(state.overlay_gen.is_current(g4));
+        assert_eq!(snap1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["ev-2", "ev-3"]);
+
+        // Second timeout pops ev-2 and keeps ev-3
+        let (next_gen_opt2, snap2) = advance_overlay_queue_on_timeout(
+            &state.overlay_gen,
+            &state.overlay_pending_alerts,
+            g4,
+        )
+        .expect("second advance");
+        let g5 = next_gen_opt2.expect("ev-3 still remaining");
+        assert_eq!(snap2.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["ev-3"]);
+
+        // Final timeout pops ev-3 and signals empty queue (None next_gen)
+        let (next_gen_opt3, snap3) = advance_overlay_queue_on_timeout(
+            &state.overlay_gen,
+            &state.overlay_pending_alerts,
+            g5,
+        )
+        .expect("final pop");
+        assert!(next_gen_opt3.is_none());
+        assert!(snap3.is_empty());
         assert!(state.list_overlay_pending_alerts().is_empty());
     }
 

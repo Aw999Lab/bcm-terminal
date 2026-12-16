@@ -257,6 +257,7 @@ export interface BcmBridge {
   onTickerBatch(cb: (ticks: TickerTick[]) => void): Promise<() => void>;
   onAlertEvent(cb: (ev: AlertEvent) => void): Promise<() => void>;
   onAlertToastSilentUpdate(cb: (ev: AlertEvent) => void): Promise<() => void>;
+  onAlertOverlayFallback?(cb: (ev: AlertEvent) => void): Promise<() => void>;
 
   queryCopyLobby(query: LobbyQuery, force?: boolean): Promise<LobbyPage>;
   getCachedCopyLobby(): Promise<LobbyPage | null>;

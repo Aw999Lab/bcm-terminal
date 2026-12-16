@@ -172,10 +172,27 @@ const MAX_FUTURES_MARKET_CACHE_ENTRIES = 16;
 const MAX_FUTURES_DERIV_CACHE_ENTRIES = 20;
 const MAX_UNWATCHED_TRADER_SNAPSHOTS = 8;
 
+function redactProxyUrlUserinfo(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const schemeEnd = trimmed.indexOf('://');
+  if (schemeEnd < 0) return trimmed;
+  const rest = trimmed.slice(schemeEnd + 3);
+  const slashIdx = rest.indexOf('/');
+  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  const pathSuffix = slashIdx >= 0 ? rest.slice(slashIdx) : '';
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) return trimmed;
+  const hostPort = authority.slice(atIdx + 1);
+  return `${trimmed.slice(0, schemeEnd + 3)}***:***@${hostPort}${pathSuffix}`;
+}
+
 function isSameProxyMode(a: AppSettings['proxy_mode'], b: AppSettings['proxy_mode']): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === 'custom_proxy' && b.kind === 'custom_proxy') {
-    return a.url.trim() === b.url.trim();
+    const ua = a.url.trim();
+    const ub = b.url.trim();
+    if (ua === ub) return true;
+    return redactProxyUrlUserinfo(ua) === redactProxyUrlUserinfo(ub);
   }
   return true;
 }
@@ -567,6 +584,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [activeToast, setActiveToast] = useState<{
     event: AlertEvent;
     explicitDemo: boolean;
+    overlayFallback?: boolean;
   } | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
@@ -1160,6 +1178,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     let unlistenTicks: (() => void) | undefined;
     let unlistenAlerts: (() => void) | undefined;
     let unlistenSilentAlerts: (() => void) | undefined;
+    let unlistenOverlayFallback: (() => void) | undefined;
     let unlistenSnapshots: (() => void) | undefined;
     let unlistenPositionDeltas: (() => void) | undefined;
     let unlistenElf: (() => void) | undefined;
@@ -1297,11 +1316,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         setActiveToast((prev) => {
           const overlayHandlesIt =
             settingsRef.current.popup_enabled && runtimeProfileRef.current.has_alert_overlay;
-          if (!prev || overlayHandlesIt) return null;
+          if (!prev || (overlayHandlesIt && !prev.overlayFallback)) return null;
           if (!settingsRef.current.popup_enabled) {
             return prev.explicitDemo ? prev : null;
           }
-          return { event: ev, explicitDemo: prev.explicitDemo };
+          return {
+            event: ev,
+            explicitDemo: prev.explicitDemo,
+            overlayFallback: prev.overlayFallback,
+          };
         });
         const alertsSeq = ++alertsSeqRef.current;
         void bridge
@@ -1320,6 +1343,28 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         },
         (err) => {
           recordListenFailure('静默告警更新', err);
+        },
+      );
+
+    void bridge
+      .onAlertOverlayFallback?.((ev) => {
+        if (!mounted) return;
+        const isExplicitDemo = ev.category === 'SystemTest';
+        if (settingsRef.current.popup_enabled || isExplicitDemo) {
+          setActiveToast({
+            event: ev,
+            explicitDemo: isExplicitDemo,
+            overlayFallback: true,
+          });
+        }
+      })
+      ?.then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenOverlayFallback = fn;
+        },
+        (err) => {
+          console.warn('[bcm] onAlertOverlayFallback subscribe failed:', err);
         },
       );
 
@@ -1673,10 +1718,16 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               if (!mounted || seq !== updateCheckSeqRef.current) return;
               initialUpdateCheckFailedRef.current = false;
               setUpdateInfo(info);
+              setUpdateError(null);
             })
             .catch((err) => {
               console.warn('[bcm] background checkAppUpdate failed:', err);
-              if (mounted) initialUpdateCheckFailedRef.current = true;
+              if (mounted && seq === updateCheckSeqRef.current) {
+                initialUpdateCheckFailedRef.current = true;
+                setUpdateError(
+                  formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode, source: 'github' }),
+                );
+              }
             })
             .finally(() => {
               if (mounted && seq === updateCheckSeqRef.current) {
@@ -1699,10 +1750,16 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               if (!mounted || seq !== updateCheckSeqRef.current) return;
               initialUpdateCheckFailedRef.current = false;
               setUpdateInfo(info);
+              setUpdateError(null);
             })
             .catch((err) => {
               console.warn('[bcm] background checkAppUpdate fallback failed:', err);
-              if (mounted) initialUpdateCheckFailedRef.current = true;
+              if (mounted && seq === updateCheckSeqRef.current) {
+                initialUpdateCheckFailedRef.current = true;
+                setUpdateError(
+                  formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode, source: 'github' }),
+                );
+              }
             })
             .finally(() => {
               if (mounted && seq === updateCheckSeqRef.current) {
@@ -1744,6 +1801,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       unlistenTicks?.();
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
+      unlistenOverlayFallback?.();
       unlistenSnapshots?.();
       unlistenPositionDeltas?.();
       unlistenElf?.();
@@ -1843,6 +1901,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             })
             .catch((err) => {
               console.warn('[bcm] online resync checkAppUpdate failed:', err);
+              if (isMountedRef.current && seq === updateCheckSeqRef.current) {
+                setUpdateError(
+                  formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode, source: 'github' }),
+                );
+              }
             })
             .finally(() => {
               if (inFlightSeq === updateInFlightSeqRef.current) {
@@ -1930,7 +1993,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
   useEffect(() => {
     const overlayHandlesIt = settings.popup_enabled && runtimeProfile.has_alert_overlay;
-    if (overlayHandlesIt || (!settings.popup_enabled && !activeToast?.explicitDemo)) {
+    if (
+      (overlayHandlesIt && !activeToast?.overlayFallback) ||
+      (!settings.popup_enabled && !activeToast?.explicitDemo)
+    ) {
       if (activeToast) setActiveToast(null);
       return;
     }
@@ -2137,6 +2203,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             const checkSeq = ++updateCheckSeqRef.current;
             setBackgroundCheckingUpdate(false);
             setCheckingUpdate(true);
+            setUpdateError(null);
             void bridge
               .checkAppUpdate()
               .then((info) => {
@@ -2556,6 +2623,59 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       unlisten?.();
     };
   }, [bridge, handleJumpToFuturesChart]);
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .onSettingsUpdated?.((updated) => {
+        if (!active) return;
+        if (
+          settingsSaveInFlightRef.current > 0 ||
+          settingsDirtyRef.current ||
+          pendingThemeOverrideRef.current !== null ||
+          settingsTempUnlockedRef.current
+        ) {
+          return;
+        }
+        const prevProxyMode = lastPersistedSettingsRef.current.proxy_mode;
+        let normalizedUpdated = updated;
+        if (
+          updated.proxy_mode.kind === 'custom_proxy' &&
+          prevProxyMode.kind === 'custom_proxy' &&
+          updated.proxy_mode.url.includes('***') &&
+          redactProxyUrlUserinfo(prevProxyMode.url) ===
+            redactProxyUrlUserinfo(updated.proxy_mode.url)
+        ) {
+          normalizedUpdated = {
+            ...updated,
+            proxy_mode: { kind: 'custom_proxy', url: prevProxyMode.url },
+          };
+        }
+        settingsHydratedRef.current = true;
+        setSettingsReady(true);
+        setSettingsLoadError(null);
+        lastPersistedSettingsRef.current = normalizedUpdated;
+        settingsRef.current = normalizedUpdated;
+        setSettings(normalizedUpdated);
+        applyThemeAttribute(normalizedUpdated.theme);
+        if (!isSameProxyMode(prevProxyMode, normalizedUpdated.proxy_mode)) {
+          handleProxyReapplied();
+        }
+      })
+      ?.then(
+        (fn) => {
+          if (!active) fn();
+          else unlisten = fn;
+        },
+        (err) => {
+          console.warn('[bcm] onSettingsUpdated subscribe failed:', err);
+        },
+      );
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [applyThemeAttribute, bridge, handleProxyReapplied]);
   const handleNavigateFromAcademy = useCallback((target: AcademyJumpTarget) => {
     if (target === 'futures_personal_compare') {
       setBottomTab('personal_compare');
@@ -3698,7 +3818,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       </div>
 
       {activeToast &&
-        !(settings.popup_enabled && runtimeProfile.has_alert_overlay) &&
+        (!(settings.popup_enabled && runtimeProfile.has_alert_overlay) ||
+          activeToast.overlayFallback) &&
         (settings.popup_enabled || activeToast.explicitDemo) && (
           <ErrorBoundary
             scope="page"

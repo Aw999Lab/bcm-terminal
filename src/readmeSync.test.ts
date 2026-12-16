@@ -16,6 +16,7 @@ import visualPrototypeHtml from '../docs/prototypes/visual-terminal-prototype.ht
 import bugReportYml from '../.github/ISSUE_TEMPLATE/bug_report.yml?raw';
 import prTemplateMd from '../.github/pull_request_template.md?raw';
 import tasteIndexHtml from '../taste/binance/index.html?raw';
+import packageJson from '../package.json';
 import { defaultBridge } from './bridge/client';
 
 const EXPECTED_SCREENSHOTS = [
@@ -74,6 +75,11 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(readmeMd).toContain('./CHANGELOG.md');
     expect(changelogMd).toContain('v0.5.34');
     expect(changelogMd).toContain('v0.5.33');
+    expect(changelogMd).toContain('v0.5.35');
+    expect(changelogMd).toContain('v0.5.36');
+    expect(changelogMd).toMatch(
+      new RegExp(`^###\\s+\\[?v${packageJson.version.replace(/\./g, '\\.')}\\]?`, 'm'),
+    );
     expect(readmeMd).toContain('*-linux-amd64.deb');
     expect(readmeMd).toContain('`*-linux-amd64`');
     expect(readmeMd).toContain('`*-linux-arm64`');
