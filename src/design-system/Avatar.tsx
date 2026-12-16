@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useProxiedMediaSrc } from '../utils/mediaProxy';
 import { prefersReducedMotion } from '../utils/scroll';
 import { normalizeTrustedMediaUrl } from '../utils/url';
 
@@ -45,20 +46,25 @@ export function Avatar({
   loadedBorderColor,
 }: AvatarProps) {
   const normalizedUrl = normalizeAvatarUrl(url);
+  const { src: resolvedUrl, status: proxyStatus } = useProxiedMediaSrc(normalizedUrl);
   const [loadState, setLoadState] = useState<{ url: string | null; status: AvatarLoadStatus }>({
-    url: normalizedUrl,
+    url: resolvedUrl,
     status: 'idle',
   });
 
   const effectiveStatus: AvatarLoadStatus =
-    loadState.url === normalizedUrl ? loadState.status : 'idle';
+    proxyStatus === 'failed'
+      ? 'failed'
+      : resolvedUrl && loadState.url === resolvedUrl
+        ? loadState.status
+        : 'idle';
 
   const chars = Array.from(name.trim());
   const initial = chars.length > 0 ? chars[0].toUpperCase() : 'B';
   const palette = pickAvatarPalette(name);
   const reduceMotion = prefersReducedMotion();
-  const showImage = Boolean(normalizedUrl && effectiveStatus !== 'failed');
-  const showFallback = !normalizedUrl || effectiveStatus !== 'loaded';
+  const showImage = Boolean(resolvedUrl && effectiveStatus !== 'failed');
+  const showFallback = !resolvedUrl || effectiveStatus !== 'loaded';
   const activeBorderColor =
     effectiveStatus === 'loaded' && loadedBorderColor ? loadedBorderColor : borderColor;
 
@@ -83,16 +89,16 @@ export function Avatar({
       }}
     >
       {showFallback && <span style={{ lineHeight: 1 }}>{initial}</span>}
-      {showImage && normalizedUrl && (
+      {showImage && resolvedUrl && (
         <img
-          key={normalizedUrl}
-          src={normalizedUrl}
+          key={resolvedUrl}
+          src={resolvedUrl}
           alt={name}
           width={size}
           height={size}
           referrerPolicy="no-referrer"
-          onLoad={() => setLoadState({ url: normalizedUrl, status: 'loaded' })}
-          onError={() => setLoadState({ url: normalizedUrl, status: 'failed' })}
+          onLoad={() => setLoadState({ url: resolvedUrl, status: 'loaded' })}
+          onError={() => setLoadState({ url: resolvedUrl, status: 'failed' })}
           style={{
             position: 'absolute',
             inset: 0,

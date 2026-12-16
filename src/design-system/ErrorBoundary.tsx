@@ -174,7 +174,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         role="alert"
         data-testid={isGlobal ? 'global-error-boundary' : 'page-error-boundary'}
         style={{
-          minHeight: isGlobal ? '100vh' : 320,
+          minHeight: isGlobal ? '100dvh' : 320,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',

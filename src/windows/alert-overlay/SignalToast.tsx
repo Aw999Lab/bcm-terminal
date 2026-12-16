@@ -1,6 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import type { AlertEvent } from '../../bridge/types';
-import { isImeComposing } from '../../design-system/a11y';
+import { isImeComposing, isKeyboardEventInsideSelector } from '../../design-system/a11y';
 import { CloseIcon } from '../../design-system/CloseIcon';
 import { PhoneWaveIcon } from '../../design-system/PhoneWaveIcon';
 import { formatTimeZh } from '../../utils/timeFormat';
@@ -31,23 +31,50 @@ export function SignalToast({
         ? 'var(--color-PrimaryYellow)'
         : 'var(--color-Buy)';
 
+  const toastRef = useRef<HTMLDivElement | null>(null);
   const timeStr = formatTimeZh(event.timestamp_ms);
 
   useEffect(() => {
     if (!onDismiss) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
+    const onCaptureKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeComposing(ev) || ev.key !== 'Escape') return;
+      const el = toastRef.current;
+      const insideToast = Boolean(
+        el &&
+          ((ev.target instanceof Node && el.contains(ev.target)) ||
+            (document.activeElement && el.contains(document.activeElement)) ||
+            (!standalone && isKeyboardEventInsideSelector(ev, '.bn-signal-toast'))),
+      );
+      if (!insideToast) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation?.();
+      onDismiss();
+      if (!standalone) {
+        const activeModal =
+          document.querySelector<HTMLElement>('[role="alertdialog"]') ??
+          document.querySelector<HTMLElement>('[role="dialog"]');
+        activeModal?.focus({ preventScroll: true });
+      }
+    };
+    const onBubbleKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeComposing(ev)) return;
       if (ev.key !== 'Escape') return;
       if (!standalone && document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       ev.preventDefault();
       onDismiss();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    window.addEventListener('keydown', onBubbleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onCaptureKeyDown, true);
+      window.removeEventListener('keydown', onBubbleKeyDown);
+    };
   }, [onDismiss, standalone]);
 
   return (
     <div
+      ref={toastRef}
       role="alert"
       className={standalone ? undefined : 'bn-signal-toast'}
       style={{
@@ -55,8 +82,8 @@ export function SignalToast({
         ...(standalone ? { top: 0, right: 0 } : { bottom: 36, right: 16 }),
         width: standalone ? '100%' : 'min(368px, calc(100vw - 32px))',
         maxWidth: standalone ? undefined : 'calc(100vw - 32px)',
-        minHeight: standalone ? '100vh' : undefined,
-        maxHeight: standalone ? '100vh' : 'calc(100vh - 56px)',
+        minHeight: standalone ? '100dvh' : undefined,
+        maxHeight: standalone ? '100dvh' : 'calc(100dvh - 56px)',
         overflowY: 'auto',
         overflowX: 'hidden',
         boxSizing: 'border-box',

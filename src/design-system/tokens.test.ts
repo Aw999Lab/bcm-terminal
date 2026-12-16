@@ -246,7 +246,7 @@ describe('Binance design-system layout tokens', () => {
       const listStyle = getComputedStyle(list);
       expect(asideStyle.position).toBe('sticky');
       expect(parseFloat(asideStyle.top)).toBeGreaterThanOrEqual(78);
-      expect(asideStyle.maxHeight).toBe('calc(100vh - 144px)');
+      expect(asideStyle.maxHeight).toBe('calc(100dvh - 144px)');
       expect(listStyle.overflowY).toBe('auto');
       expect(listStyle.minHeight).toMatch(/^0(px)?$/);
     } finally {
@@ -378,7 +378,7 @@ describe('Binance design-system layout tokens', () => {
       const syllabusStyle = getComputedStyle(syllabus);
       const itemStyle = getComputedStyle(item);
       expect(syllabusStyle.position).toBe('sticky');
-      expect(syllabusStyle.top).toBe('128px');
+      expect(syllabusStyle.top).toBe('calc(var(--bn-top-chrome-h, 64px) + 64px)');
       expect(syllabusStyle.overflowY).toBe('auto');
       expect(syllabusStyle.overscrollBehavior).toBe('contain');
       expect(itemStyle.flexShrink).toBe('0');
@@ -386,7 +386,7 @@ describe('Binance design-system layout tokens', () => {
       syllabus.remove();
     }
 
-    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*max-height:\s*clamp\(320px,\s*calc\(100vh - 152px\),\s*760px\);/s);
+    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*max-height:\s*clamp\(320px,\s*calc\(100dvh - var\(--bn-top-chrome-h,\s*64px\) - 88px\),\s*760px\);/s);
     expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*border-radius:\s*16px;/s);
     expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
     expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
@@ -618,7 +618,7 @@ describe('Binance design-system layout tokens', () => {
     expect(toolbarMatch).not.toBeNull();
     const toolbarBody = toolbarMatch?.[1] ?? '';
     expect(toolbarBody).toMatch(/position:\s*sticky;/);
-    expect(toolbarBody).toMatch(/top:\s*64px;/);
+    expect(toolbarBody).toMatch(/top:\s*var\(--bn-top-chrome-h,\s*64px\);/);
     expect(toolbarBody).toMatch(/background:\s*var\(--color-BasicBg\);/);
     const zMatch = toolbarBody.match(/z-index:\s*(\d+);/);
     expect(Number(zMatch?.[1] ?? 0)).toBeGreaterThan(0);
@@ -626,8 +626,7 @@ describe('Binance design-system layout tokens', () => {
 
     const syllabusMatch = css.match(/\.ac-syllabus\s*\{([^}]*)\}/s);
     expect(syllabusMatch).not.toBeNull();
-    const syllabusTop = syllabusMatch?.[1]?.match(/top:\s*(\d+)px;/);
-    expect(Number(syllabusTop?.[1] ?? 0)).toBeGreaterThanOrEqual(120);
+    expect(syllabusMatch?.[1] ?? '').toMatch(/top:\s*calc\(var\(--bn-top-chrome-h,\s*64px\)\s*\+\s*64px\);/);
 
     const toolbar = document.createElement('section');
     toolbar.className = 'ac-toolbar';
@@ -635,7 +634,7 @@ describe('Binance design-system layout tokens', () => {
     try {
       const st = getComputedStyle(toolbar);
       expect(st.position).toBe('sticky');
-      expect(st.top).toBe('64px');
+      expect(st.top).toBe('var(--bn-top-chrome-h, 64px)');
     } finally {
       toolbar.remove();
     }
@@ -649,7 +648,7 @@ describe('Binance design-system layout tokens', () => {
     expect(shortVhIdx).toBeGreaterThan(-1);
     const shortVhCss = css.slice(shortVhIdx);
     expect(shortVhCss).toMatch(/\.ac-toolbar\s*\{[^}]*position:\s*static;/s);
-    expect(shortVhCss).toMatch(/\.ac-syllabus\s*\{[^}]*top:\s*76px;/s);
+    expect(shortVhCss).toMatch(/\.ac-syllabus\s*\{[^}]*top:\s*calc\(var\(--bn-top-chrome-h,\s*64px\)\s*\+\s*12px\);/s);
   });
 
   it('keeps desktop Square left and right sidebars sticky below 64px header with independent scroll and resets sq-right below 1140px (#244)', () => {
@@ -673,16 +672,16 @@ describe('Binance design-system layout tokens', () => {
       const rightStyle = getComputedStyle(right);
 
       expect(leftStyle.position).toBe('sticky');
-      expect(leftStyle.top).toBe('64px');
+      expect(leftStyle.top).toBe('var(--bn-top-chrome-h, 64px)');
       expect(leftStyle.alignSelf).toBe('start');
-      expect(leftStyle.maxHeight).toBe('calc(100vh - 64px)');
+      expect(leftStyle.maxHeight).toBe('calc(100dvh - var(--bn-top-chrome-h, 64px))');
       expect(leftStyle.overflowY).toBe('auto');
       expect(leftStyle.overscrollBehavior).toBe('contain');
 
       expect(rightStyle.position).toBe('sticky');
-      expect(rightStyle.top).toBe('64px');
+      expect(rightStyle.top).toBe('var(--bn-top-chrome-h, 64px)');
       expect(rightStyle.alignSelf).toBe('start');
-      expect(rightStyle.maxHeight).toBe('calc(100vh - 64px)');
+      expect(rightStyle.maxHeight).toBe('calc(100dvh - var(--bn-top-chrome-h, 64px))');
       expect(rightStyle.overflowY).toBe('auto');
       expect(rightStyle.overscrollBehavior).toBe('contain');
     } finally {
@@ -797,7 +796,7 @@ describe('Binance design-system layout tokens', () => {
     expect(desktopSplitMatch).not.toBeNull();
     const splitCss = desktopSplitMatch?.[1] ?? '';
 
-    expect(splitCss).toMatch(/\.ac-container\s*\{[^}]*height:\s*calc\(100vh\s*-\s*64px\);[^}]*overflow:\s*hidden;/s);
+    expect(splitCss).toMatch(/\.ac-container\s*\{[^}]*height:\s*calc\(100dvh\s*-\s*var\(--bn-top-chrome-h,\s*64px\)\);[^}]*overflow:\s*hidden;/s);
     expect(splitCss).toMatch(
       /\.ac-grid\s*\{[^}]*flex:\s*1;[^}]*min-height:\s*0;[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\);[^}]*align-items:\s*stretch;/s,
     );

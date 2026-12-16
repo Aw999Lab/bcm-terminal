@@ -7,26 +7,30 @@
 }
 @font-face {
   font-family: 'BinanceNova';
-  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Regular.woff2') format('woff2');
+  src: url('./fonts/BinanceNova-Regular.woff2') format('woff2');
   font-weight: 400;
+  font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: 'BinanceNova';
-  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Medium.woff2') format('woff2');
+  src: url('./fonts/BinanceNova-Medium.woff2') format('woff2');
   font-weight: 500;
+  font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: 'BinanceNova';
-  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-SemiBold.woff2') format('woff2');
+  src: url('./fonts/BinanceNova-SemiBold.woff2') format('woff2');
   font-weight: 600;
+  font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: 'BinanceNova';
-  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Bold.woff2') format('woff2');
+  src: url('./fonts/BinanceNova-Bold.woff2') format('woff2');
   font-weight: 700;
+  font-style: normal;
   font-display: swap;
 }
 

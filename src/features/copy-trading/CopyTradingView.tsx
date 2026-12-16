@@ -28,9 +28,11 @@ import {
   handleTablistKeyDown,
   hasBlockingOverlayOpen,
   hasModifierKey,
+  hasOpenHelpTip,
   isEditableKeyboardTarget,
   isGlobalSearchShortcut,
   isImeComposing,
+  isKeyboardEventInsideSelector,
   tryFocusSearchInput,
 } from '../../design-system/a11y';
 import { lazyWithRetry } from '../../design-system/lazyWithRetry';
@@ -732,17 +734,31 @@ export const CopyTradingView = memo(function CopyTradingView({
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const onCaptureEscape = (ev: KeyboardEvent) => {
+      if (
+        ev.defaultPrevented ||
+        isImeComposing(ev) ||
+        ev.key !== 'Escape' ||
+        hasModifierKey(ev) ||
+        hasBlockingOverlayOpen() ||
+        hasOpenHelpTip() ||
+        isKeyboardEventInsideSelector(ev, '.bn-signal-toast')
+      ) {
+        return;
+      }
+      if (
+        selectedIdRef.current !== null &&
+        !isEditableKeyboardTarget(ev.target as Element | null)
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        handleBackToLobbyRef.current();
+      }
+    };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeComposing(ev) || hasBlockingOverlayOpen()) return;
       if (selectedIdRef.current !== null) {
-        if (
-          ev.key === 'Escape' &&
-          !hasModifierKey(ev) &&
-          !isEditableKeyboardTarget(ev.target as Element | null)
-        ) {
-          ev.preventDefault();
-          handleBackToLobbyRef.current();
-        }
         return;
       }
       if (lobbyTabRef.current === 'watched' && isGlobalSearchShortcut(ev)) {
@@ -755,8 +771,12 @@ export const CopyTradingView = memo(function CopyTradingView({
       }
       tryFocusSearchInput(ev, searchInputRef.current);
     };
+    window.addEventListener('keydown', onCaptureEscape, true);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onCaptureEscape, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const openTraderDetail = async (
@@ -1338,7 +1358,9 @@ export const CopyTradingView = memo(function CopyTradingView({
                 onKeyDown={(e) => {
                   if (pendingCardWatchPids[card.portfolio_id] || isImeComposing(e)) return;
                   if (e.key === 'Escape') {
+                    e.preventDefault();
                     e.stopPropagation();
+                    e.nativeEvent?.stopImmediatePropagation?.();
                     restoreUnwatchFocusPidRef.current = card.portfolio_id;
                     setConfirmUnwatchPid(null);
                   }
@@ -2185,7 +2207,9 @@ export const CopyTradingView = memo(function CopyTradingView({
                               onKeyDown={(e) => {
                                 if (isImeComposing(e)) return;
                                 if (e.key === 'Escape') {
+                                  e.preventDefault();
                                   e.stopPropagation();
+                                  e.nativeEvent?.stopImmediatePropagation?.();
                                   restoreWatchedTabUnwatchFocusPidRef.current = w.portfolio_id;
                                   setConfirmWatchedTabUnwatchPid(null);
                                 }

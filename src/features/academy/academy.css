@@ -33,7 +33,7 @@
   gap: 12px;
   flex-wrap: wrap;
   position: sticky;
-  top: 64px;
+  top: var(--bn-top-chrome-h, 64px);
   z-index: 30;
   background: var(--color-BasicBg);
   padding: 8px 0;
@@ -154,8 +154,8 @@
   flex-direction: column;
   gap: 6px;
   position: sticky;
-  top: 128px;
-  max-height: clamp(320px, calc(100vh - 152px), 760px);
+  top: calc(var(--bn-top-chrome-h, 64px) + 64px);
+  max-height: clamp(320px, calc(100dvh - var(--bn-top-chrome-h, 64px) - 88px), 760px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -253,7 +253,7 @@
 
 @media (min-width: 961px) and (min-height: 781px) {
   .ac-container {
-    height: calc(100vh - 64px);
+    height: calc(100dvh - var(--bn-top-chrome-h, 64px));
     padding-bottom: 20px;
     overflow: hidden;
   }
@@ -296,8 +296,8 @@
     position: static;
   }
   .ac-syllabus {
-    top: 76px;
-    max-height: calc(100vh - 96px);
+    top: calc(var(--bn-top-chrome-h, 64px) + 12px);
+    max-height: calc(100dvh - var(--bn-top-chrome-h, 64px) - 32px);
   }
 }
 

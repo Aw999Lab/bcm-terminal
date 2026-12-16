@@ -190,7 +190,7 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
       <div
         aria-busy="true"
         style={{
-          minHeight: '100vh',
+          minHeight: '100dvh',
           width: '100%',
           background: 'var(--color-CardBg)',
         }}

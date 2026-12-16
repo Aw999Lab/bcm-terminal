@@ -13,7 +13,7 @@
   background: var(--color-BasicBg);
   border-left: 1px solid var(--color-LineSubtle);
   border-right: 1px solid var(--color-LineSubtle);
-  min-height: calc(100vh - 64px);
+  min-height: calc(100dvh - var(--bn-top-chrome-h, 64px));
 }
 
 .sq-left {
@@ -23,8 +23,8 @@
   gap: 6px;
   align-self: start;
   position: sticky;
-  top: 64px;
-  max-height: calc(100vh - 64px);
+  top: var(--bn-top-chrome-h, 64px);
+  max-height: calc(100dvh - var(--bn-top-chrome-h, 64px));
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -65,9 +65,9 @@
   gap: 14px;
   align-self: start;
   position: sticky;
-  top: 64px;
-  scroll-margin-top: 72px;
-  max-height: calc(100vh - 64px);
+  top: var(--bn-top-chrome-h, 64px);
+  scroll-margin-top: calc(var(--bn-top-chrome-h, 64px) + 8px);
+  max-height: calc(100dvh - var(--bn-top-chrome-h, 64px));
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -174,7 +174,7 @@
   display: block;
   width: 100%;
   height: auto;
-  max-height: min(70vh, 540px);
+  max-height: min(70dvh, 540px);
   object-fit: contain;
   background: var(--color-TradeBg, #0B0E11);
 }

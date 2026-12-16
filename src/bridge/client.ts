@@ -738,6 +738,13 @@ const rawDefaultBridge: BcmBridge = {
     return buildDemoSquareComments(postId);
   },
 
+  get fetchTrustedMediaImage() {
+    if (!isTauriRuntime()) {
+      return undefined;
+    }
+    return (url: string) => invoke<string>('fetch_trusted_media_image', { url });
+  },
+
   async listWatchedSquareCreators() {
     if (isTauriRuntime()) {
       return invoke<WatchedSquareCreatorRecord[]>('list_watched_square_creators');

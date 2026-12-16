@@ -6962,11 +6962,15 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
 
     await user.click(await screen.findByRole('button', { name: /查看大图 1/ }));
-    expect(await screen.findByRole('dialog', { name: '广场图片预览' })).toBeInTheDocument();
+    const lightbox = await screen.findByRole('dialog', { name: '广场图片预览' });
+    expect(document.querySelector('.bn-app-shell')).toHaveAttribute('inert');
 
-    // Clicking already-active 广场 nav closes lightbox & detail back to feed list
+    // Close lightbox first (top header is inert during modal lightbox), then clicking already-active 广场 nav exits detail back to feed list
+    await user.click(within(lightbox).getByRole('button', { name: '关闭' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '广场图片预览' })).not.toBeInTheDocument();
+    });
     await user.click(screen.getByRole('button', { name: '广场' }));
-    expect(screen.queryByRole('dialog', { name: '广场图片预览' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
     expect(document.querySelectorAll('.sq-post-card').length).toBeGreaterThan(0);
   }, 15000);
