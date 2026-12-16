@@ -1,12 +1,12 @@
-use crate::commands::{present_alert_on_host, AppCoreState};
+use crate::commands::{present_alert_on_host, AppCoreState, WatchedHoldingBrief};
 use bcm_anomaly::{
     AnomalyEmission, AnomalyKind, AnomalyRuleConfig, DerivativesOverview, ElfAnomalyItem,
     FundingRateRankItem, LiquidationOrderTick, PriceAlertRule, ShortTermElfEngine,
 };
 use bcm_binance::{AnomalyWsEvent, AnomalyWsStatus, BinanceNetError};
-use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, TickerTick};
+use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, PositionSideLabel, TickerTick};
 use bcm_storage::Storage;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -111,7 +111,11 @@ fn sanitize_phone_flag(voice_enabled: bool, em: &mut AnomalyEmission) {
     }
 }
 
-fn is_watched_symbol(raw_symbol: &str, rules: &[PriceAlertRule]) -> bool {
+fn is_watched_symbol(
+    raw_symbol: &str,
+    rules: &[PriceAlertRule],
+    trader_symbols: &HashSet<String>,
+) -> bool {
     let trimmed = raw_symbol.trim();
     if trimmed.is_empty() {
         return false;
@@ -122,6 +126,67 @@ fn is_watched_symbol(raw_symbol: &str, rules: &[PriceAlertRule]) -> bool {
         || rules
             .iter()
             .any(|r| r.enabled && r.symbol.trim().eq_ignore_ascii_case(trimmed))
+        || trader_symbols.contains(&trimmed.to_ascii_uppercase())
+}
+
+pub(crate) fn enrich_emissions_with_watched_holdings(
+    emissions: &mut [AnomalyEmission],
+    holdings: &HashMap<String, Vec<WatchedHoldingBrief>>,
+    voice_enabled: bool,
+) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(emissions.len());
+    for em in emissions.iter_mut() {
+        let sym = em.item.symbol.trim().to_ascii_uppercase();
+        if let Some(holders) = holdings.get(&sym).filter(|v| !v.is_empty()) {
+            let mut names: Vec<&str> = Vec::new();
+            let mut details: Vec<String> = Vec::new();
+            let mut any_phone = false;
+            for h in holders {
+                if !names.contains(&h.nickname.as_str()) {
+                    names.push(h.nickname.as_str());
+                }
+                if h.phone_call_enabled {
+                    any_phone = true;
+                }
+                let side_zh = match h.side {
+                    PositionSideLabel::Long => "多",
+                    PositionSideLabel::Short => "空",
+                };
+                details.push(format!(
+                    "{}({side_zh} {:.4} · 均价 {} · 浮盈亏 {:+.2} U)",
+                    h.nickname,
+                    h.qty,
+                    bcm_core::format_smart_price(h.entry_price, None, Some(&sym)),
+                    h.unrealized_pnl
+                ));
+            }
+            let trader_label = if names.len() <= 3 {
+                names.join("/")
+            } else {
+                format!("{}+{}人", names[..3].join("/"), names.len() - 3)
+            };
+            if !em.alert.title.starts_with("[跟单持仓异动") {
+                em.alert.title = format!("[跟单持仓异动 · {trader_label}] {}", em.alert.title);
+            }
+            let detail_str = details.join("；");
+            if em.alert.summary.trim().is_empty() {
+                em.alert.summary = format!("关联持仓：{detail_str}");
+            } else {
+                em.alert.summary = format!("{} ｜ 关联持仓：{detail_str}", em.alert.summary);
+            }
+            if voice_enabled && (any_phone || em.item.phone_triggered) {
+                em.alert.severity = AlertSeverity::CriticalPhone;
+            } else if em.alert.severity == AlertSeverity::Info
+                || (!voice_enabled && em.alert.severity == AlertSeverity::CriticalPhone)
+            {
+                em.alert.severity = AlertSeverity::Important;
+            }
+            flags.push(true);
+        } else {
+            flags.push(false);
+        }
+    }
+    flags
 }
 
 impl AnomalyRuntimeCoordinator {
@@ -230,11 +295,23 @@ impl AnomalyRuntimeCoordinator {
         voice_enabled: bool,
         batch: &[TickerTick],
     ) -> (Vec<AnomalyEmission>, Vec<(String, bool, i64)>) {
+        let empty = HashSet::new();
+        self.compute_ticks_with_cfg_and_symbols(cfg, rules, voice_enabled, batch, &empty)
+    }
+
+    pub(crate) fn compute_ticks_with_cfg_and_symbols(
+        &mut self,
+        cfg: &AnomalyRuleConfig,
+        rules: &mut [PriceAlertRule],
+        voice_enabled: bool,
+        batch: &[TickerTick],
+        trader_symbols: &HashSet<String>,
+    ) -> (Vec<AnomalyEmission>, Vec<(String, bool, i64)>) {
         let mut out = Vec::new();
         let mut triggered_updates: Vec<(String, bool, i64)> = Vec::new();
 
         for tick in batch {
-            if !is_watched_symbol(&tick.symbol, rules) {
+            if !is_watched_symbol(&tick.symbol, rules, trader_symbols) {
                 continue;
             }
             let emissions = self.engine.ingest_ticker(tick, cfg, rules);
@@ -715,16 +792,35 @@ pub(crate) fn coalesce_host_alerts_batch(
 fn emit_and_dispatch_nonblocking(
     app: &AppHandle,
     state: &Arc<AppCoreState>,
-    emissions: Vec<AnomalyEmission>,
+    mut emissions: Vec<AnomalyEmission>,
+    holdings: &HashMap<String, Vec<WatchedHoldingBrief>>,
+    voice_enabled: bool,
 ) {
-    let host_alerts = coalesce_host_alerts_batch(&emissions);
+    let holding_flags = enrich_emissions_with_watched_holdings(&mut emissions, holdings, voice_enabled);
+    let mut regular_emissions = Vec::new();
+    let mut holding_alerts: Vec<AlertEvent> = Vec::new();
     let mut elf_emitted = 0usize;
-    for em in &emissions {
-        if should_wake_host_popup(&em.item) || elf_emitted < MAX_ELF_EVENTS_PER_BATCH {
+
+    for (em, is_holding) in emissions.into_iter().zip(holding_flags) {
+        let urgent_holding = is_holding && should_route_to_host_alert(&em.item);
+        if urgent_holding || should_wake_host_popup(&em.item) || elf_emitted < MAX_ELF_EVENTS_PER_BATCH {
             let _ = app.emit("elf-anomaly-event", &em.item);
             elf_emitted += 1;
         }
+        if urgent_holding {
+            holding_alerts.push(em.alert);
+        } else {
+            regular_emissions.push(em);
+        }
     }
+
+    for alert in holding_alerts {
+        present_alert_on_host(app, state, &alert, true);
+        state.trigger_feishu_alarm_if_enabled(Some(app), alert.clone());
+        state.spawn_alert_dispatch(alert);
+    }
+
+    let host_alerts = coalesce_host_alerts_batch(&regular_emissions);
     for (alert, wake_popup) in host_alerts {
         present_alert_on_host(app, state, &alert, wake_popup);
         state.spawn_alert_dispatch(alert);
@@ -840,10 +936,24 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                             .store(fetched_ms, std::sync::atomic::Ordering::Relaxed);
                     }
 
-                    let mut overviews = Vec::with_capacity(3);
+                    let mut focus_syms: Vec<String> = vec![
+                        "BTCUSDT".into(),
+                        "ETHUSDT".into(),
+                        "SOLUSDT".into(),
+                    ];
+                    let held_map = state_poll.snapshot_watched_trader_holdings().await;
+                    for sym in held_map.keys() {
+                        if focus_syms.len() >= 12 {
+                            break;
+                        }
+                        if !focus_syms.iter().any(|s| s == sym) {
+                            focus_syms.push(sym.clone());
+                        }
+                    }
+                    let mut overviews = Vec::with_capacity(focus_syms.len());
                     let mut hit_backoff = Duration::ZERO;
                     let mut epoch_changed = false;
-                    for (idx, focus_sym) in ["BTCUSDT", "ETHUSDT", "SOLUSDT"].iter().enumerate() {
+                    for (idx, focus_sym) in focus_syms.iter().enumerate() {
                         if state_poll.shutdown.is_cancelled() {
                             return;
                         }
@@ -992,6 +1102,12 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                 Ok(batch) => {
                                     let cfg = state.get_anomaly_config_cached();
                                     let rules_arc = state.list_price_alert_rules_arc();
+                                    let holdings_arc = state.watched_trader_holdings_snapshot();
+                                    let trader_syms: HashSet<String> = if holdings_arc.is_empty() {
+                                        HashSet::new()
+                                    } else {
+                                        holdings_arc.keys().cloned().collect()
+                                    };
                                     let has_matching_rule = rules_arc.iter().any(|r| {
                                         r.enabled
                                             && batch
@@ -1004,9 +1120,9 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                         .unwrap_or(false);
                                     let (emissions, triggered_updates) = if has_matching_rule {
                                         let mut rules = (*rules_arc).clone();
-                                        coord.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, &batch)
+                                        coord.compute_ticks_with_cfg_and_symbols(&cfg, &mut rules, voice_enabled, &batch, &trader_syms)
                                     } else {
-                                        coord.compute_ticks_with_cfg(&cfg, &mut [], voice_enabled, &batch)
+                                        coord.compute_ticks_with_cfg_and_symbols(&cfg, &mut [], voice_enabled, &batch, &trader_syms)
                                     };
                                     if !emissions.is_empty() || !triggered_updates.is_empty() {
                                         enqueue_anomaly_persist(
@@ -1016,7 +1132,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                             triggered_updates,
                                         );
                                         if !emissions.is_empty() {
-                                            emit_and_dispatch_nonblocking(&app, &state, emissions);
+                                            emit_and_dispatch_nonblocking(&app, &state, emissions, &holdings_arc, voice_enabled);
                                         }
                                     }
                                 }
@@ -1065,9 +1181,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                 .map(|s| s.voice_phone_enabled)
                                 .unwrap_or(false);
                             if let Some(em) = coord.compute_ws_event_with_cfg(&cfg, voice_enabled, &effective_ev) {
+                                let holdings_arc = state.watched_trader_holdings_snapshot();
                                 let batch = vec![em];
                                 enqueue_anomaly_persist(&state, &persist_tx, &batch, Vec::new());
-                                emit_and_dispatch_nonblocking(&app, &state, batch);
+                                emit_and_dispatch_nonblocking(&app, &state, batch, &holdings_arc, voice_enabled);
                             }
                         }
                         Some(batch) = deriv_rx.recv() => {
@@ -1108,8 +1225,9 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                 let _ = app.emit("derivatives-overview-updated", &ov);
                             }
                             if !all_emissions.is_empty() {
+                                let holdings_arc = state.watched_trader_holdings_snapshot();
                                 enqueue_anomaly_persist(&state, &persist_tx, &all_emissions, Vec::new());
-                                emit_and_dispatch_nonblocking(&app, &state, all_emissions);
+                                emit_and_dispatch_nonblocking(&app, &state, all_emissions, &holdings_arc, voice_enabled);
                             }
                         }
                     }
@@ -2008,5 +2126,88 @@ mod tests {
             1
         );
         drop(held_permits);
+    }
+
+    #[test]
+    fn test_issue_660_watched_trader_held_non_priority_symbol_triggers_enriched_anomaly() {
+        let mut coord = AnomalyRuntimeCoordinator::new();
+        let cfg = AnomalyRuleConfig {
+            rapid_move_1m_pct: 1.5,
+            ..AnomalyRuleConfig::default()
+        };
+        let mut trader_syms = HashSet::new();
+        trader_syms.insert("CLUSDT".to_string());
+
+        let t1 = TickerTick {
+            symbol: "CLUSDT".into(),
+            last_price: 80.0,
+            open_price: 80.0,
+            high_price: 80.5,
+            low_price: 79.5,
+            quote_volume: 50_000_000.0,
+            event_time_ms: 1_700_000_000_000,
+        };
+        let t2 = TickerTick {
+            symbol: "CLUSDT".into(),
+            last_price: 78.0,
+            open_price: 80.0,
+            high_price: 80.5,
+            low_price: 77.8,
+            quote_volume: 55_000_000.0,
+            event_time_ms: 1_700_000_030_000,
+        };
+        let (em1, _) =
+            coord.compute_ticks_with_cfg_and_symbols(&cfg, &mut [], false, &[t1], &trader_syms);
+        assert!(em1.is_empty());
+        let (mut em2, _) =
+            coord.compute_ticks_with_cfg_and_symbols(&cfg, &mut [], false, &[t2], &trader_syms);
+        assert!(
+            !em2.is_empty(),
+            "non-priority symbol CLUSDT held by watched trader must trigger anomaly"
+        );
+
+        let mut holdings = HashMap::new();
+        holdings.insert(
+            "CLUSDT".to_string(),
+            vec![WatchedHoldingBrief {
+                nickname: "鎏渊".into(),
+                side: PositionSideLabel::Long,
+                qty: 20_000.0,
+                entry_price: 83.48,
+                unrealized_pnl: -111_590.0,
+                phone_call_enabled: true,
+            }],
+        );
+        let flags_muted = enrich_emissions_with_watched_holdings(&mut em2.clone(), &holdings, false);
+        assert!(flags_muted.iter().all(|&f| f));
+        let mut em2_muted = em2.clone();
+        enrich_emissions_with_watched_holdings(&mut em2_muted, &holdings, false);
+        assert_eq!(em2_muted[0].alert.severity, AlertSeverity::Important);
+
+        let flags = enrich_emissions_with_watched_holdings(&mut em2, &holdings, true);
+        assert!(flags.iter().all(|&f| f));
+        assert!(em2[0].alert.title.contains("[跟单持仓异动 · 鎏渊]"));
+        assert!(em2[0].alert.summary.contains("关联持仓：鎏渊(多"));
+        assert_eq!(em2[0].alert.severity, AlertSeverity::CriticalPhone);
+        assert!(
+            should_route_to_host_alert(&em2[0].item),
+            "RapidDump on held symbol must route to host alert"
+        );
+
+        // Low-severity WhaleTrade on a held symbol must NOT trigger host popup / Feishu alarm
+        let whale_em = coord
+            .compute_ws_event_with_cfg(
+                &cfg,
+                true,
+                &AnomalyWsEvent::WhaleAggTrade(bcm_anomaly::AggTradeSample {
+                    symbol: "CLUSDT".into(),
+                    price: 78.0,
+                    qty: 10_000.0,
+                    is_buyer_maker: false,
+                    timestamp_ms: 1_700_000_035_000,
+                }),
+            )
+            .expect("whale trade");
+        assert!(!should_route_to_host_alert(&whale_em.item));
     }
 }

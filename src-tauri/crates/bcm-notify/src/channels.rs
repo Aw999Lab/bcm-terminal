@@ -386,6 +386,109 @@ async fn verify_provider_response(
     ))
 }
 
+pub async fn send_feishu_raw_card(
+    http: &ProxyHttpClients,
+    secrets: &ChannelSecrets,
+    card_body: &serde_json::Value,
+) -> Result<(), NotifyError> {
+    validate_channel_credentials(ChannelKind::FeishuWebhook, secrets)?;
+    let url = secrets
+        .feishu_webhook_url
+        .as_deref()
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let resp = http
+        .send_request_with_fallback(url, |c| c.post(url).json(card_body))
+        .await
+        .map_err(map_reqwest_err)?;
+    verify_provider_response(resp, &["code", "StatusCode"], &[0]).await
+}
+
+pub fn build_feishu_continuous_alarm_card(
+    ring_count: u32,
+    interval_secs: u64,
+    events: &[AlertEvent],
+    pc_stop_url: Option<&str>,
+    lan_stop_url: Option<&str>,
+) -> serde_json::Value {
+    let latest = events.last();
+    let headline = latest
+        .map(|ev| ev.title.as_str())
+        .unwrap_or("跟单监控强提醒");
+    let mut lines = vec![format!(
+        "<at id=all></at> **跟单强提醒闹钟（手动停止前每 {interval_secs} 秒持续响铃）**"
+    )];
+    for ev in events.iter().rev().take(5) {
+        let sym_tag = ev
+            .symbol
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("监控");
+        lines.push(format!(
+            "• **[{}]** {} — {}",
+            sym_tag,
+            truncate_chars(&ev.title, 100),
+            truncate_chars(&ev.summary, 220)
+        ));
+    }
+    if events.len() > 5 {
+        lines.push(format!("• 另有 {} 条未确认触发事件", events.len() - 5));
+    }
+
+    let mut elements = vec![json!({
+        "tag": "div",
+        "text": {
+            "tag": "lark_md",
+            "content": lines.join("\n")
+        }
+    })];
+
+    let mut actions = Vec::new();
+    if let Some(url) = pc_stop_url.map(str::trim).filter(|s| !s.is_empty()) {
+        actions.push(json!({
+            "tag": "button",
+            "text": {
+                "tag": "plain_text",
+                "content": "停止飞书连响（电脑端）"
+            },
+            "type": "danger",
+            "url": url
+        }));
+    }
+    if let Some(url) = lan_stop_url.map(str::trim).filter(|s| !s.is_empty()) {
+        actions.push(json!({
+            "tag": "button",
+            "text": {
+                "tag": "plain_text",
+                "content": "停止飞书连响（手机同Wi-Fi）"
+            },
+            "type": "primary",
+            "url": url
+        }));
+    }
+    if !actions.is_empty() {
+        elements.push(json!({
+            "tag": "action",
+            "actions": actions
+        }));
+    }
+
+    json!({
+        "msg_type": "interactive",
+        "card": {
+            "header": {
+                "template": "red",
+                "title": {
+                    "tag": "plain_text",
+                    "content": format!("[闹钟连响 · 第 {} 次] {}", ring_count.max(1), truncate_chars(headline, 80))
+                }
+            },
+            "elements": elements
+        }
+    })
+}
+
 fn build_feishu_card_payload(event: &AlertEvent) -> serde_json::Value {
     let template_color = match event.severity {
         AlertSeverity::CriticalPhone => "red",

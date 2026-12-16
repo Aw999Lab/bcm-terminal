@@ -14,7 +14,7 @@
 | **币安网络与代理连接池** (`bcm-binance`) | `src-tauri/crates/bcm-binance/src/endpoints.rs`<br>`src-tauri/crates/bcm-binance/src/copy_api.rs`<br>`src-tauri/crates/bcm-binance/src/derivatives_api.rs`<br>`src-tauri/crates/bcm-binance/src/futures_api.rs`<br>`src-tauri/crates/bcm-binance/src/personal_api.rs`<br>`src-tauri/crates/bcm-binance/src/square_api.rs`<br>`src-tauri/crates/bcm-binance/src/ws_ticker.rs` | 统一支持 `DirectFirstAuto` / `SystemProxy`（环境变量区分仅 `HTTP_PROXY` 与 `HTTPS_PROXY`/`ALL_PROXY` + Windows 注册表多协议 + macOS `scutil` HTTP/HTTPS/SOCKS5 + Linux GNOME `gsettings` / KDE `kioslaverc` + Android `ProxyInfo` 快照 + `NO_PROXY` 绕过列表与 PAC 诊断） / `CustomProxy`，通过共享 `ProxyHttpClients` / `SharedProxyHttpClient` 连接池服务于行情、通知、Testnet、AI 过滤、链上扫描及受信任 GitHub 更新清单请求；`EndpointPool::fetch_trusted_media_bytes` 严格走代理并校验光栅图片魔数与 8 MiB 上限；自动处理 HTTP `451`/`429`/`418`/`11012005` 冷却与 `.com`/`.info` 故障切换；只读 HMAC-SHA256 `PersonalAccountClient`（仅 `GET /fapi/v2/account` 与 `/fapi/v2/positionRisk`）；只读币安广场流与评论抓取；基于 `webpki_roots` + 系统根证书的非阻塞 WebSocket 重连退避（`/market` 与 `/public` 流），提供 `AnomalyWsStatus`（含 `dropped_events`）与 `FuturesWsStatus`（含 `dropped_frames`）遥测。 |
 | **通知总线与防骚扰网关** (`bcm-notify`) | `src-tauri/crates/bcm-notify/src/lib.rs`<br>`src-tauri/crates/bcm-notify/src/channels.rs`<br>`src-tauri/crates/bcm-notify/src/cooldown.rs` | 分发置顶弹窗、TTS 语音播报、飞书 Webhook、PushPlus/WxPusher、Android 零成本 `ntfy` 推送与国内语音电话（PushPlus 语音 / 喵提醒），复用 `bcm-binance` `ProxyHttpClients` 并支持运行时重建；受原子单键冷却与全局电话风暴冷却锁保护（传输失败自动释放锁），支持 `MarketAnomaly` 文本突发合并与免打扰时段（`dnd_enabled`/`dnd_start_minute`/`dnd_end_minute`/`dnd_allow_priority`）。 |
 | **持久化存储、密钥与备份日志** (`bcm-storage`) | `src-tauri/crates/bcm-storage/src/lib.rs`<br>`src-tauri/crates/bcm-storage/src/dpapi.rs`<br>`src-tauri/crates/bcm-storage/src/backup.rs`<br>`src-tauri/crates/bcm-storage/src/logger.rs` | SQLite WAL 持久化 15 张表（含 `newer_schema_version` 只读保护锁、损坏数据库隔离标志 `recovered_from_corrupt_db` 与原子 `set_secrets_batch` `IMMEDIATE` 事务）；全平台密钥封装（Windows DPAPI、macOS Keychain、Linux Secret Service、Android Keystore AES-256-GCM 封装及受限环境的 `0600` ChaCha20-Poly1305 降级密钥文件）；支持口令加密 `.bcmbackup` 配置导出/预览/事务化导入（PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305），以及带脱敏过滤的大小受限滚动文件日志（`logs/bcm.log` 单文件上限 2 MiB、最多保留 5 份）与全局 Panic 落盘钩子。 |
-| **Tauri IPC 命令与宿主** (`bcm-app`) | `src-tauri/crates/bcm-app/src/lib.rs`<br>`src-tauri/crates/bcm-app/src/commands.rs`<br>`src-tauri/crates/bcm-app/src/copy_poller.rs`<br>`src-tauri/crates/bcm-app/src/anomaly_worker.rs`<br>`src-tauri/crates/bcm-app/src/square_poller.rs`<br>`src-tauri/crates/bcm-app/src/strategy_worker.rs`<br>`src-tauri/crates/bcm-app/src/sandbox_bridge.rs`<br>`src-tauri/crates/bcm-app/tauri.conf.json`<br>`src-tauri/crates/bcm-app/Info.plist`<br>`src-tauri/crates/bcm-app/nsis/installer-hooks.nsh` | 管理 `AppCoreState`（`network_epoch` 缓存失效、3 秒系统代理变更监测、受监督 Worker 指数退避重启）、`BCM_PROFILE` 沙箱分身隔离（`profiles/<p>` 目录、禁用单实例/托盘/弹窗、本地回环 `127.0.0.1` 无 CDP 自动化测试桥与硬阻断外发通道/Testnet 下单）、窗口级 IPC ACL（`alert-overlay` 仅允许 `get_overlay_theme`、`get_overlay_pending_alerts` 与 `dismiss_alert_overlay`）、托盘常驻、`1s` VIP / `15s` 标准跟单轮询、非阻塞异动与盘口 WS Worker、30s 广场创作者轮询、30s 量化策略与金狗雷达 Worker、白名单外部链接打开器、配置备份迁移与脱敏诊断报告导出，以及 75 个 Tauri IPC 命令注册。 |
+| **Tauri IPC 命令与宿主** (`bcm-app`) | `src-tauri/crates/bcm-app/src/lib.rs`<br>`src-tauri/crates/bcm-app/src/commands.rs`<br>`src-tauri/crates/bcm-app/src/copy_poller.rs`<br>`src-tauri/crates/bcm-app/src/anomaly_worker.rs`<br>`src-tauri/crates/bcm-app/src/feishu_alarm.rs`<br>`src-tauri/crates/bcm-app/src/square_poller.rs`<br>`src-tauri/crates/bcm-app/src/strategy_worker.rs`<br>`src-tauri/crates/bcm-app/src/sandbox_bridge.rs`<br>`src-tauri/crates/bcm-app/tauri.conf.json`<br>`src-tauri/crates/bcm-app/Info.plist`<br>`src-tauri/crates/bcm-app/nsis/installer-hooks.nsh` | 管理 `AppCoreState`（`network_epoch` 缓存失效、3 秒系统代理变更监测、受监督 Worker 指数退避重启）、`BCM_PROFILE` 沙箱分身隔离（`profiles/<p>` 目录、禁用单实例/托盘/弹窗、本地回环 `127.0.0.1` 无 CDP 自动化测试桥与硬阻断外发通道/Testnet 下单）、窗口级 IPC ACL（`alert-overlay` 仅允许 `get_overlay_theme`、`get_overlay_pending_alerts`、`dismiss_alert_overlay`、`get_feishu_alarm_state` 与 `stop_feishu_alarm`）、托盘常驻、`1s` VIP / `15s` 标准跟单轮询、非阻塞异动与盘口 WS Worker、飞书持续连响闹钟与本地/局域网一键停止、30s 广场创作者轮询、30s 量化策略与金狗雷达 Worker、白名单外部链接打开器、配置备份迁移与脱敏诊断报告导出，以及 77 个 Tauri IPC 命令注册。 |
 | **Android 原生插件** (`tauri-plugin-bcm-android`) | `src-tauri/crates/tauri-plugin-bcm-android/src/lib.rs`<br>`src-tauri/crates/tauri-plugin-bcm-android/android/src/main/java/BcmAndroidPlugin.kt` | 提供 Android 13+/14+/15+ 通知权限申请、`dataSync` 前台保活服务、`WifiLock`、`NetworkCallback`（含 `onLinkPropertiesChanged` 与系统 HTTP/PAC 代理变化事件及 `getSystemProxy` 同步/异步读取）、Android Keystore 主密钥包裹/解封桥接及电池优化/系统通知设置跳转。 |
 | **1:1 币安原生 React UI** | `src/App.tsx`<br>`src/features/futures/`<br>`src/features/copy-trading/`<br>`src/features/anomaly-radar/`<br>`src/features/strategy/`<br>`src/features/square/`<br>`src/features/academy/`<br>`src/features/settings/`<br>`src/windows/alert-overlay/`<br>`src/design-system/` | 严格还原 `#181A20` 深色 / `#FFFFFF` 浅色与币安品牌原色；适配 PC 端与 Android 竖屏 6-Tab（`6-tab`）安全区导航及底部抽屉；多周期 K 线叠加带单员开仓/强平线、CoinGlass 8 档清算热力与比例算仓；个人只读持仓偏差对照；AI/量化策略对比与模拟/Testnet 看板（`AutoStrategyView`）及链上金狗雷达（`MemeRadarTab`）；1:1 三栏只读币安广场；12 课离线交易学院；`reqSeqRef` 乱序防串台守卫、`纯浮盈 (∞)` 展示、跨机 `.bcmbackup` 备份恢复与一键脱敏诊断导出。 |
 
@@ -44,9 +44,9 @@
 
 ---
 
-## 3. Tauri IPC 命令全量索引（共 75 个命令）
+## 3. Tauri IPC 命令全量索引（共 77 个命令）
 
-全部命令均在 `src-tauri/crates/bcm-app/src/lib.rs` 的 `generate_handler!` 注册，并受 `invoke_with_window_acl` 窗口权限校验保护（`alert-overlay` 仅允许标记为「浮窗允许」的 3 个命令）。
+全部命令均在 `src-tauri/crates/bcm-app/src/lib.rs` 的 `generate_handler!` 注册，并受 `invoke_with_window_acl` 窗口权限校验保护（`alert-overlay` 仅允许标记为「浮窗允许」的 5 个命令）。
 
 ### 3.1 系统配置、密钥与数据库自检（10 个）
 - `get_settings`：读取基础配置与网络代理策略（向前端返回时自动脱敏代理凭据）。
@@ -60,7 +60,7 @@
 - `reset_corrupt_anomaly_config_and_unlock`：备份损坏的 `kv_anomaly_config` 后重置为默认值并解除只读锁定。
 - `open_external_url`：通过白名单校验后调用 `tauri-plugin-opener` 打开受信任外部链接。
 
-### 3.2 网络测速、全局行情与浮窗通知（10 个）
+### 3.2 网络测速、全局行情与浮窗通知（12 个）
 - `probe_endpoints`：主动探测全部币安 FAPI/BAPI 节点连通性与延迟。
 - `get_endpoint_health`：获取当前节点健康状态快照。
 - `test_channel`：测试指定通知通道（飞书、PushPlus、WxPusher、喵提醒、ntfy、TTS、弹窗、语音电话）。
@@ -70,7 +70,9 @@
 - `trigger_demo_alert`：触发一条本地演示告警信号（用于验证弹窗与音频）。
 - `get_overlay_theme`（浮窗允许）：供 `#alert-overlay` 读取当前深/浅主题。
 - `get_overlay_pending_alerts`（浮窗允许）：供 `#alert-overlay` 拉取待展示告警队列。
-- `dismiss_alert_overlay`（浮窗允许）：关闭并确认 `#alert-overlay` 告警（可选跳转至对应交易对）。
+- `dismiss_alert_overlay`（浮窗允许）：关闭并确认 `#alert-overlay` 告警（可选跳转至对应交易对，同时停止正在响铃的飞书持续闹钟）。
+- `get_feishu_alarm_state`（浮窗允许）：获取当前飞书强提醒持续连响闹钟状态（是否响铃、响铃次数、间隔及最新触发事件）。
+- `stop_feishu_alarm`（浮窗允许）：手动立即停止飞书持续连响闹钟并清空置顶悬浮窗待办队列。
 
 ### 3.3 跟单大厅与带单员穿透（7 个）
 - `query_copy_lobby`：查询币安带单广场排行榜（支持关键字、时间周期与满员过滤及 TTL 合并缓存）。

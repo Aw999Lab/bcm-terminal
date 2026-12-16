@@ -21,6 +21,7 @@ import type {
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
+  FeishuAlarmStateSnapshot,
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
   FuturesMarkPriceUpdate,
@@ -104,6 +105,8 @@ const FALLBACK_SETTINGS: AppSettings = {
   dnd_start_minute: 23 * 60,
   dnd_end_minute: 7 * 60,
   dnd_allow_priority: false,
+  feishu_continuous_alarm_enabled: true,
+  feishu_alarm_interval_secs: 15,
 };
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
@@ -306,6 +309,48 @@ const rawDefaultBridge: BcmBridge = {
         ...(jumpSymbol ? { jumpSymbol } : {}),
       });
     }
+  },
+
+  async getFeishuAlarmState() {
+    if (isTauriRuntime()) {
+      return invoke<FeishuAlarmStateSnapshot>('get_feishu_alarm_state');
+    }
+    return {
+      active: false,
+      ring_count: 0,
+      interval_secs: 15,
+      started_at_ms: 0,
+      event_count: 0,
+      latest_title: '',
+      latest_summary: '',
+      latest_symbol: null,
+    };
+  },
+
+  async stopFeishuAlarm() {
+    if (isTauriRuntime()) {
+      return invoke<FeishuAlarmStateSnapshot>('stop_feishu_alarm');
+    }
+    return {
+      active: false,
+      ring_count: 0,
+      interval_secs: 15,
+      started_at_ms: 0,
+      event_count: 0,
+      latest_title: '',
+      latest_summary: '',
+      latest_symbol: null,
+    };
+  },
+
+  async onFeishuAlarmState(cb: (state: FeishuAlarmStateSnapshot) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<FeishuAlarmStateSnapshot>('feishu-alarm-state', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
   },
 
   async onOverlayJumpSymbol(cb: (symbol: string) => void) {

@@ -163,6 +163,8 @@ const INITIAL_SETTINGS: AppSettings = {
   dnd_start_minute: 23 * 60,
   dnd_end_minute: 7 * 60,
   dnd_allow_priority: false,
+  feishu_continuous_alarm_enabled: true,
+  feishu_alarm_interval_secs: 15,
 };
 
 const TAPE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'SUIUSDT'];
@@ -509,7 +511,49 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     () => typeof navigator !== 'undefined' && navigator.onLine === false,
   );
   const [wsSubscribeFailures, setWsSubscribeFailures] = useState<string[]>([]);
+  const [feishuAlarm, setFeishuAlarm] = useState<import('./bridge/types').FeishuAlarmStateSnapshot | null>(null);
   const [mobileStatus, setMobileStatus] = useState<import('./bridge/types').MobileMonitoringStatus | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    let unlisten: (() => void) | undefined;
+    if (bridge.getFeishuAlarmState) {
+      void bridge
+        .getFeishuAlarmState()
+        .then((st) => {
+          if (mounted) setFeishuAlarm(st);
+        })
+        .catch((err) => {
+          console.warn('[bcm] getFeishuAlarmState failed:', err);
+        });
+    }
+    if (bridge.onFeishuAlarmState) {
+      void bridge
+        .onFeishuAlarmState((st) => {
+          if (mounted) setFeishuAlarm(st);
+        })
+        .then(
+          (fn) => {
+            if (!mounted) fn();
+            else unlisten = fn;
+          },
+          (err) => {
+            console.warn('[bcm] onFeishuAlarmState subscribe failed:', err);
+          },
+        );
+    }
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, [bridge]);
+
+  const handleStopFeishuAlarm = useCallback(() => {
+    setFeishuAlarm((prev) => (prev ? { ...prev, active: false, ring_count: 0 } : prev));
+    void bridge.stopFeishuAlarm?.().catch((err) => {
+      console.warn('[bcm] stopFeishuAlarm failed:', err);
+    });
+  }, [bridge]);
   const [androidNotifWarning, setAndroidNotifWarning] = useState<string | null>(null);
   const [dismissedMobileAlertBanner, setDismissedMobileAlertBanner] = useState(false);
   const lastResumeSyncAtRef = useRef(Date.now());
@@ -3553,6 +3597,66 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             onClick={() => openDrawer('network')}
           >
             打开免梯网络
+          </button>
+        </div>
+      )}
+
+      {feishuAlarm?.active && (
+        <div
+          role="alert"
+          data-testid="feishu-continuous-alarm-banner"
+          style={{
+            padding: '10px 16px',
+            background: 'rgba(246, 70, 93, 0.16)',
+            borderBottom: '1px solid var(--color-Sell)',
+            color: 'var(--color-PrimaryText)',
+            fontSize: 13,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--color-Sell)" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            <span className="num" style={{ fontWeight: 700, color: 'var(--color-Sell)', flexShrink: 0 }}>
+              飞书闹钟持续响铃中（每 {feishuAlarm.interval_secs}s · 已响 {Math.max(1, feishuAlarm.ring_count)} 次）
+            </span>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {feishuAlarm.latest_title}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="banner-stop-feishu-alarm-btn"
+            onClick={handleStopFeishuAlarm}
+            style={{
+              background: 'var(--color-Sell)',
+              color: '#FFFFFF',
+              border: 'none',
+              borderRadius: 4,
+              padding: '6px 12px',
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              flexShrink: 0,
+            }}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+              <path d="M18.63 13A17.89 17.89 0 0 1 18 8" />
+              <path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" />
+              <path d="M18 8a6 6 0 0 0-9.33-5" />
+              <line x1="1" y1="1" x2="23" y2="23" />
+            </svg>
+            停止飞书响铃
           </button>
         </div>
       )}

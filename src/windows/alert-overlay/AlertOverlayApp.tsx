@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { defaultBridge } from '../../bridge/client';
-import type { AlertEvent, BcmBridge } from '../../bridge/types';
+import type { AlertEvent, BcmBridge, FeishuAlarmStateSnapshot } from '../../bridge/types';
 import '../../design-system/base-tokens.css';
 import { SignalToast } from './SignalToast';
 
@@ -39,6 +39,7 @@ function normalizeOverlayQueue(alerts: AlertEvent[]): AlertEvent[] {
 export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [queue, setQueue] = useState<AlertEvent[]>([]);
   const [hydrated, setHydrated] = useState(() => typeof bridge.getOverlayPendingAlerts !== 'function');
+  const [feishuAlarm, setFeishuAlarm] = useState<FeishuAlarmStateSnapshot | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -48,6 +49,33 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
     let unlistenAlerts: (() => void) | undefined;
     let unlistenSilentAlerts: (() => void) | undefined;
     let unlistenSettingsUpdated: (() => void) | undefined;
+    let unlistenFeishuAlarm: (() => void) | undefined;
+
+    if (bridge.getFeishuAlarmState) {
+      void bridge
+        .getFeishuAlarmState()
+        .then((st) => {
+          if (mounted) setFeishuAlarm(st);
+        })
+        .catch((err) => {
+          console.warn('[bcm] alert-overlay getFeishuAlarmState failed:', err);
+        });
+    }
+    if (bridge.onFeishuAlarmState) {
+      void bridge
+        .onFeishuAlarmState((st) => {
+          if (mounted) setFeishuAlarm(st);
+        })
+        .then(
+          (fn) => {
+            if (!mounted) fn();
+            else unlistenFeishuAlarm = fn;
+          },
+          (err) => {
+            console.warn('[bcm] alert-overlay onFeishuAlarmState subscribe failed:', err);
+          },
+        );
+    }
 
     const loadTheme = bridge.getOverlayTheme
       ? bridge.getOverlayTheme()
@@ -180,6 +208,7 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
       unlistenOverlaySync?.();
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
+      unlistenFeishuAlarm?.();
     };
   }, [bridge]);
 
@@ -214,6 +243,14 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
       event={fallbackAlert}
       standalone
       pendingQueueCount={queue.length > 1 ? queue.length - 1 : 0}
+      feishuAlarm={feishuAlarm}
+      onStopFeishuAlarm={() => {
+        setFeishuAlarm((prev) => (prev ? { ...prev, active: false, ring_count: 0 } : prev));
+        setQueue([]);
+        void bridge.stopFeishuAlarm?.().catch((err) => {
+          console.warn('[bcm] alert-overlay stopFeishuAlarm failed:', err);
+        });
+      }}
       onJumpToSymbol={
         fallbackAlert.symbol
           ? (sym) => {

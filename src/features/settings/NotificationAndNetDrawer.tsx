@@ -2593,6 +2593,68 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 获取方式：飞书群设置 → 群机器人 → 添加自定义机器人，复制 https://open.feishu.cn/... 机器人地址。
               </div>
 
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(246, 70, 93, 0.08)',
+                  border: '1px solid rgba(246, 70, 93, 0.25)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-PrimaryText)' }}>
+                    跟单操作与持仓异动持续连响（手动停止才停）
+                  </span>
+                  <input
+                    type="checkbox"
+                    aria-label="开启飞书闹钟持续连响"
+                    disabled={!settingsReady}
+                    checked={settings.feishu_continuous_alarm_enabled ?? true}
+                    onChange={(e) =>
+                      void applySettingsSafely(
+                        { feishu_continuous_alarm_enabled: e.target.checked },
+                        e.target.checked ? '已开启飞书持续连响闹钟' : '已关闭飞书持续连响闹钟',
+                      )
+                    }
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                    覆盖带单员开平仓、加减仓、调杠杆、加减保证金及其持仓币种异动；点击飞书卡片内按钮或软件顶栏即可停止。
+                  </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>响铃间隔</span>
+                    {[10, 15, 20, 30].map((sec) => {
+                      const active = (settings.feishu_alarm_interval_secs ?? 15) === sec;
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          className="bn-tiny-btn"
+                          disabled={!settingsReady}
+                          style={{
+                            borderColor: active ? 'var(--color-PrimaryYellow)' : undefined,
+                            color: active ? 'var(--color-PrimaryYellow)' : undefined,
+                            fontWeight: active ? 700 : 400,
+                          }}
+                          onClick={() =>
+                            void applySettingsSafely(
+                              { feishu_alarm_interval_secs: sec },
+                              `飞书闹钟连响间隔已设为 ${sec} 秒`,
+                            )
+                          }
+                        >
+                          {sec}秒
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <label htmlFor={wxpusherToggleId}>

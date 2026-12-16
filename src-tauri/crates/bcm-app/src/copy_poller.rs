@@ -5,8 +5,8 @@ use bcm_binance::{
 };
 use bcm_core::{
     build_operation_timeline, compute_three_tier_leverage, diff_positions_for_alerts,
-    reconstruct_hidden_positions, AlertEvent, PortfolioStatus, ThreeTierLeverage, TraderPosition,
-    WatchTier,
+    diff_trader_margin_for_alerts, reconstruct_hidden_positions, AlertEvent, PortfolioStatus,
+    ThreeTierLeverage, TraderPosition, WatchTier,
 };
 use bcm_storage::{Storage, WatchedTraderRecord};
 use futures_util::future::join_all;
@@ -79,8 +79,18 @@ impl FragmentCoalescer {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TraderBaseline {
+    positions: Vec<TraderPosition>,
+    position_show: bool,
+    confirmed_margin_positions: Vec<TraderPosition>,
+    confirmed_margin_balance_usdt: f64,
+    confirmed_position_show: bool,
+    pending_margin_dir: Option<bool>,
+}
+
 pub struct PollerAlertTracker {
-    live_baselines: HashMap<String, Vec<TraderPosition>>,
+    live_baselines: HashMap<String, TraderBaseline>,
     coalescer: FragmentCoalescer,
 }
 
@@ -99,7 +109,27 @@ impl PollerAlertTracker {
     pub fn seed_baseline_if_absent(&mut self, portfolio_id: &str, positions: &[TraderPosition]) {
         self.live_baselines
             .entry(portfolio_id.to_string())
-            .or_insert_with(|| positions.to_vec());
+            .or_insert_with(|| TraderBaseline {
+                positions: positions.to_vec(),
+                position_show: true,
+                confirmed_margin_positions: positions.to_vec(),
+                confirmed_margin_balance_usdt: 0.0,
+                confirmed_position_show: true,
+                pending_margin_dir: None,
+            });
+    }
+
+    pub fn seed_baseline_from_snap(&mut self, portfolio_id: &str, snap: &TraderFullSnapshot) {
+        self.live_baselines
+            .entry(portfolio_id.to_string())
+            .or_insert_with(|| TraderBaseline {
+                positions: snap.positions.clone(),
+                position_show: snap.position_show,
+                confirmed_margin_positions: snap.positions.clone(),
+                confirmed_margin_balance_usdt: snap.margin_balance_usdt,
+                confirmed_position_show: snap.position_show,
+                pending_margin_dir: None,
+            });
     }
 
     pub fn ingest_poll(
@@ -107,26 +137,85 @@ impl PollerAlertTracker {
         trader: &WatchedTraderRecord,
         snap: &TraderFullSnapshot,
     ) -> Vec<(AlertEvent, bool)> {
-        let Some(prev_positions) = self
-            .live_baselines
-            .insert(trader.portfolio_id.clone(), snap.positions.clone())
-        else {
+        let Some(prev_base) = self.live_baselines.get(&trader.portfolio_id).cloned() else {
             // Initial hydration in this process: record baseline silently without firing stale alerts
+            self.live_baselines.insert(
+                trader.portfolio_id.clone(),
+                TraderBaseline {
+                    positions: snap.positions.clone(),
+                    position_show: snap.position_show,
+                    confirmed_margin_positions: snap.positions.clone(),
+                    confirmed_margin_balance_usdt: snap.margin_balance_usdt,
+                    confirmed_position_show: snap.position_show,
+                    pending_margin_dir: None,
+                },
+            );
             return Vec::new();
         };
 
+        let mut next_base = TraderBaseline {
+            positions: snap.positions.clone(),
+            position_show: snap.position_show,
+            confirmed_margin_positions: prev_base.confirmed_margin_positions.clone(),
+            confirmed_margin_balance_usdt: prev_base.confirmed_margin_balance_usdt,
+            confirmed_position_show: prev_base.confirmed_position_show,
+            pending_margin_dir: None,
+        };
+
         if !trader.alerts_enabled {
+            next_base.confirmed_margin_positions = snap.positions.clone();
+            next_base.confirmed_margin_balance_usdt = snap.margin_balance_usdt;
+            next_base.confirmed_position_show = snap.position_show;
+            self.live_baselines.insert(trader.portfolio_id.clone(), next_base);
             return Vec::new();
         }
 
-        let alerts = diff_positions_for_alerts(
+        let ts_ms = snap.effective_positions_fetched_at_ms();
+        let mut alerts = diff_positions_for_alerts(
             &trader.portfolio_id,
             &snap.nickname,
-            &prev_positions,
+            &prev_base.positions,
             &snap.positions,
             trader.phone_call_enabled,
-            snap.effective_positions_fetched_at_ms(),
+            ts_ms,
         );
+        if !alerts.is_empty() || prev_base.position_show != snap.position_show {
+            next_base.confirmed_margin_positions = snap.positions.clone();
+            next_base.confirmed_margin_balance_usdt = snap.margin_balance_usdt;
+            next_base.confirmed_position_show = snap.position_show;
+        } else if let Some(margin_ev) = diff_trader_margin_for_alerts(
+            &trader.portfolio_id,
+            &snap.nickname,
+            &prev_base.confirmed_margin_positions,
+            prev_base.confirmed_margin_balance_usdt,
+            prev_base.confirmed_position_show,
+            &snap.positions,
+            snap.margin_balance_usdt,
+            snap.position_show,
+            trader.phone_call_enabled,
+            ts_ms,
+        ) {
+            let is_add = margin_ev.cooldown_key.ends_with("margin-add");
+            if prev_base.pending_margin_dir == Some(is_add) {
+                // Confirmed across 2 consecutive polls: emit alert and advance confirmed baseline.
+                alerts.push(margin_ev);
+                next_base.confirmed_margin_positions = snap.positions.clone();
+                next_base.confirmed_margin_balance_usdt = snap.margin_balance_usdt;
+                next_base.confirmed_position_show = snap.position_show;
+                next_base.pending_margin_dir = None;
+            } else {
+                // First observation: hold confirmed baseline and require next poll confirmation
+                // to reject 1-poll REST/WS mark-price lag spikes.
+                next_base.pending_margin_dir = Some(is_add);
+            }
+        } else {
+            next_base.confirmed_margin_positions = snap.positions.clone();
+            next_base.confirmed_margin_balance_usdt = snap.margin_balance_usdt;
+            next_base.confirmed_position_show = snap.position_show;
+            next_base.pending_margin_dir = None;
+        }
+
+        self.live_baselines.insert(trader.portfolio_id.clone(), next_base);
 
         alerts
             .into_iter()
@@ -317,7 +406,7 @@ pub fn try_seed_from_fresh_cache(
     {
         return false;
     }
-    alert_tracker.seed_baseline_if_absent(&trader.portfolio_id, &snap.positions);
+    alert_tracker.seed_baseline_from_snap(&trader.portfolio_id, snap);
     if !window.allow_last_polled_seed {
         return false;
     }
@@ -902,6 +991,7 @@ async fn run_single_trader_poll(
             for (ev, first_in_burst) in emitted {
                 present_alert_on_host(app_handle, &state, &ev, first_in_burst);
                 if first_in_burst {
+                    state.trigger_feishu_alarm_if_enabled(Some(app_handle), ev.clone());
                     state.spawn_alert_dispatch(ev);
                 }
             }
@@ -2839,5 +2929,99 @@ mod tests {
             "network_epoch change must clear last_full_hydration and force full hydration (got perf_hits={})",
             perf_hits.load(AtomicOrdering::SeqCst)
         );
+    }
+
+    #[test]
+    fn test_issue_660_margin_transfer_requires_two_consecutive_polls_to_reject_rest_ws_lag() {
+        let mut tracker = PollerAlertTracker::new(10_000);
+        let trader = WatchedTraderRecord {
+            portfolio_id: "p660".into(),
+            nickname: "鎏渊".into(),
+            avatar_url: None,
+            tier: WatchTier::VipSubSecond,
+            alerts_enabled: true,
+            phone_call_enabled: true,
+            added_at_ms: 1_000,
+        };
+        let pos = vec![bcm_core::TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: bcm_core::PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 90_000.0,
+            mark_price: 92_000.0,
+            unrealized_pnl: 2_000.0,
+            roe_pct: 20.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let base_snap = TraderFullSnapshot {
+            portfolio_id: "p660".into(),
+            nickname: "鎏渊".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: true,
+            time_range: "30D".into(),
+            current_copy_count: 100,
+            max_copy_count: 500,
+            total_copy_count: 500,
+            close_lead_count: 0,
+            aum_usdt: 500_000.0,
+            copy_aum_usdt: 200_000.0,
+            margin_balance_usdt: 100_000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 100.0,
+            roi_30d: 10.0,
+            pnl_30d: 10_000.0,
+            mdd_30d: 5.0,
+            win_rate_30d: 60.0,
+            sharp_ratio: Some(1.5),
+            win_orders: 6,
+            total_orders: 10,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage {
+                static_wallet_usdt: 98_000.0,
+                dynamic_equity_usdt: 100_000.0,
+                total_notional_usdt: 92_000.0,
+                total_unrealized_pnl_usdt: 2_000.0,
+                nominal_leverage: Some(0.92),
+                effective_leverage: Some(0.92),
+            },
+            positions: pos,
+            timeline: vec![],
+            recent_orders: vec![],
+            position_history: vec![],
+            fetched_at_ms: 10_000,
+            positions_fetched_at_ms: Some(10_000),
+        };
+
+        assert!(tracker.ingest_poll(&trader, &base_snap).is_empty());
+
+        // Transient 1-poll REST/WS skew (+6,000 then reverts to 100,000): must NOT alert
+        let mut spike = base_snap.clone();
+        spike.positions_fetched_at_ms = Some(11_000);
+        spike.margin_balance_usdt = 106_000.0;
+        assert!(tracker.ingest_poll(&trader, &spike).is_empty());
+
+        let mut reverted = base_snap.clone();
+        reverted.positions_fetched_at_ms = Some(12_000);
+        reverted.margin_balance_usdt = 100_000.0;
+        assert!(tracker.ingest_poll(&trader, &reverted).is_empty());
+
+        // Real persistent margin deposit (+10,000 across 2 consecutive polls): must alert on 2nd poll
+        let mut dep1 = base_snap.clone();
+        dep1.positions_fetched_at_ms = Some(13_000);
+        dep1.margin_balance_usdt = 110_000.0;
+        assert!(tracker.ingest_poll(&trader, &dep1).is_empty());
+
+        let mut dep2 = base_snap;
+        dep2.positions_fetched_at_ms = Some(14_000);
+        dep2.margin_balance_usdt = 110_000.0;
+        let emitted = tracker.ingest_poll(&trader, &dep2);
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].0.title.contains("追加保证金 +10000 USDT"));
     }
 }
