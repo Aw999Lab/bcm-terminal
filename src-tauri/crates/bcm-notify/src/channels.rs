@@ -475,7 +475,9 @@ mod tests {
             }
         });
 
-        let resp = reqwest::Client::new()
+        let resp = bcm_binance::new_reqwest_client_builder()
+            .build()
+            .expect("build")
             .get(format!("http://{addr}/"))
             .send()
             .await

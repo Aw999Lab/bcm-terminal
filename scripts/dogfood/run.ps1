@@ -47,12 +47,13 @@ if ($activePeer.Count -gt 0) {
 function Invoke-WithDogfoodRunMutex {
     param(
         [Parameter(Mandatory = $true)][scriptblock]$Action,
-        [int]$TimeoutMs = 5000
+        [int]$TimeoutMs = 5000,
+        [string]$DefaultMutexName = "Global\BCM_DOGFOOD_RUN_LOCK"
     )
     $mutexName = if (-not [string]::IsNullOrWhiteSpace($env:BCM_DOGFOOD_RUN_MUTEX)) {
         $env:BCM_DOGFOOD_RUN_MUTEX.Trim()
     } else {
-        "Global\BCM_DOGFOOD_RUN_LOCK"
+        $DefaultMutexName
     }
     $createdNew = $false
     $runMutex = New-Object System.Threading.Mutex($false, $mutexName, [ref]$createdNew)
@@ -76,10 +77,12 @@ function Invoke-WithDogfoodRunMutex {
     }
 }
 
-$lockFile = Join-Path $RunsRoot ".dogfood.lock"
-$lockAcquire = Invoke-WithDogfoodRunMutex -Action {
+$lockScopeSuffix = if ($useSandbox -and $Port -ne 9333) { "-$Port" } else { "" }
+$runMutexName = if ($useSandbox -and $Port -ne 9333) { "Global\BCM_DOGFOOD_RUN_LOCK_$Port" } else { "Global\BCM_DOGFOOD_RUN_LOCK" }
+$lockFile = Join-Path $RunsRoot ".dogfood$lockScopeSuffix.lock"
+$lockAcquire = Invoke-WithDogfoodRunMutex -DefaultMutexName $runMutexName -Action {
     if (Test-Path -LiteralPath $lockFile) {
-        $lockPidRaw = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
+        $lockPidRaw = (Get-Content -LiteralPath $lockFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)
         if ($lockPidRaw -match '^\s*(\d+)\s*$') {
             $lockPid = [int]$matches[1]
             if ($lockPid -ne $PID) {
@@ -102,6 +105,7 @@ if ($null -ne $lockAcquire.Result -and $null -ne $lockAcquire.Result.BlockedByPi
     exit 2
 }
 $startedFresh = $false
+$smokeBlocked = $false
 $sandboxUnsupported = $false
 $RunDir = $null
 
@@ -249,8 +253,8 @@ try {
         Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and could not be restored. Skipping dogfood run." -ForegroundColor Yellow
         exit 2
     }
-    $existingSandbox = if ($useSandbox) { Get-SandboxProcess -RepoRoot $RepoRoot } else { $null }
-    $startedFresh = $useSandbox -and ($null -eq $existingSandbox)
+    $existingSandbox = if ($useSandbox) { Get-SandboxProcess -RepoRoot $RepoRoot -Port $Port } else { $null }
+    $wouldStartFresh = $useSandbox -and ($null -eq $existingSandbox)
 
     $targetTag = if ($Tag) { $Tag } else { "unknown" }
     $exePath = $Exe
@@ -275,7 +279,7 @@ try {
         $stateFile = Join-Path $RunsRoot ($(if ($useSandbox) { "sandbox.json" } else { "installed.json" }))
         if (Test-Path $stateFile) {
             try {
-                $st = Get-Content $stateFile -Raw | ConvertFrom-Json
+                $st = Get-Content $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
                 if (-not $Tag -and $st.tag) { $targetTag = [string]$st.tag }
                 if ($st.exe_path) {
                     $cachedExe = Resolve-DogfoodExePath -CandidatePath ([string]$st.exe_path) -IsWinHost $isWinHost
@@ -287,11 +291,15 @@ try {
         }
         if ([string]::IsNullOrWhiteSpace($exePath) -and -not $useSandbox -and $isWinHost) {
             foreach ($dirName in @("BCM Terminal", "Binance")) {
-                $fallback = [System.IO.Path]::Combine($env:LOCALAPPDATA, $dirName, "binance-copy-monitor.exe")
-                if (Test-Path -LiteralPath $fallback -PathType Leaf) {
-                    $exePath = $fallback
-                    break
+                foreach ($baseDir in @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+                    if ([string]::IsNullOrWhiteSpace($baseDir)) { continue }
+                    $fallback = [System.IO.Path]::Combine($baseDir, $dirName, "binance-copy-monitor.exe")
+                    if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+                        $exePath = $fallback
+                        break
+                    }
                 }
+                if ($exePath) { break }
             }
         }
     }
@@ -314,7 +322,8 @@ try {
     if ($smokeScript -match '["\r\n]' -or $resolvedExePath -match '["\r\n]') {
         throw "Unsafe path characters detected in smoke invocation path"
     }
-    $RunId = Get-Date -Format "yyyyMMdd-HHmmss"
+    $runNonce = [Guid]::NewGuid().ToString("N").Substring(0, 6)
+    $RunId = "{0}-p{1}-{2}" -f (Get-Date -Format "yyyyMMdd-HHmmss"), $Port, $runNonce
     $RunDir = Join-Path $RunsRoot $RunId
     New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
     $smokeArgs = @(
@@ -346,17 +355,21 @@ try {
     $sp = Start-Process @smokeStart
     $sp.WaitForExit()
     $smokeExit = $sp.ExitCode
-    $smokeOutText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
-    $smokeErrText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
+    $smokeOutText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
+    $smokeErrText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
     $smokeOutput = ($smokeOutText + "`n" + $smokeErrText).Trim()
 
     $reportPath = Join-Path $RunDir "report.json"
     $summaryPath = Join-Path $RunDir "summary.md"
 
     if ($smokeExit -eq 2) {
+        $smokeBlocked = $true
         Write-Host "BLOCKED: Launch smoke reported concurrent interference; skipping scenario run." -ForegroundColor Yellow
         Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
         exit 2
+    }
+    if ($smokeExit -eq 0 -and $wouldStartFresh) {
+        $startedFresh = $true
     }
 
     if ($smokeExit -ne 0) {
@@ -427,8 +440,10 @@ try {
             Write-Utf8Atomic -Path $summaryPath -Content ($cdpUnsupSummary + "`n")
             exit 0
         }
-        & $nodePath $checkCdpScript --port $Port --timeout 10000 --require-sandbox | Out-Null
-        if ($LASTEXITCODE -eq 3) {
+        $cdpCheckOut = & $nodePath $checkCdpScript --port $Port --timeout 10000 --require-sandbox 2>&1
+        $cdpCheckExit = $LASTEXITCODE
+        $cdpCheckText = ($cdpCheckOut -join "`n").Trim()
+        if ($cdpCheckExit -eq 3) {
             $sandboxUnsupported = $true
             Write-Warning "Connected release ($targetTag) does not expose 试用分身 badge; marking run sandbox-unsupported without filing issues or killing processes."
             $unsupReport = [ordered]@{
@@ -453,6 +468,46 @@ try {
             Write-Utf8Atomic -Path $summaryPath -Content ($unsupSummary + "`n")
             exit 0
         }
+        if ($cdpCheckExit -ne 0) {
+            if (Test-NodeModuleMissingError -OutputText $cdpCheckText) {
+                $smokeBlocked = $true
+                Write-Host "BLOCKED: Dogfood harness Node dependency error during sandbox CDP check: $cdpCheckText" -ForegroundColor Yellow
+                Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
+                exit 2
+            }
+            $cdpErrMsg = if ($cdpCheckText) { $cdpCheckText } else { "check-cdp.mjs --require-sandbox exited with code $cdpCheckExit" }
+            Write-Warning "Sandbox CDP health check failed: $cdpErrMsg"
+            $cdpFailReport = [ordered]@{
+                runId = $RunId
+                version = $targetTag
+                exePath = $exePath
+                startedAt = (Get-Date).ToUniversalTime().ToString("o")
+                finishedAt = (Get-Date).ToUniversalTime().ToString("o")
+                status = "failed"
+                launchFailure = $cdpErrMsg
+                consoleErrors = @()
+                pageErrors = @()
+                scenarios = @()
+            }
+            Write-Utf8Atomic -Path $reportPath -Content ($cdpFailReport | ConvertTo-Json -Depth 6)
+            $cdpFailSummary = @(
+                "# Dogfood Run ``$RunId``",
+                "",
+                "- **Version**: ``$targetTag``",
+                "- **Status**: **FAILED (CDP Health Check)**",
+                "- **Exe**: ``$exePath``",
+                "",
+                "``````text",
+                $cdpErrMsg,
+                "``````"
+            ) -join "`n"
+            Write-Utf8Atomic -Path $summaryPath -Content ($cdpFailSummary + "`n")
+            if (-not $SkipFileIssues) {
+                Write-Host "==> [4/4] Filing/updating GitHub Issue for CDP health failure..." -ForegroundColor Yellow
+                & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+            }
+            exit 1
+        }
     }
 
     Write-Host "==> [3/4] Running full UI scenarios over CDP (port $Port)..." -ForegroundColor Cyan
@@ -465,7 +520,7 @@ try {
     }
 
     if ($useSandbox) {
-        $aliveProc = Get-SandboxProcess -RepoRoot $RepoRoot
+        $aliveProc = Get-SandboxProcess -RepoRoot $RepoRoot -Port $Port
         if (-not $aliveProc -and (Test-Path $reportPath)) {
             $exitDiag = Get-SandboxExitDiagnostics -RepoRoot $RepoRoot -Port $Port
             $midAiUser = Test-AiUserLockActive -RepoRoot $RepoRoot
@@ -476,7 +531,7 @@ try {
                 exit 2
             }
             Write-Warning ("Sandbox process is no longer running after scenarios! {0}" -f $exitDiag.Summary)
-            $repObj = Get-Content $reportPath -Raw | ConvertFrom-Json
+            $repObj = Get-Content $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $repObj.status = "failed"
             $aliveEntry = [PSCustomObject]@{
                 name = "app-alive-after-scenarios"
@@ -490,7 +545,7 @@ try {
             $repObj.scenarios = @($repObj.scenarios) + @($aliveEntry)
             Write-Utf8Atomic -Path $reportPath -Content ($repObj | ConvertTo-Json -Depth 10)
             if (Test-Path $summaryPath) {
-                $existingSummary = Get-Content -LiteralPath $summaryPath -Raw -ErrorAction SilentlyContinue
+                $existingSummary = Get-Content -LiteralPath $summaryPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
                 $escapedErr = ($exitDiag.Summary -replace '\|', '\|')
                 $appendLine = "| app-alive-after-scenarios | failed | 0ms | **$escapedErr** |`n"
                 Write-Utf8Atomic -Path $summaryPath -Content ("$existingSummary" + $appendLine)
@@ -500,7 +555,7 @@ try {
     }
 
     if (-not $SkipFileIssues -and (Test-Path $reportPath)) {
-        $rep = Get-Content $reportPath -Raw | ConvertFrom-Json
+        $rep = Get-Content $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($rep.status -ne "passed") {
             Write-Host "==> [4/4] Filing/updating GitHub Issues for failed scenarios..." -ForegroundColor Yellow
             & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
@@ -513,7 +568,7 @@ try {
     if ($scExit -ne 0) { exit $scExit }
     exit 0
 } finally {
-    if ($useSandbox -and $StopAfterRun -and $startedFresh -and -not $sandboxUnsupported) {
+    if ($useSandbox -and $StopAfterRun -and $startedFresh -and -not $sandboxUnsupported -and -not $smokeBlocked) {
         Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
     try {
@@ -529,7 +584,7 @@ try {
             Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot -ExcludeRunDirs $excludeDirs
         }
         $timestampDirs = Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
+            Where-Object { $_.Name -match '^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$' } |
             Sort-Object Name -Descending
         $passedKeep = 0
         $otherKeep = 0
@@ -538,7 +593,7 @@ try {
             $isPassed = $false
             if (Test-Path -LiteralPath $repFile) {
                 try {
-                    $st = (Get-Content -LiteralPath $repFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).status
+                    $st = (Get-Content -LiteralPath $repFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json).status
                     $isPassed = ($st -eq "passed")
                 } catch {
                     Write-Warning ("Failed to parse {0} during cleanup: {1}" -f $repFile, $_)
@@ -559,9 +614,9 @@ try {
     } catch {
         Write-Warning ("Failed to prune expired dogfood-runs directories: {0}" -f $_)
     }
-    $null = Invoke-WithDogfoodRunMutex -TimeoutMs 2000 -Action {
+    $null = Invoke-WithDogfoodRunMutex -DefaultMutexName $runMutexName -TimeoutMs 2000 -Action {
         if (Test-Path -LiteralPath $lockFile) {
-            $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
+            $owner = (Get-Content -LiteralPath $lockFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)
             if ($owner -and $owner.Trim() -eq "$PID") {
                 Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
             }

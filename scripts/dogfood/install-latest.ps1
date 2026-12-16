@@ -85,11 +85,11 @@ function Invoke-GhWithTimeout {
         $exitCode = [int]$proc.ExitCode
         if (-not $Quiet) {
             if (Test-Path -LiteralPath $outFile) {
-                $outText = Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue
+                $outText = Get-Content -LiteralPath $outFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
                 if (-not [string]::IsNullOrWhiteSpace($outText)) { Write-Host $outText.TrimEnd() }
             }
             if ($exitCode -ne 0 -and (Test-Path -LiteralPath $errFile)) {
-                $errText = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
+                $errText = Get-Content -LiteralPath $errFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
                 if (-not [string]::IsNullOrWhiteSpace($errText)) { Write-Host $errText.TrimEnd() }
             }
         }
@@ -117,7 +117,7 @@ function Assert-ReleaseAssetSha256 {
         }
         throw "SHA256SUMS download/verification failed for release $Tag ($AssetName); pass -AllowMissingChecksums only for legacy releases without checksums."
     }
-    $lines = Get-Content -LiteralPath $sumsFile -ErrorAction Stop
+    $lines = Get-Content -LiteralPath $sumsFile -Encoding UTF8 -ErrorAction Stop
     $expectedHash = $null
     foreach ($line in $lines) {
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
@@ -197,7 +197,7 @@ function Test-CachedInstallOutput {
         return $null
     }
     try {
-        $prev = Get-Content $StateFile -Raw | ConvertFrom-Json
+        $prev = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($prev.mode -and $prev.mode -ne $Mode) {
             return $null
         }
@@ -230,7 +230,11 @@ $BinDir = Join-Path $RunsDir "bin"
 New-Item -ItemType Directory -Force -Path $RunsDir, $TmpDir, $BinDir | Out-Null
 
 if ([string]::IsNullOrWhiteSpace($Tag)) {
-    $relJson = gh release view --repo $Repo --json tagName | ConvertFrom-Json
+    $relOut = & gh release view --repo $Repo --json tagName 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw ("gh release view failed for {0}: {1}" -f $Repo, (($relOut | Out-String).Trim()))
+    }
+    $relJson = ($relOut | Out-String) | ConvertFrom-Json
     $targetTag = [string]$relJson.tagName
 } else {
     $targetTag = $Tag.Trim()
@@ -305,22 +309,40 @@ if ($usePortable) {
             Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlAsset.FullName -AssetName $dlAsset.Name -AllowMissingChecksums:$AllowMissingChecksums
 
             if ($IsMacOS -and $assetFileName.EndsWith(".zip")) {
-                $existingAppBundle = Join-Path $targetBinDir "BCM Terminal.app"
-                if (Test-Path -LiteralPath $existingAppBundle) {
-                    Remove-Item -LiteralPath $existingAppBundle -Recurse -Force
-                }
+                $stageDir = Join-Path $dlDir "extract"
+                New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
                 if (Get-Command ditto -ErrorAction SilentlyContinue) {
-                    & ditto -x -k $dlAsset.FullName $targetBinDir | Out-Null
+                    & ditto -x -k $dlAsset.FullName $stageDir | Out-Null
                 } else {
-                    & unzip -oq $dlAsset.FullName -d $targetBinDir | Out-Null
+                    & unzip -oq $dlAsset.FullName -d $stageDir | Out-Null
                 }
                 if ($LASTEXITCODE -ne 0) {
-                    throw "Failed to extract $assetFileName into $targetBinDir"
+                    throw "Failed to extract $assetFileName into staging directory $stageDir"
                 }
-                if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
-                    throw "Extracted macOS app binary missing at $targetExe"
+                $stagedAppBundle = Join-Path $stageDir "BCM Terminal.app"
+                $stagedExe = [System.IO.Path]::Combine($stagedAppBundle, "Contents", "MacOS", "binance-copy-monitor")
+                if (-not (Test-Path -LiteralPath $stagedExe -PathType Leaf)) {
+                    throw "Extracted macOS app binary missing at $stagedExe"
                 }
-                & chmod +x $targetExe | Out-Null
+                & chmod +x $stagedExe | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to mark extracted macOS app binary executable: $stagedExe"
+                }
+                $existingAppBundle = Join-Path $targetBinDir "BCM Terminal.app"
+                $backupAppBundle = Join-Path $dlDir "backup.app"
+                $movedOld = $false
+                try {
+                    if (Test-Path -LiteralPath $existingAppBundle) {
+                        Move-Item -LiteralPath $existingAppBundle -Destination $backupAppBundle -Force
+                        $movedOld = $true
+                    }
+                    Move-Item -LiteralPath $stagedAppBundle -Destination $existingAppBundle -Force
+                } catch {
+                    if ($movedOld -and (Test-Path -LiteralPath $backupAppBundle) -and -not (Test-Path -LiteralPath $existingAppBundle)) {
+                        Move-Item -LiteralPath $backupAppBundle -Destination $existingAppBundle -Force -ErrorAction SilentlyContinue
+                    }
+                    throw
+                }
             } else {
                 Move-Item -LiteralPath $dlAsset.FullName -Destination $targetExe -Force
                 if (-not $isWinHost) {
@@ -335,16 +357,29 @@ if ($usePortable) {
 
         $preserveTags = [System.Collections.Generic.List[string]]::new()
         $preserveTags.Add($targetTag)
-        $runningProc = Get-SandboxProcess -RepoRoot $RepoRoot
-        if ($runningProc) {
-            $runningInst = Get-SandboxInstance -RepoRoot $RepoRoot
-            if ($runningInst -and $runningInst.exe_path) {
-                $instDir = Split-Path -Parent ([string]$runningInst.exe_path)
-                if ($IsMacOS -and $instDir -match '\.app[\\/]Contents[\\/]MacOS$') {
-                    $instDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $instDir))
+        $allInstances = if (Get-Command Get-AllSandboxInstances -ErrorAction SilentlyContinue) {
+            Get-AllSandboxInstances -RepoRoot $RepoRoot
+        } else {
+            $single = Get-SandboxInstance -RepoRoot $RepoRoot
+            if ($single) { @($single) } else { @() }
+        }
+        foreach ($runningInst in $allInstances) {
+            if ($runningInst -and $runningInst.pid -and $runningInst.exe_path) {
+                $isRecAlive = $false
+                try {
+                    $aliveRec = Get-Process -Id ([int]$runningInst.pid) -ErrorAction SilentlyContinue
+                    $isRecAlive = [bool]($aliveRec -and -not $aliveRec.HasExited)
+                } catch {
+                    $isRecAlive = $false
                 }
-                $runningTagDir = Split-Path -Leaf $instDir
-                if ($runningTagDir) { $preserveTags.Add($runningTagDir) }
+                if ($isRecAlive) {
+                    $instDir = Split-Path -Parent ([string]$runningInst.exe_path)
+                    if ($IsMacOS -and $instDir -match '\.app[\\/]Contents[\\/]MacOS$') {
+                        $instDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $instDir))
+                    }
+                    $runningTagDir = Split-Path -Leaf $instDir
+                    if ($runningTagDir) { $preserveTags.Add($runningTagDir) }
+                }
             }
         }
         if (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue) {
@@ -393,7 +428,7 @@ $StateFile = Join-Path $RunsDir "installed.json"
 $tauriConfPath = [System.IO.Path]::Combine($RepoRoot, "src-tauri", "crates", "bcm-app", "tauri.conf.json")
 $productName = "BCM Terminal"
 if (Test-Path $tauriConfPath) {
-    $tauriConf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+    $tauriConf = Get-Content $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($tauriConf.productName) {
         $productName = [string]$tauriConf.productName
     }

@@ -20,18 +20,32 @@ if (Test-Path -LiteralPath $concurrencyLib) {
 
 function Get-NonSandboxAppProcesses {
     param([int[]]$ExcludeIds = @())
+    $sandboxRepoRoot = if (Get-Command Get-CanonicalRepoFamilyRoot -ErrorAction SilentlyContinue) {
+        $canon = Get-CanonicalRepoFamilyRoot -PathHint $RepoRoot
+        if ($canon) { $canon } else { $RepoRoot }
+    } else {
+        $RepoRoot
+    }
+    $sandboxIds = New-Object 'System.Collections.Generic.HashSet[int]'
+    if (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue) {
+        foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $sandboxRepoRoot)) {
+            [void]$sandboxIds.Add([int]$sp.ProcessId)
+        }
+    }
     if ($isWinHost) {
         return @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
             Where-Object {
                 ($ExcludeIds -notcontains [int]$_.ProcessId) -and
-                (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot))
+                (-not $sandboxIds.Contains([int]$_.ProcessId)) -and
+                (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $sandboxRepoRoot))
             })
     }
     $procs = if (Get-Command Get-UnixProcessTable -ErrorAction SilentlyContinue) { Get-UnixProcessTable } else { @() }
     return @($procs | Where-Object {
         ($ExcludeIds -notcontains [int]$_.ProcessId) -and
+        (-not $sandboxIds.Contains([int]$_.ProcessId)) -and
         ($_.ExecutablePath -match '(?:^|[\\/])binance-copy-monitor$') -and
-        (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot))
+        (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $sandboxRepoRoot))
     })
 }
 
@@ -134,10 +148,20 @@ try {
     if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
         $start1["RedirectStandardInput"] = "/dev/null"
     }
-    $proc = Start-Process @start1
+    $prevSmokeExitOnClose = $env:BCM_SMOKE_EXIT_ON_CLOSE
+    $env:BCM_SMOKE_EXIT_ON_CLOSE = "1"
+    try {
+        $proc = Start-Process @start1
+    } finally {
+        if ($null -eq $prevSmokeExitOnClose) {
+            Remove-Item Env:\BCM_SMOKE_EXIT_ON_CLOSE -ErrorAction SilentlyContinue
+        } else {
+            $env:BCM_SMOKE_EXIT_ON_CLOSE = $prevSmokeExitOnClose
+        }
+    }
     Start-Sleep -Seconds $Seconds
     $proc.Refresh()
-    $stderrText = if (Test-Path $errLog) { Get-Content -Raw -Path $errLog } else { "" }
+    $stderrText = if (Test-Path $errLog) { Get-Content -Raw -Encoding UTF8 -Path $errLog } else { "" }
     $hasPanic = [bool]($stderrText -match "panicked at|there is no reactor running|fatal runtime error")
 
     if ($proc.HasExited) {
@@ -167,7 +191,7 @@ try {
             $proc2.Refresh()
         }
         $proc.Refresh()
-        $stderr2Text = if (Test-Path $err2Log) { Get-Content -Raw -Path $err2Log } else { "" }
+        $stderr2Text = if (Test-Path $err2Log) { Get-Content -Raw -Encoding UTF8 -Path $err2Log } else { "" }
         $hasPanic2 = [bool]($stderr2Text -match "panicked at|there is no reactor running|fatal runtime error")
 
         if (-not $proc2.HasExited) {
@@ -191,7 +215,20 @@ try {
         Stop-Process -Id $proc2.Id -Force -ErrorAction SilentlyContinue
     }
     if ($proc -and -not $proc.HasExited) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        try {
+            if ($isWinHost) {
+                $null = $proc.CloseMainWindow()
+            } else {
+                & kill -TERM ([int]$proc.Id) 2>$null | Out-Null
+            }
+            $null = $proc.WaitForExit(2500)
+        } catch {
+            # Ignore graceful signal errors before forceful fallback
+        }
+        $proc.Refresh()
+        if (-not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
     }
     if ($isWinHost) {
         Start-Sleep -Milliseconds 500

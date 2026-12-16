@@ -132,7 +132,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
 
         expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
         const runsDir = path.join(repoDir, 'dogfood-runs');
-        const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+        const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name));
         expect(runFolders).toHaveLength(1);
         const report = JSON.parse(
           fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
@@ -174,7 +174,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
 
       expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(1);
       const runsDir = path.join(repoDir, 'dogfood-runs');
-      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name));
       expect(runFolders).toHaveLength(1);
       const report = JSON.parse(
         fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
@@ -221,7 +221,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
         },
       );
       const runsDir = path.join(repoDir, 'dogfood-runs');
-      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name));
       expect(runFolders).toHaveLength(1);
       const report = JSON.parse(
         fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
@@ -259,7 +259,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
       expect(res.status).not.toBe(0);
       const runsDir = path.join(repoDir, 'dogfood-runs');
       const runFolders = fs.existsSync(runsDir)
-        ? fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name))
+        ? fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name))
         : [];
       expect(runFolders).toEqual([]);
     } finally {
@@ -298,7 +298,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
         },
       );
       const runsDir = path.join(repoDir, 'dogfood-runs');
-      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name));
       expect(runFolders).toHaveLength(1);
       const report = JSON.parse(
         fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
@@ -350,7 +350,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
         );
 
         const runsDir = path.join(repoDir, 'dogfood-runs');
-        const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+        const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name));
         expect(runFolders, `${res.stdout}\n${res.stderr}`).toHaveLength(1);
         const report = JSON.parse(
           fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
@@ -404,7 +404,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
       );
 
       const runsDir = path.join(repoDir, 'dogfood-runs');
-      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name));
       expect(runFolders, `${res.stdout}\n${res.stderr}`).toHaveLength(1);
       const report = JSON.parse(
         fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
@@ -412,6 +412,106 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
       expect(report.version, `${res.stdout}\n${res.stderr}`).toBe('unknown');
     } finally {
       cdpServer.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('fails when check-cdp.mjs --require-sandbox exits 1 instead of running scenarios (#621)', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-cdp-fail-'));
+    const cdpServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[{"id":"page-1","type":"page","url":"http://localhost/"}]');
+    });
+    await new Promise((resolve) => cdpServer.listen(0, '127.0.0.1', resolve));
+    const port = cdpServer.address().port;
+    try {
+      const { repoDir, dogfoodDir, dummyExe } = createMockRunRepo(tmpBase);
+      const scenariosMarker = path.join(tmpBase, 'scenarios-ran.txt');
+      fs.writeFileSync(
+        path.join(dogfoodDir, 'lib', 'check-cdp.mjs'),
+        'console.error("ROOT_EMPTY_CHECK_FAILED"); process.exit(1);\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(dogfoodDir, 'run-scenarios.mjs'),
+        `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(scenariosMarker)}, '1'); process.exit(0);\n`,
+        'utf8',
+      );
+
+      const res = await runPwshAsync(
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodDir, 'run.ps1'),
+          '-SkipInstall',
+          '-SkipFileIssues',
+          '-Exe',
+          dummyExe,
+          '-Port',
+          String(port),
+        ],
+        {
+          env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_CDP_FAIL_${process.pid}` },
+        },
+      );
+
+      expect(res.status).toBe(1);
+      expect(fs.existsSync(scenariosMarker)).toBe(false);
+      const runsDir = path.join(repoDir, 'dogfood-runs');
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$/.test(name));
+      expect(runFolders).toHaveLength(1);
+      const report = JSON.parse(fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'));
+      expect(report.status).toBe('failed');
+      expect(report.launchFailure).toContain('ROOT_EMPTY_CHECK_FAILED');
+    } finally {
+      cdpServer.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('does not kill concurrent sandbox on -StopAfterRun when launch-smoke exits 2 BLOCKED (#621)', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-blocked-nokill-'));
+    let victim = null;
+    try {
+      const { repoDir, dogfoodDir, dummyExe } = createMockRunRepo(tmpBase);
+      victim = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+      const instPath = path.join(repoDir, 'dogfood-runs', 'sandbox-instance-19555.json');
+      fs.mkdirSync(path.dirname(instPath), { recursive: true });
+      fs.writeFileSync(
+        instPath,
+        JSON.stringify({ pid: victim.pid, port: 19555, exe_path: dummyExe, started_at: new Date().toISOString() }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(dogfoodDir, 'launch-smoke.ps1'),
+        'param([string]$Exe,[int]$Seconds=30,[int]$Port=9333,[switch]$ForceRestart,[switch]$Sandbox)\nWrite-Host "BLOCKED: concurrent"\nexit 2\n',
+        'utf8',
+      );
+
+      const res = await runPwshAsync(
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodDir, 'run.ps1'),
+          '-SkipInstall',
+          '-SkipFileIssues',
+          '-StopAfterRun',
+          '-Exe',
+          dummyExe,
+          '-Port',
+          '19555',
+        ],
+        {
+          env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_BLOCKED_NOKILL_${process.pid}` },
+        },
+      );
+
+      expect(res.status).toBe(2);
+      expect(() => process.kill(victim.pid, 0)).not.toThrow();
+    } finally {
+      if (victim) {
+        try { victim.kill('SIGKILL'); } catch {}
+      }
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   });

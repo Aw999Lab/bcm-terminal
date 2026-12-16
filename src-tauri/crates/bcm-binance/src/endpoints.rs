@@ -749,12 +749,59 @@ pub(crate) fn parse_macos_scutil_proxy_output(raw: &str) -> Option<MacosScutilPr
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+fn run_command_with_timeout_err(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, std::io::ErrorKind> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| e.kind())?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(256 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return Ok(status.success().then_some(bytes));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn read_macos_scutil_proxy() -> Option<MacosScutilProxy> {
     use std::sync::{Mutex, OnceLock};
 
     type MacosProxyCache = Mutex<Option<(Instant, Option<MacosScutilProxy>)>>;
     const CACHE_TTL: Duration = Duration::from_millis(1_500);
+    const SCUTIL_TIMEOUT: Duration = Duration::from_secs(2);
     static CACHE: OnceLock<MacosProxyCache> = OnceLock::new();
 
     let lock = CACHE.get_or_init(|| Mutex::new(None));
@@ -767,23 +814,22 @@ pub(crate) fn read_macos_scutil_proxy() -> Option<MacosScutilProxy> {
         }
     }
 
-    let output = match std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-    {
-        Ok(out) => Some(out),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::process::Command::new("scutil")
-                .arg("--proxy")
-                .output()
+    let mut primary = std::process::Command::new("/usr/sbin/scutil");
+    primary.arg("--proxy");
+    let stdout_bytes = match run_command_with_timeout_err(primary, SCUTIL_TIMEOUT) {
+        Ok(out) => out,
+        Err(std::io::ErrorKind::NotFound) => {
+            let mut fallback = std::process::Command::new("scutil");
+            fallback.arg("--proxy");
+            run_command_with_timeout_err(fallback, SCUTIL_TIMEOUT)
                 .ok()
+                .flatten()
         }
         Err(_) => None,
     };
 
-    let parsed = output
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
+    let parsed = stdout_bytes
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| parse_macos_scutil_proxy_output(&text));
 
     let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -893,14 +939,13 @@ pub(crate) fn parse_linux_gsettings_proxy_values(
 
 #[cfg(target_os = "linux")]
 fn run_gsettings_get(schema: &str, key: &str) -> Option<String> {
-    let out = std::process::Command::new("gsettings")
-        .args(["get", schema, key])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8(out.stdout).ok())
-        .flatten()
+    const GSETTINGS_TIMEOUT: Duration = Duration::from_millis(800);
+    let mut cmd = std::process::Command::new("gsettings");
+    cmd.args(["get", schema, key]);
+    let bytes = run_command_with_timeout_err(cmd, GSETTINGS_TIMEOUT)
+        .ok()
+        .flatten()?;
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -1457,6 +1502,46 @@ pub fn configure_system_proxy_on_reqwest_builder(
     Ok(builder)
 }
 
+/// Builds a deterministic `rustls::ClientConfig` backed by `webpki_roots` + OS native CA
+/// certificates (with `h2` + `http/1.1` ALPN), bypassing `rustls-platform-verifier` so Android
+/// targets never panic on uninitialized JNI verifier state.
+pub fn shared_http_tls_config() -> rustls::ClientConfig {
+    static ROOT_STORE: std::sync::OnceLock<Arc<rustls::RootCertStore>> = std::sync::OnceLock::new();
+    let root_store = ROOT_STORE
+        .get_or_init(|| {
+            let mut store = rustls::RootCertStore::empty();
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let native = rustls_native_certs::load_native_certs();
+            let _ = store.add_parsable_certificates(native.certs);
+            Arc::new(store)
+        })
+        .clone();
+    build_http_tls_config_with_root_store(root_store)
+}
+
+fn build_http_tls_config_with_root_store(
+    root_store: Arc<rustls::RootCertStore>,
+) -> rustls::ClientConfig {
+    ensure_rustls_provider();
+    // `ring` compiles purely with MSVC/NDK without requiring external CMake/NASM on Windows/Android.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports safe default TLS protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    tls
+}
+
+/// Returns a `reqwest::ClientBuilder` preconfigured with [`shared_http_tls_config`].
+pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().tls_backend_preconfigured(shared_http_tls_config())
+}
+
 /// Applies explicit OS/env system proxy routes + bypass list to a `reqwest::ClientBuilder`,
 /// returning a fail-closed builder routed to an unreachable loopback proxy if configuration fails.
 pub fn configure_system_proxy_on_reqwest_builder_or_fail_closed(
@@ -1468,7 +1553,7 @@ pub fn configure_system_proxy_on_reqwest_builder_or_fail_closed(
     match configure_system_proxy_on_reqwest_builder(builder, resolved) {
         Ok(configured) => configured,
         Err(_) => {
-            let mut fail_closed = reqwest::Client::builder()
+            let mut fail_closed = new_reqwest_client_builder()
                 .connect_timeout(connect_timeout)
                 .read_timeout(read_timeout);
             if let Ok(dead_proxy) = reqwest::Proxy::all("http://127.0.0.1:0") {
@@ -1818,7 +1903,7 @@ impl ProxyHttpClients {
          -> Result<reqwest::Client, BinanceNetError> {
             ensure_rustls_provider();
             let connect_timeout = timeout.min(Duration::from_secs(2));
-            let mut builder = reqwest::Client::builder()
+            let mut builder = new_reqwest_client_builder()
                 .redirect(redirect_mode.into_policy())
                 .timeout(timeout)
                 .connect_timeout(connect_timeout)
@@ -2336,7 +2421,7 @@ fn build_client_with_options(
 ) -> Result<reqwest::Client, BinanceNetError> {
     ensure_rustls_provider();
     let connect_timeout = timeout.min(Duration::from_secs(3));
-    let mut builder = reqwest::Client::builder()
+    let mut builder = new_reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .connect_timeout(connect_timeout)
@@ -5922,5 +6007,51 @@ mod response_limit_tests {
             "expected streaming limit error, got: {err_chunked}"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn test_shared_http_tls_config_and_preconfigured_reqwest_builder() {
+        let tls = shared_http_tls_config();
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "shared_http_tls_config must preserve h2 + http/1.1 ALPN"
+        );
+        let client = new_reqwest_client_builder()
+            .no_proxy()
+            .build()
+            .expect("preconfigured rustls client must build cleanly");
+        drop(client);
+
+        let clients = ProxyHttpClients::build_for(
+            &ProxyMode::DirectFirstAuto,
+            Duration::from_secs(3),
+            None,
+        )
+        .expect("ProxyHttpClients::build_for must succeed with preconfigured rustls");
+        drop(clients);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_command_with_timeout_kills_hanging_child_and_returns_none() {
+        let mut fast = std::process::Command::new("sh");
+        fast.args(["-c", "printf 'ok-stdout'"]);
+        let out = run_command_with_timeout_err(fast, Duration::from_secs(2))
+            .expect("sh must spawn")
+            .expect("fast command must succeed");
+        assert_eq!(out, b"ok-stdout");
+
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 10"]);
+        let started = Instant::now();
+        let timed_out = run_command_with_timeout_err(slow, Duration::from_millis(120))
+            .expect("sh must spawn");
+        let elapsed = started.elapsed();
+        assert!(timed_out.is_none(), "hanging subprocess must time out and return None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timed out subprocess must not block for 10s (elapsed={elapsed:?})"
+        );
     }
 }

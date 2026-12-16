@@ -158,6 +158,45 @@ impl Default for MasterKeyStatus {
 pub const DEGRADED_KEYFILE_BACKEND_NAME: &str =
     "本地密钥文件降级态 (0600 ChaCha20-Poly1305)";
 
+const STALE_KEY_TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) fn cleanup_stale_key_tmp_files(key_path: &std::path::Path, max_age: std::time::Duration) {
+    let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Some(base_name) = key_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base_name}.tmp.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 impl LocalKeyAeadCipher {
     pub fn from_key_bytes(key_bytes: &[u8; 32]) -> Result<Self, StorageError> {
         let unbound = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key_bytes)
@@ -193,6 +232,8 @@ impl LocalKeyAeadCipher {
     ) -> Result<LocalKeyAeadInit, StorageError> {
         use ring::rand::SecureRandom;
         use std::io::Write;
+
+        cleanup_stale_key_tmp_files(key_path, STALE_KEY_TMP_MAX_AGE);
 
         let mut quarantined_corrupt_key = false;
         match std::fs::symlink_metadata(key_path) {
@@ -307,29 +348,28 @@ impl LocalKeyAeadCipher {
             }
 
             // Filesystem does not support hard_link (or fallback forced): guard rename via
-            // exclusive `.lock` creation so concurrent initializers never overwrite an active key.
+            // OS advisory file lock on `.lock` (never unlinking the lock file) so concurrent
+            // initializers serialize cleanly without stale-delete TOCTOU races.
             let lock_path = crate::sqlite_sidecar_path(key_path, ".lock");
+            let mut lock_opts = std::fs::OpenOptions::new();
+            lock_opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                lock_opts.mode(0o600);
+            }
+            let lock_file = lock_opts
+                .open(&lock_path)
+                .map_err(|_| StorageError::SecretEncryptFailed)?;
             let mut lock_acquired = false;
-            for attempt in 0..20_u32 {
-                let mut lock_opts = std::fs::OpenOptions::new();
-                lock_opts.write(true).create_new(true);
-                match lock_opts.open(&lock_path) {
-                    Ok(_) => {
+            for attempt in 0..40_u32 {
+                match lock_file.try_lock() {
+                    Ok(()) => {
                         lock_acquired = true;
                         break;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let is_stale = std::fs::metadata(&lock_path)
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.elapsed().ok())
-                            .map(|age| age > std::time::Duration::from_secs(30))
-                            .unwrap_or(false);
-                        if is_stale {
-                            let _ = std::fs::remove_file(&lock_path);
-                            continue;
-                        }
-                        if attempt < 19 {
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        if attempt < 39 {
                             std::thread::sleep(std::time::Duration::from_millis(25));
                         }
                     }
@@ -351,7 +391,7 @@ impl LocalKeyAeadCipher {
                 }
                 Err(_) => Err(StorageError::SecretEncryptFailed),
             };
-            let _ = std::fs::remove_file(&lock_path);
+            drop(lock_file);
             res
         })();
         if let Err(err) = write_result {
@@ -539,6 +579,7 @@ fn secure_overwrite_and_remove(path: &std::path::Path) {
 #[cfg(target_os = "android")]
 fn write_atomic_sealed_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), StorageError> {
     use std::io::Write;
+    cleanup_stale_key_tmp_files(path, STALE_KEY_TMP_MAX_AGE);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -940,6 +981,8 @@ pub(crate) fn platform_cipher_for_db_with_keyring(
 ) -> Result<(std::sync::Arc<dyn SecretCipher>, MasterKeyStatus), StorageError> {
     let key_path = db_path.with_extension("master.key");
     let sealed_path = db_path.with_extension("master.key.sealed");
+    cleanup_stale_key_tmp_files(&key_path, STALE_KEY_TMP_MAX_AGE);
+    cleanup_stale_key_tmp_files(&sealed_path, STALE_KEY_TMP_MAX_AGE);
     let Some(backend) = keyring else {
         let init = LocalKeyAeadCipher::from_or_create_key_file_with_status(&key_path)?;
         return Ok((

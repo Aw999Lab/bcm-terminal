@@ -43,7 +43,7 @@ function Clear-DogfoodStaleArtifacts {
     }
 
     Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
+        Where-Object { $_.Name -match '^\d{8}-\d{6}(?:-p\d+-[0-9a-f]+)?$' } |
         ForEach-Object {
             try {
                 $norm = [System.IO.Path]::GetFullPath($_.FullName).TrimEnd('\', '/')

@@ -62,6 +62,55 @@ pub(crate) fn shutdown_and_checkpoint_storage_bounded(
     }
 }
 
+async fn run_wal_maintenance_once(st: &AppCoreState) {
+    let storage = st.active_storage();
+    match tokio::task::spawn_blocking(move || {
+        if let Err(err) = storage.reclaim_freelist_if_needed(64, 512) {
+            eprintln!("[bcm-app] periodic freelist reclaim failed: {err}");
+        }
+        storage.wal_checkpoint_truncate()
+    })
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            eprintln!("[bcm-app] periodic WAL checkpoint failed: {err}");
+        }
+        Err(join_err) => {
+            eprintln!("[bcm-app] periodic WAL checkpoint task panicked: {join_err}");
+        }
+    }
+}
+
+pub(crate) async fn run_wal_maintenance_loop(
+    st: Arc<AppCoreState>,
+    initial_delay: Duration,
+    period: Duration,
+) {
+    if !initial_delay.is_zero() {
+        tokio::select! {
+            _ = st.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(initial_delay) => {}
+        }
+    }
+    if st.shutdown.is_cancelled() {
+        return;
+    }
+    run_wal_maintenance_once(&st).await;
+
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = st.shutdown.cancelled() => break,
+            _ = ticker.tick() => {
+                run_wal_maintenance_once(&st).await;
+            }
+        }
+    }
+}
+
 pub(crate) fn worker_restart_backoff(panic_count: u32) -> Duration {
     let shift = panic_count.saturating_sub(1).min(4);
     let secs = (1u64 << shift).min(30);
@@ -156,12 +205,21 @@ pub fn should_hide_window_on_close(
     sandbox_mode: bool,
     tray_available: bool,
 ) -> bool {
+    should_hide_window_on_close_with_exit_env(label, sandbox_mode, tray_available, false)
+}
+
+pub fn should_hide_window_on_close_with_exit_env(
+    label: &str,
+    sandbox_mode: bool,
+    tray_available: bool,
+    exit_on_close_override: bool,
+) -> bool {
     if sandbox_mode {
         return false;
     }
     match label {
         "alert-overlay" => true,
-        "main" => tray_available,
+        "main" => tray_available && !exit_on_close_override,
         _ => false,
     }
 }
@@ -171,7 +229,22 @@ pub fn should_exit_app_on_window_close(
     sandbox_mode: bool,
     tray_available: bool,
 ) -> bool {
-    label == "main" && !should_hide_window_on_close(label, sandbox_mode, tray_available)
+    should_exit_app_on_window_close_with_exit_env(label, sandbox_mode, tray_available, false)
+}
+
+pub fn should_exit_app_on_window_close_with_exit_env(
+    label: &str,
+    sandbox_mode: bool,
+    tray_available: bool,
+    exit_on_close_override: bool,
+) -> bool {
+    label == "main"
+        && !should_hide_window_on_close_with_exit_env(
+            label,
+            sandbox_mode,
+            tray_available,
+            exit_on_close_override,
+        )
 }
 
 pub fn format_webview_startup_error_zh(err: &str) -> String {
@@ -184,6 +257,17 @@ pub fn format_webview_startup_error_zh(err: &str) -> String {
         || lower.contains("bcm-instance.lock")
     {
         format!("实例启动失败：{safe_err}")
+    } else if lower.contains("0x800700aa")
+        || lower.contains("ebwebview")
+        || lower.contains("user data")
+    {
+        format!(
+            "客户端界面启动失败：WebView2 数据目录（%LOCALAPPDATA%\\com.bcm.terminal\\EBWebView）正被其他进程占用或锁定。\n\n请先关闭残留的 binance-copy-monitor / msedgewebview2 进程后重试。\n\n技术详情：{safe_err}"
+        )
+    } else if lower.contains("webview2") || lower.contains("0x80070002") {
+        format!(
+            "客户端界面启动失败：未检测到可用的 Microsoft Edge WebView2 运行时。\n\n请安装或修复 Microsoft Edge WebView2 Runtime 后重新打开客户端。\n\n技术详情：{safe_err}"
+        )
     } else if lower.contains("setup hook")
         || lower.contains("sqlite")
         || err.contains("数据目录")
@@ -193,19 +277,11 @@ pub fn format_webview_startup_error_zh(err: &str) -> String {
         format!(
             "客户端初始化失败：本地数据或运行状态准备异常，请检查数据目录权限或关闭残留进程后重试。\n\n技术详情：{safe_err}"
         )
-    } else if lower.contains("0x800700aa")
-        || lower.contains("ebwebview")
-        || lower.contains("user data")
-        || lower.contains("in use")
-    {
+    } else if lower.contains("in use") {
         format!(
             "客户端界面启动失败：WebView2 数据目录（%LOCALAPPDATA%\\com.bcm.terminal\\EBWebView）正被其他进程占用或锁定。\n\n请先关闭残留的 binance-copy-monitor / msedgewebview2 进程后重试。\n\n技术详情：{safe_err}"
         )
-    } else if lower.contains("webview2")
-        || lower.contains("edge")
-        || lower.contains("runtime")
-        || lower.contains("0x80070002")
-    {
+    } else if lower.contains("edge") || lower.contains("runtime") {
         format!(
             "客户端界面启动失败：未检测到可用的 Microsoft Edge WebView2 运行时。\n\n请安装或修复 Microsoft Edge WebView2 Runtime 后重新打开客户端。\n\n技术详情：{safe_err}"
         )
@@ -220,18 +296,52 @@ pub fn format_webview_startup_error_zh(err: &str) -> String {
 pub(crate) struct SandboxPreflight {
     pub data_dir: PathBuf,
     pub lock_file: std::fs::File,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(desktop), allow(dead_code))]
     pub webview_data_dir: Option<PathBuf>,
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn sandbox_webview_profile_identifier(profile: &str) -> [u8; 16] {
+    fn mix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in b"bcm-wkwebview-profile:".iter().chain(profile.as_bytes()) {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = mix64(h2 ^ u64::from(b));
+    }
+    h1 = mix64(h1);
+    h2 = mix64(h2 ^ h1);
+    let mut uuid = [0u8; 16];
+    uuid[..8].copy_from_slice(&h1.to_be_bytes());
+    uuid[8..].copy_from_slice(&h2.to_be_bytes());
+    uuid[6] = (uuid[6] & 0x0f) | 0x40;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    uuid
 }
 
 pub(crate) fn resolve_sandbox_webview_data_dir(
     data_dir: &Path,
+    os: TargetOsKind,
     existing_webview2_env: Option<&str>,
 ) -> Option<PathBuf> {
-    if existing_webview2_env.is_some_and(|v| !v.trim().is_empty()) {
-        return None;
+    match os {
+        TargetOsKind::Windows => {
+            if existing_webview2_env.is_some_and(|v| !v.trim().is_empty()) {
+                return None;
+            }
+            Some(data_dir.join("ebwebview"))
+        }
+        // Linux WebKitGTK honors `WebviewWindowBuilder::data_directory`, whereas macOS WKWebView
+        // ignores `data_directory` and isolates storage via `profile_identifier` (`WKWebsiteDataStore`).
+        TargetOsKind::Unix => Some(data_dir.join("webview")),
+        TargetOsKind::MacOs => None,
     }
-    Some(data_dir.join("ebwebview"))
 }
 
 pub(crate) fn prepare_sandbox_preflight_with<FEnv, FWrite>(
@@ -264,10 +374,15 @@ where
     let lock_file = try_acquire_profile_lock(&data_dir)?;
     let existing_wv_env = env_get("WEBVIEW2_USER_DATA_FOLDER");
     let webview_data_dir =
-        resolve_sandbox_webview_data_dir(&data_dir, existing_wv_env.as_deref());
+        resolve_sandbox_webview_data_dir(&data_dir, os, existing_wv_env.as_deref());
     if let Some(ref wv_dir) = webview_data_dir {
+        let dir_label = if os == TargetOsKind::Windows {
+            "WebView2"
+        } else {
+            "WebView"
+        };
         std::fs::create_dir_all(wv_dir)
-            .map_err(|e| format!("创建沙盒 WebView2 目录失败: {e}"))?;
+            .map_err(|e| format!("创建沙盒 {dir_label} 目录失败: {e}"))?;
     }
     Ok(Some(SandboxPreflight {
         data_dir,
@@ -514,10 +629,43 @@ fn is_inside_temp_env(
     false
 }
 
+const STALE_DIR_PROBE_MAX_AGE: Duration = Duration::from_secs(60);
+
+fn cleanup_stale_dir_probe_files(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".bcm-dir-probe-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 pub fn ensure_persistent_dir_writable(dir: &Path) -> Result<(), String> {
     use std::io::Write;
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    cleanup_stale_dir_probe_files(dir, STALE_DIR_PROBE_MAX_AGE);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe_path = dir.join(format!(".bcm-dir-probe-{}-{seq}", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
@@ -721,13 +869,40 @@ where
     FEnv: Fn(&str) -> Option<String>,
     FWrite: Fn(&Path) -> Result<(), String>,
 {
-    let resolution = resolve_persistent_base_data_dir_with(
-        primary,
-        profile.as_deref(),
-        os,
-        env_get,
-        check_writable,
-    );
+    let smoke_override_dir = if profile.is_none() {
+        env_get("BCM_SMOKE_DATA_DIR")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    } else {
+        None
+    };
+
+    let resolution = if let Some(ref smoke_dir) = smoke_override_dir {
+        match check_writable(smoke_dir) {
+            Ok(()) => DataDirResolution {
+                base_dir: Some(smoke_dir.clone()),
+                kind: DataDirResolutionKind::Primary,
+                warning: None,
+            },
+            Err(_) => resolve_persistent_base_data_dir_with(
+                primary,
+                profile.as_deref(),
+                os,
+                env_get,
+                check_writable,
+            ),
+        }
+    } else {
+        resolve_persistent_base_data_dir_with(
+            primary,
+            profile.as_deref(),
+            os,
+            env_get,
+            check_writable,
+        )
+    };
 
     let state = match &resolution.base_dir {
         Some(base_data_dir) => {
@@ -987,7 +1162,7 @@ pub fn run() {
     #[cfg(desktop)]
     let is_sandbox = active_profile.is_some();
 
-    let preacquired_lock = if active_profile.is_some() {
+    let (preacquired_lock, preacquired_webview_dir) = if active_profile.is_some() {
         match prepare_sandbox_preflight_with(
             active_profile.as_deref(),
             TargetOsKind::current(),
@@ -999,19 +1174,22 @@ pub fn run() {
                 if let Some(ref wv_dir) = preflight.webview_data_dir {
                     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", wv_dir);
                 }
-                Arc::new(std::sync::Mutex::new(Some((
-                    preflight.data_dir,
-                    preflight.lock_file,
-                ))))
+                (
+                    Arc::new(std::sync::Mutex::new(Some((
+                        preflight.data_dir,
+                        preflight.lock_file,
+                    )))),
+                    preflight.webview_data_dir,
+                )
             }
-            Ok(None) => Arc::new(std::sync::Mutex::new(None)),
+            Ok(None) => (Arc::new(std::sync::Mutex::new(None)), None),
             Err(err) => {
                 handle_webview_build_failure(&err, true);
                 std::process::exit(1);
             }
         }
     } else {
-        Arc::new(std::sync::Mutex::new(None))
+        (Arc::new(std::sync::Mutex::new(None)), None)
     };
 
     #[cfg(desktop)]
@@ -1047,10 +1225,16 @@ pub fn run() {
 
     let setup_profile = active_profile.clone();
     let setup_lock = preacquired_lock.clone();
+    let smoke_exit_on_close = std::env::var("BCM_SMOKE_EXIT_ON_CLOSE")
+        .is_ok_and(|v| v.trim() == "1");
+    #[cfg(all(desktop, not(windows), not(target_os = "macos")))]
+    let setup_webview_dir = preacquired_webview_dir.clone();
+    #[cfg(any(not(desktop), windows, target_os = "macos"))]
+    let _ = preacquired_webview_dir;
     let app_build = builder
         .on_window_event(move |window, event| {
             #[cfg(not(desktop))]
-            let _ = (window, event);
+            let _ = (window, event, smoke_exit_on_close);
             #[cfg(desktop)]
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state_opt = window.app_handle().try_state::<Arc<AppCoreState>>();
@@ -1062,13 +1246,19 @@ pub fn run() {
                     .as_ref()
                     .map(|s| s.is_tray_available())
                     .unwrap_or(false);
-                if should_hide_window_on_close(window.label(), sandbox_mode, tray_available) {
-                    api.prevent_close();
-                    let _ = window.hide();
-                } else if should_exit_app_on_window_close(
+                if should_hide_window_on_close_with_exit_env(
                     window.label(),
                     sandbox_mode,
                     tray_available,
+                    smoke_exit_on_close,
+                ) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if should_exit_app_on_window_close_with_exit_env(
+                    window.label(),
+                    sandbox_mode,
+                    tray_available,
+                    smoke_exit_on_close,
                 ) {
                     if let Some(st) = &state_opt {
                         st.shutdown.cancel();
@@ -1119,14 +1309,41 @@ pub fn run() {
             let state = Arc::new(state);
             app.manage(state.clone());
 
-            #[cfg(desktop)]
-            if setup_profile.is_some() {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_title("BCM Terminal [试用分身]");
-                    let _ = win.set_skip_taskbar(true);
-                    let _ = win.set_always_on_bottom(true);
+            let deferred_windows: Vec<_> = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .filter(|w| !w.create)
+                .cloned()
+                .collect();
+            for window_config in deferred_windows {
+                #[cfg_attr(not(desktop), allow(unused_mut))]
+                let mut wb = tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
+                #[cfg(target_os = "macos")]
+                if window_config.label == "main" {
+                    if let Some(ref prof) = setup_profile {
+                        wb = wb.profile_identifier(sandbox_webview_profile_identifier(prof));
+                    }
                 }
-            } else {
+                #[cfg(all(desktop, not(windows), not(target_os = "macos")))]
+                if window_config.label == "main" {
+                    if let Some(ref wv_dir) = setup_webview_dir {
+                        wb = wb.data_directory(wv_dir.clone());
+                    }
+                }
+                #[cfg(desktop)]
+                if window_config.label == "main" && setup_profile.is_some() {
+                    wb = wb
+                        .title("BCM Terminal [试用分身]")
+                        .skip_taskbar(true)
+                        .always_on_bottom(true);
+                }
+                wb.build()?;
+            }
+
+            #[cfg(desktop)]
+            if setup_profile.is_none() {
                 let tray_ok = setup_desktop_tray(app, state.shutdown.clone());
                 state.set_tray_available(tray_ok);
                 if tray_ok {
@@ -1359,6 +1576,34 @@ pub fn run() {
             strategy_worker::spawn_strategy_worker(app.handle().clone(), state.clone());
             strategy_worker::spawn_meme_radar_worker(app.handle().clone(), state.clone());
 
+            #[cfg(all(desktop, unix))]
+            {
+                let app_for_sigterm = app.handle().clone();
+                let st_for_sigterm = state.clone();
+                spawn_supervised_worker(
+                    "sigterm-exit",
+                    Some(app.handle().clone()),
+                    state.clone(),
+                    move || {
+                        let app_handle = app_for_sigterm.clone();
+                        let st = st_for_sigterm.clone();
+                        async move {
+                            if let Ok(mut sigterm) = tokio::signal::unix::signal(
+                                tokio::signal::unix::SignalKind::terminate(),
+                            ) {
+                                tokio::select! {
+                                    _ = st.shutdown.cancelled() => {}
+                                    _ = sigterm.recv() => {
+                                        st.shutdown.cancel();
+                                        app_handle.exit(0);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+
             let state_maint = state.clone();
             spawn_supervised_worker(
                 "sqlite-wal-maintenance",
@@ -1367,35 +1612,12 @@ pub fn run() {
                 move || {
                     let st = state_maint.clone();
                     async move {
-                        let mut ticker = tokio::time::interval(Duration::from_secs(600));
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        ticker.tick().await;
-                        loop {
-                            tokio::select! {
-                                _ = st.shutdown.cancelled() => break,
-                                _ = ticker.tick() => {
-                                    let storage = st.active_storage();
-                                    match tokio::task::spawn_blocking(move || {
-                                        if let Err(err) = storage.reclaim_freelist_if_needed(64, 512) {
-                                            eprintln!("[bcm-app] periodic freelist reclaim failed: {err}");
-                                        }
-                                        storage.wal_checkpoint_truncate()
-                                    })
-                                    .await
-                                    {
-                                        Ok(Ok(_)) => {}
-                                        Ok(Err(err)) => {
-                                            eprintln!("[bcm-app] periodic WAL checkpoint failed: {err}");
-                                        }
-                                        Err(join_err) => {
-                                            eprintln!(
-                                                "[bcm-app] periodic WAL checkpoint task panicked: {join_err}"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        run_wal_maintenance_loop(
+                            st,
+                            Duration::from_secs(5),
+                            Duration::from_secs(600),
+                        )
+                        .await;
                     }
                 },
             );
@@ -2112,10 +2334,11 @@ mod tests {
         .expect("mismatch dir handoff must drop old lock cleanly");
         assert!(state2.is_sandbox());
 
-        // Explicit WEBVIEW2_USER_DATA_FOLDER override (e.g. launch-smoke.ps1) must be preserved
+        // Explicit WEBVIEW2_USER_DATA_FOLDER override (e.g. launch-smoke.ps1) must be preserved on Windows
         assert_eq!(
             super::resolve_sandbox_webview_data_dir(
                 &expected_data_dir,
+                super::TargetOsKind::Windows,
                 Some("C:\\custom\\webview2"),
             ),
             None
@@ -2367,5 +2590,157 @@ mod tests {
         let (_lock_path, _lock2) =
             super::try_acquire_instance_lock(&prod_dir, std::time::Duration::ZERO)
                 .expect("instance lock must be released once state drops");
+    }
+
+    #[test]
+    fn test_ensure_persistent_dir_writable_cleans_stale_dir_probes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stale_probe = dir.path().join(".bcm-dir-probe-99999-0");
+        let fresh_probe = dir.path().join(".bcm-dir-probe-88888-0");
+        std::fs::write(&stale_probe, b"ok").expect("write stale probe");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_probe)
+            .expect("open stale probe");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .expect("backdate stale probe");
+        drop(f);
+        std::fs::write(&fresh_probe, b"ok").expect("write fresh probe");
+
+        super::ensure_persistent_dir_writable(dir.path()).expect("writable");
+        assert!(
+            !stale_probe.exists(),
+            "stale .bcm-dir-probe-* left by killed process must be swept on startup"
+        );
+        assert!(
+            fresh_probe.exists(),
+            "fresh .bcm-dir-probe-* (<60s) must be preserved"
+        );
+    }
+
+    #[test]
+    fn test_non_windows_sandbox_isolates_webview_without_ebwebview() {
+        // 1. Linux (Unix) creates `webview/` without `ebwebview/`
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            let env_map = std::collections::HashMap::from([(
+                "HOME",
+                home.to_string_lossy().to_string(),
+            )]);
+            let preflight = super::prepare_sandbox_preflight_with(
+                Some("dogfood"),
+                super::TargetOsKind::Unix,
+                |k| env_map.get(k).cloned(),
+                super::ensure_persistent_dir_writable,
+            )
+            .expect("preflight ok")
+            .expect("sandbox preflight");
+            assert!(
+                !preflight.data_dir.join("ebwebview").exists(),
+                "Linux sandbox must NOT create empty ebwebview/ directory"
+            );
+            assert_eq!(
+                preflight.webview_data_dir.as_deref(),
+                Some(preflight.data_dir.join("webview").as_path())
+            );
+            assert!(preflight.data_dir.join("webview").is_dir());
+        }
+
+        // 2. macOS avoids creating unused ebwebview/ or webview/ dirs and isolates WKWebView via deterministic UUID
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            let env_map = std::collections::HashMap::from([(
+                "HOME",
+                home.to_string_lossy().to_string(),
+            )]);
+            let preflight = super::prepare_sandbox_preflight_with(
+                Some("dogfood"),
+                super::TargetOsKind::MacOs,
+                |k| env_map.get(k).cloned(),
+                super::ensure_persistent_dir_writable,
+            )
+            .expect("preflight ok")
+            .expect("sandbox preflight");
+            assert!(!preflight.data_dir.join("ebwebview").exists());
+            assert!(!preflight.data_dir.join("webview").exists());
+            assert_eq!(preflight.webview_data_dir, None);
+
+            let id_a = super::sandbox_webview_profile_identifier("dogfood");
+            let id_a_again = super::sandbox_webview_profile_identifier("dogfood");
+            let id_b = super::sandbox_webview_profile_identifier("dogfood-smoke-9334");
+            assert_eq!(id_a, id_a_again);
+            assert_ne!(id_a, id_b);
+            assert_eq!(id_a[6] >> 4, 4, "RFC 4122 version nibble must be 4");
+            assert_eq!(id_a[8] >> 6, 2, "RFC 4122 variant bits must be 10");
+        }
+
+        // 3. Deferred window setup hook errors wrapping WebView2 faults must preserve WebView2 error classification
+        let wrapped_lock = super::format_webview_startup_error_zh(
+            "error encountered during setup hook: HRESULT(0x800700AA) EBWebView in use",
+        );
+        assert!(wrapped_lock.contains("0x800700AA") || wrapped_lock.contains("占用"));
+        let wrapped_missing = super::format_webview_startup_error_zh(
+            "error encountered during setup hook: WebView2 runtime not found (0x80070002)",
+        );
+        assert!(wrapped_missing.contains("WebView2"));
+
+        // 4. Smoke exit-on-close override allows graceful Exit WAL checkpoint even with tray active
+        assert!(super::should_hide_window_on_close_with_exit_env("main", false, true, false));
+        assert!(!super::should_hide_window_on_close_with_exit_env("main", false, true, true));
+        assert!(super::should_exit_app_on_window_close_with_exit_env("main", false, true, true));
+    }
+
+    #[tokio::test]
+    async fn test_wal_maintenance_loop_checkpoints_short_session_and_smoke_data_dir_isolates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let smoke_root = dir.path().join("sys_temp").join("smoke_isolated");
+        let temp_env = dir.path().join("sys_temp").to_string_lossy().to_string();
+        let prod_dir = dir.path().join("prod_untouched");
+        let env_map = std::collections::HashMap::from([
+            ("TEMP", temp_env),
+            ("BCM_SMOKE_DATA_DIR", smoke_root.to_string_lossy().to_string()),
+        ]);
+
+        let (state, resolution) = super::initialize_app_core_state_for_startup(
+            Ok(prod_dir.clone()),
+            None,
+            super::TargetOsKind::Unix,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        )
+        .expect("smoke isolated startup must succeed even inside TEMP");
+        assert_eq!(resolution.base_dir.as_deref(), Some(smoke_root.as_path()));
+        assert!(!prod_dir.exists(), "prod_dir must remain untouched during smoke");
+
+        let state = std::sync::Arc::new(state);
+        state
+            .save_settings_sync(Default::default())
+            .expect("write WAL row");
+        let wal_path = smoke_root.join("bcm_v2.sqlite3-wal");
+        assert!(
+            wal_path.exists() && std::fs::metadata(&wal_path).expect("wal meta").len() > 0,
+            "expected non-empty WAL before maintenance checkpoint"
+        );
+
+        let st_bg = state.clone();
+        let task = tokio::spawn(async move {
+            super::run_wal_maintenance_loop(
+                st_bg,
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_secs(600),
+            )
+            .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        state.shutdown.cancel();
+        task.await.expect("maintenance task");
+
+        let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, 0,
+            "short-session WAL maintenance must truncate WAL after initial delay"
+        );
     }
 }

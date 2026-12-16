@@ -1102,7 +1102,9 @@ pub struct AppCoreState {
     pub db_reconnect_lock: tokio::sync::Mutex<()>,
     pub square_bookmark_lock: Mutex<()>,
     pub settings_cache: StdRwLock<AppSettings>,
+    pub settings_op_lock: Arc<Mutex<()>>,
     pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
+    pub anomaly_config_op_lock: Arc<Mutex<()>>,
     pub price_alert_rules_cache: StdRwLock<Arc<Vec<PriceAlertRule>>>,
     pub price_alert_rules_op_lock: Mutex<()>,
     pub pending_price_rule_updates: Mutex<HashMap<String, (bool, i64)>>,
@@ -1114,6 +1116,7 @@ pub struct AppCoreState {
     pub(crate) alert_priority_overflow_state: Arc<Mutex<AlertOverflowState>>,
     pub(crate) text_burst_flush_scheduled: Arc<AtomicBool>,
     pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
+    pub watched_traders_op_lock: Mutex<()>,
     pub watched_traders_notify: Arc<Notify>,
     pub watched_traders_epoch: AtomicU64,
     pub watched_square_creators_lock: Mutex<()>,
@@ -2138,7 +2141,9 @@ impl AppCoreState {
             db_reconnect_lock: tokio::sync::Mutex::new(()),
             square_bookmark_lock: Mutex::new(()),
             settings_cache: StdRwLock::new(settings),
+            settings_op_lock: Arc::new(Mutex::new(())),
             anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
+            anomaly_config_op_lock: Arc::new(Mutex::new(())),
             price_alert_rules_cache: StdRwLock::new(Arc::new(initial_price_rules)),
             price_alert_rules_op_lock: Mutex::new(()),
             pending_price_rule_updates: Mutex::new(HashMap::new()),
@@ -2150,6 +2155,7 @@ impl AppCoreState {
             alert_priority_overflow_state: Arc::new(Mutex::new(AlertOverflowState::new_priority())),
             text_burst_flush_scheduled: Arc::new(AtomicBool::new(false)),
             watched_traders_cache: StdRwLock::new(initial_watched_traders),
+            watched_traders_op_lock: Mutex::new(()),
             watched_traders_notify: Arc::new(Notify::new()),
             watched_traders_epoch: AtomicU64::new(0),
             watched_square_creators_lock: Mutex::new(()),
@@ -4320,16 +4326,20 @@ impl AppCoreState {
         self.ensure_db_writable()?;
         validate_settings_bounds(&settings)?;
         bcm_binance::validate_proxy_mode(&settings.proxy_mode).map_err(|e| e.to_string())?;
+        let _op_guard = self
+            .settings_op_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if self.settings_persistence_locked.load(Ordering::SeqCst) {
             return Err("启动读取基础配置时发生数据库异常，已锁定磁盘写回以保护原配置".into());
         }
+        self.active_storage()
+            .save_settings(&settings)
+            .map_err(|e| e.to_string())?;
         let mut cache = self
             .settings_cache
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        self.active_storage()
-            .save_settings(&settings)
-            .map_err(|e| e.to_string())?;
         *cache = settings;
         Ok(())
     }
@@ -4343,16 +4353,20 @@ impl AppCoreState {
 
     pub fn save_anomaly_config_sync(&self, config: &AnomalyRuleConfig) -> Result<(), String> {
         self.ensure_db_writable()?;
+        let _op_guard = self
+            .anomaly_config_op_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if self.anomaly_cfg_persistence_locked.load(Ordering::SeqCst) {
             return Err("启动读取异动规则时发生数据库异常，已锁定磁盘写回以保护原配置".into());
         }
+        self.active_storage()
+            .save_anomaly_config(config)
+            .map_err(|e| e.to_string())?;
         let mut cache = self
             .anomaly_config_cache
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        self.active_storage()
-            .save_anomaly_config(config)
-            .map_err(|e| e.to_string())?;
         *cache = *config;
         Ok(())
     }
@@ -4719,13 +4733,19 @@ impl AppCoreState {
         clean.nickname = nick.to_string();
         clean.avatar_url = clean_avatar;
         let next = {
-            let mut cache = self
-                .watched_traders_cache
-                .write()
+            let _op_guard = self
+                .watched_traders_op_lock
+                .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let is_existing = cache.iter().any(|w| w.portfolio_id == clean.portfolio_id);
-            if !is_existing && cache.len() >= MAX_WATCHED_TRADERS {
-                return Err(format!("最多可同时监控 {MAX_WATCHED_TRADERS} 位带单员"));
+            {
+                let cache = self
+                    .watched_traders_cache
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                let is_existing = cache.iter().any(|w| w.portfolio_id == clean.portfolio_id);
+                if !is_existing && cache.len() >= MAX_WATCHED_TRADERS {
+                    return Err(format!("最多可同时监控 {MAX_WATCHED_TRADERS} 位带单员"));
+                }
             }
             let storage = self.active_storage();
             storage
@@ -4736,6 +4756,10 @@ impl AppCoreState {
                     .list_watched_traders()
                     .map_err(|e| e.to_string())?,
             );
+            let mut cache = self
+                .watched_traders_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
             *cache = list.clone();
             list
         };
@@ -4826,13 +4850,17 @@ impl AppCoreState {
         let valid_pid = validate_non_empty_id(portfolio_id, "带单员 ID")?;
         self.ensure_db_writable()?;
         let next = {
-            let mut cache = self
-                .watched_traders_cache
-                .write()
+            let _op_guard = self
+                .watched_traders_op_lock
+                .lock()
                 .unwrap_or_else(|p| p.into_inner());
             self.active_storage()
                 .remove_watched_trader(&valid_pid)
                 .map_err(|e| e.to_string())?;
+            let mut cache = self
+                .watched_traders_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
             cache.retain(|w| w.portfolio_id != valid_pid);
             if let Ok(mut w) = self.latest_trader_snapshots.try_write() {
                 w.remove(&valid_pid);
@@ -4988,6 +5016,7 @@ impl AppCoreState {
         let storage = self.active_storage();
         let cooldowns = self.egress_cooldowns.clone();
         let settings_for_io = settings.clone();
+        let op_lock = self.settings_op_lock.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             let built = if proxy_changed {
                 let new_pool = Arc::new(Self::build_fapi_pool(
@@ -5005,6 +5034,7 @@ impl AppCoreState {
                     .map_err(|e| e.to_string())?;
                 None
             };
+            let _op_guard = op_lock.lock().unwrap_or_else(|p| p.into_inner());
             storage
                 .save_settings(&settings_for_io)
                 .map_err(|e| e.to_string())?;
@@ -6232,7 +6262,9 @@ impl AppCoreState {
         let defaults = AnomalyRuleConfig::default();
         let storage = self.active_storage();
         let for_io = defaults;
+        let op_lock = self.anomaly_config_op_lock.clone();
         tokio::task::spawn_blocking(move || {
+            let _op_guard = op_lock.lock().unwrap_or_else(|p| p.into_inner());
             storage
                 .save_anomaly_config(&for_io)
                 .map_err(|e| e.to_string())
@@ -16981,5 +17013,61 @@ mod tests {
             warns.iter().any(|w| w.contains("系统凭据库") && w.contains("降级")),
             "expected degraded keyring warning, got: {warns:?}"
         );
+    }
+
+    #[test]
+    fn test_sync_writes_do_not_hold_cache_rwlock_across_sqlite_io() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rwlock_contend.sqlite3");
+        let state = Arc::new(AppCoreState::open_at(&db_path).expect("open"));
+
+        // Hold an EXCLUSIVE SQLite lock so every sync write blocks inside SQLite busy_timeout
+        let lock_conn = rusqlite::Connection::open(&db_path).expect("lock conn");
+        lock_conn
+            .execute_batch("BEGIN EXCLUSIVE;")
+            .expect("acquire exclusive lock");
+
+        let st_settings = state.clone();
+        let h_settings = std::thread::spawn(move || {
+            let _ = st_settings.save_settings_sync(AppSettings::default());
+        });
+
+        let st_anom = state.clone();
+        let h_anom = std::thread::spawn(move || {
+            let _ = st_anom.save_anomaly_config_sync(&AnomalyRuleConfig::default());
+        });
+
+        let st_trader = state.clone();
+        let h_trader = std::thread::spawn(move || {
+            let _ = st_trader.upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: "123456".into(),
+                nickname: "TestTrader".into(),
+                avatar_url: None,
+                tier: bcm_core::WatchTier::VipSubSecond,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                added_at_ms: 1_700_000_000_000,
+            });
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        assert!(
+            state.settings_cache.try_read().is_ok(),
+            "settings_cache write lock must NOT be held across SQLite I/O"
+        );
+        assert!(
+            state.anomaly_config_cache.try_read().is_ok(),
+            "anomaly_config_cache write lock must NOT be held across SQLite I/O"
+        );
+        assert!(
+            state.watched_traders_cache.try_read().is_ok(),
+            "watched_traders_cache write lock must NOT be held across SQLite I/O"
+        );
+
+        let _ = lock_conn.execute_batch("ROLLBACK;");
+        let _ = h_settings.join();
+        let _ = h_anom.join();
+        let _ = h_trader.join();
     }
 }

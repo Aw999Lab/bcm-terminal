@@ -315,38 +315,93 @@ function Ensure-DogfoodNodeDeps {
     }
 
     Write-Host "==> Restoring missing dogfood dependency 'playwright-core' via npm..." -ForegroundColor Yellow
-    Push-Location $installRoot
+    $mutexName = if (-not [string]::IsNullOrWhiteSpace($env:BCM_DOGFOOD_NPM_MUTEX)) {
+        $env:BCM_DOGFOOD_NPM_MUTEX.Trim()
+    } else {
+        "Global\BCM_DOGFOOD_NPM_DEPS_LOCK"
+    }
+    $createdNew = $false
+    $npmMutex = New-Object System.Threading.Mutex($false, $mutexName, [ref]$createdNew)
+    $acquired = $false
     try {
-        & $npmCmd @npmArgs | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning ("npm {0} exited with code {1} while restoring playwright-core." -f ($npmArgs -join ' '), $LASTEXITCODE)
+        try {
+            $acquired = $npmMutex.WaitOne(120000)
+        } catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
         }
-    } catch {
-        Write-Warning ("Failed to restore playwright-core via npm: {0}" -f $_)
+        if (-not $acquired) {
+            Write-Warning ("Timed out waiting for {0} while restoring playwright-core." -f $mutexName)
+            return [bool](Find-PlaywrightCoreDir -RepoRoot $RepoRoot)
+        }
+        if (Find-PlaywrightCoreDir -RepoRoot $RepoRoot) {
+            return $true
+        }
+        Push-Location $installRoot
+        try {
+            & $npmCmd @npmArgs | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning ("npm {0} exited with code {1} while restoring playwright-core." -f ($npmArgs -join ' '), $LASTEXITCODE)
+            }
+        } catch {
+            Write-Warning ("Failed to restore playwright-core via npm: {0}" -f $_)
+        } finally {
+            Pop-Location
+        }
     } finally {
-        Pop-Location
+        if ($acquired) {
+            try { $npmMutex.ReleaseMutex() } catch {}
+        }
+        $npmMutex.Dispose()
     }
 
     return [bool](Find-PlaywrightCoreDir -RepoRoot $RepoRoot)
 }
 
 function Get-SandboxInstancePath {
-    param([string]$RepoRoot)
+    param(
+        [string]$RepoRoot,
+        [int]$Port = 9333
+    )
+    if ($Port -gt 0 -and $Port -ne 9333) {
+        return ([System.IO.Path]::Combine($RepoRoot, "dogfood-runs", ("sandbox-instance-{0}.json" -f $Port)))
+    }
     return ([System.IO.Path]::Combine($RepoRoot, "dogfood-runs", "sandbox-instance.json"))
 }
 
 function Get-SandboxInstance {
-    param([string]$RepoRoot)
-    $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot
+    param(
+        [string]$RepoRoot,
+        [int]$Port = 9333
+    )
+    $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot -Port $Port
     if (-not (Test-Path -LiteralPath $instPath)) {
         return $null
     }
     try {
-        return (Get-Content -LiteralPath $instPath -Raw | ConvertFrom-Json)
+        return (Get-Content -LiteralPath $instPath -Raw -Encoding UTF8 | ConvertFrom-Json)
     } catch {
         Write-Warning ("Failed to parse sandbox instance metadata at '{0}': {1}" -f $instPath, $_)
         return $null
     }
+}
+
+function Get-AllSandboxInstances {
+    param([string]$RepoRoot)
+    $runsDir = Join-Path $RepoRoot "dogfood-runs"
+    if (-not (Test-Path -LiteralPath $runsDir)) {
+        return @()
+    }
+    $out = @()
+    $files = @(Get-ChildItem -LiteralPath $runsDir -Filter "sandbox-instance*.json" -File -ErrorAction SilentlyContinue)
+    foreach ($f in $files) {
+        try {
+            $parsed = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($parsed) { $out += $parsed }
+        } catch {
+            # Ignore transient/corrupt instance file
+        }
+    }
+    return $out
 }
 
 function Test-SandboxInstanceMatches {
@@ -370,8 +425,11 @@ function Test-SandboxInstanceMatches {
 }
 
 function Get-SandboxProcess {
-    param([string]$RepoRoot)
-    $rec = Get-SandboxInstance -RepoRoot $RepoRoot
+    param(
+        [string]$RepoRoot,
+        [int]$Port = 9333
+    )
+    $rec = Get-SandboxInstance -RepoRoot $RepoRoot -Port $Port
     if (-not $rec) { return $null }
     try {
         if (-not $rec.pid) { return $null }
@@ -434,7 +492,7 @@ function Write-SandboxInstance {
         [string]$StdoutLog = "",
         [string]$StderrLog = ""
     )
-    $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot
+    $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot -Port $Port
     $payload = [ordered]@{
         pid = $ProcessId
         port = $Port
@@ -599,7 +657,7 @@ function Get-SandboxExitDiagnostics {
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [int]$Port = 9333
     )
-    $inst = Get-SandboxInstance -RepoRoot $RepoRoot
+    $inst = Get-SandboxInstance -RepoRoot $RepoRoot -Port $Port
     $lastPid = if ($inst -and $inst.pid) { [int]$inst.pid } else { 0 }
     $exePath = if ($inst -and $inst.exe_path) { [string]$inst.exe_path } else { "" }
     $stderrPath = if ($inst -and ($inst.PSObject.Properties.Name -contains 'stderr_log')) { [string]$inst.stderr_log } else { "" }
@@ -611,7 +669,7 @@ function Get-SandboxExitDiagnostics {
     $panicSnippet = ""
     if ($stderrPath -and (Test-Path -LiteralPath $stderrPath)) {
         try {
-            $stderrFull = [string](Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue)
+            $stderrFull = [string](Get-Content -LiteralPath $stderrPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)
             $errLines = @($stderrFull -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
             if ($errLines.Count -gt 0) {
                 $panicIdx = -1
@@ -634,7 +692,7 @@ function Get-SandboxExitDiagnostics {
     $stdoutTail = ""
     if ($stdoutPath -and (Test-Path -LiteralPath $stdoutPath)) {
         try {
-            $stdoutTail = ((Get-Content -LiteralPath $stdoutPath -Tail 12 -ErrorAction SilentlyContinue) -join " | ").Trim()
+            $stdoutTail = ((Get-Content -LiteralPath $stdoutPath -Tail 12 -Encoding UTF8 -ErrorAction SilentlyContinue) -join " | ").Trim()
         } catch {
             Write-Warning ("Failed to read sandbox stdout log: {0}" -f $_)
         }
@@ -695,7 +753,7 @@ function Stop-SandboxProcess {
         [scriptblock]$CheckAliveOverride = $null
     )
     $isWinHost = Test-IsWindowsHost
-    $rec = Get-SandboxInstance -RepoRoot $RepoRoot
+    $rec = Get-SandboxInstance -RepoRoot $RepoRoot -Port $Port
     $targetPids = New-Object 'System.Collections.Generic.HashSet[int]'
     if ($TargetPid -gt 0) {
         $tpProc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
@@ -707,7 +765,7 @@ function Stop-SandboxProcess {
             }
         }
     }
-    $proc = Get-SandboxProcess -RepoRoot $RepoRoot
+    $proc = Get-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     if ($proc -and ($Port -eq 9333 -or ($null -eq $rec) -or ($rec.port -eq $Port))) {
         [void]$targetPids.Add([int]$proc.Id)
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
@@ -827,14 +885,47 @@ function Test-SandboxExePath {
     }
 }
 
+function Test-UnixProcessHasSandboxEnv {
+    param([int]$ProcessId)
+    if (Test-IsWindowsHost -or $ProcessId -le 0) { return $false }
+    try {
+        $procEnvPath = "/proc/$ProcessId/environ"
+        if (Test-Path -LiteralPath $procEnvPath) {
+            $rawEnv = [System.IO.File]::ReadAllText($procEnvPath, [System.Text.Encoding]::UTF8)
+            return ($rawEnv -match '(?:^|\0)BCM_PROFILE=dogfood')
+        }
+        $psEnv = (& ps eww -p $ProcessId 2>$null | Out-String)
+        return ($psEnv -match '\bBCM_PROFILE=dogfood')
+    } catch {
+        return $false
+    }
+}
+
 function Get-SandboxExeProcesses {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
+    $knownInstPids = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($inst in (Get-AllSandboxInstances -RepoRoot $RepoRoot)) {
+        if ($inst.pid) { [void]$knownInstPids.Add([int]$inst.pid) }
+    }
     if (-not (Test-IsWindowsHost)) {
         return @(Get-UnixProcessTable |
-            Where-Object { Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot })
+            Where-Object {
+                (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot) -or
+                ($knownInstPids.Contains([int]$_.ProcessId)) -or
+                (($_.ExecutablePath -match '(?:^|[\\/])binance-copy-monitor$') -and (Test-UnixProcessHasSandboxEnv -ProcessId ([int]$_.ProcessId)))
+            })
+    }
+    $wvParentIds = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($wv in @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'dogfood-runs[\\/]webview2-\d+' })) {
+        if ($wv.ParentProcessId) { [void]$wvParentIds.Add([int]$wv.ParentProcessId) }
     }
     return @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot })
+        Where-Object {
+            (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot) -or
+            ($knownInstPids.Contains([int]$_.ProcessId)) -or
+            ($wvParentIds.Contains([int]$_.ProcessId))
+        })
 }
 
 function Test-AiUserLockFileRecent {
@@ -958,7 +1049,7 @@ function Test-AiUserLockActive {
                             $brainRoot = if ($env:BCM_BRAIN_ROOT) { $env:BCM_BRAIN_ROOT } else { [System.IO.Path]::Combine($homeRoot, ".gemini", "antigravity", "brain") }
                             $tp = [System.IO.Path]::Combine($brainRoot, $convId, ".system_generated", "logs", "transcript.jsonl")
                             if (Test-Path -LiteralPath $tp) {
-                                $lines = @(Get-Content -LiteralPath $tp -Tail 30 -ErrorAction SilentlyContinue)
+                                $lines = @(Get-Content -LiteralPath $tp -Tail 30 -Encoding UTF8 -ErrorAction SilentlyContinue)
                                 $runningTasks = [System.Collections.Generic.HashSet[string]]::new()
                                 $aborted = $false
                                 foreach ($line in $lines) {

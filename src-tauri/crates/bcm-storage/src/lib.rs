@@ -139,6 +139,8 @@ fn try_enable_incremental_auto_vacuum(conn: &Connection) {
 }
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5000;
+const OPEN_TOTAL_BUSY_BUDGET_MS: u64 = 5500;
+const OPEN_PER_ATTEMPT_BUSY_CAP_MS: u64 = 2500;
 pub const SQLITE_WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
 const WAL_CHECKPOINT_MAX_ATTEMPTS: usize = 3;
 const WAL_CHECKPOINT_ATTEMPT_BUSY_MS: u64 = 100;
@@ -346,27 +348,55 @@ fn quarantine_corrupt_db_files_at(db_path: &Path, ts_ms: u128) -> Result<(), Sto
 }
 
 impl Storage {
-    fn open_once(db_path: &Path, cipher: Arc<dyn SecretCipher>) -> OpenOutcome {
+    fn open_once_with_busy_timeout(
+        db_path: &Path,
+        cipher: Arc<dyn SecretCipher>,
+        open_busy_timeout: Duration,
+    ) -> OpenOutcome {
         let conn = match Connection::open(db_path) {
             Ok(c) => c,
             Err(e) => return classify_sqlite_error(e),
         };
-        Self::init_connection_classified(conn, cipher)
+        Self::init_connection_classified_with_busy_timeout(conn, cipher, open_busy_timeout)
     }
 
     fn open_with_busy_retries(
         db_path: &Path,
         cipher: Arc<dyn SecretCipher>,
     ) -> OpenOutcome {
+        Self::open_with_busy_retries_with_budget(
+            db_path,
+            cipher,
+            Duration::from_millis(OPEN_TOTAL_BUSY_BUDGET_MS),
+        )
+    }
+
+    fn open_with_busy_retries_with_budget(
+        db_path: &Path,
+        cipher: Arc<dyn SecretCipher>,
+        total_budget: Duration,
+    ) -> OpenOutcome {
         let started = std::time::Instant::now();
         let mut last = OpenOutcome::Other(StorageError::Sqlite("unattempted".into()));
         for attempt in 0..3_u64 {
-            match Self::open_once(db_path, cipher.clone()) {
-                OpenOutcome::Busy(err)
-                    if attempt < 2 && started.elapsed() < Duration::from_millis(5500) =>
-                {
+            let remaining = total_budget.saturating_sub(started.elapsed());
+            if attempt > 0 && remaining.is_zero() {
+                break;
+            }
+            let per_attempt_busy = remaining
+                .min(Duration::from_millis(OPEN_PER_ATTEMPT_BUSY_CAP_MS))
+                .max(Duration::from_millis(1));
+            match Self::open_once_with_busy_timeout(db_path, cipher.clone(), per_attempt_busy) {
+                OpenOutcome::Busy(err) => {
                     last = OpenOutcome::Busy(err);
-                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+                    let after_attempt_remaining = total_budget.saturating_sub(started.elapsed());
+                    if attempt >= 2 || after_attempt_remaining.is_zero() {
+                        break;
+                    }
+                    let sleep_dur = Duration::from_millis(100 * (attempt + 1)).min(after_attempt_remaining);
+                    if !sleep_dur.is_zero() {
+                        std::thread::sleep(sleep_dur);
+                    }
                 }
                 other => return other,
             }
@@ -411,23 +441,27 @@ impl Storage {
         conn: Connection,
         cipher: Arc<dyn SecretCipher>,
     ) -> Result<Self, StorageError> {
-        match Self::init_connection_classified(conn, cipher) {
+        match Self::init_connection_classified_with_busy_timeout(
+            conn,
+            cipher,
+            Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS),
+        ) {
             OpenOutcome::Ok(storage) => Ok(storage),
             OpenOutcome::Busy(e) | OpenOutcome::Corrupt(e) | OpenOutcome::Other(e) => Err(e),
         }
     }
 
-    fn init_connection_classified(
+    fn init_connection_classified_with_busy_timeout(
         mut conn: Connection,
         cipher: Arc<dyn SecretCipher>,
+        open_busy_timeout: Duration,
     ) -> OpenOutcome {
-        if let Err(e) = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)) {
+        if let Err(e) = conn.busy_timeout(open_busy_timeout) {
             return classify_sqlite_error(e);
         }
 
         if let Err(e) = conn.execute_batch(
             "
-            PRAGMA busy_timeout = 5000;
             PRAGMA auto_vacuum = INCREMENTAL;
             PRAGMA journal_mode = WAL;
             PRAGMA journal_size_limit = 67108864;
@@ -459,6 +493,7 @@ impl Storage {
             Err(e) => return classify_sqlite_error(e),
         };
         if pre_user_version > CURRENT_SCHEMA_VERSION {
+            let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
             eprintln!(
                 "[bcm-storage] warning: database user_version ({pre_user_version}) is newer than current client schema ({CURRENT_SCHEMA_VERSION})"
             );
@@ -713,6 +748,7 @@ impl Storage {
         if newer_schema_version.is_none() {
             try_enable_incremental_auto_vacuum(&conn);
         }
+        let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
 
         OpenOutcome::Ok(Self {
             checkpoint_gate: StdRwLock::new(()),
@@ -3112,7 +3148,15 @@ mod tests {
             .expect("reopen existing key via lock fallback");
         assert!(!c2.created_new_key);
         assert_eq!(&*c2.cipher.open(&sealed).expect("open"), b"fallback-secret");
-        assert!(!dir.path().join("fallback.master.key.lock").exists());
+        let lock_sentinel = dir.path().join("fallback.master.key.lock");
+        if lock_sentinel.exists() {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_sentinel)
+                .expect("open sentinel lock");
+            f.try_lock().expect("lock sentinel must be released after creation");
+        }
 
         // Reject saving an unbacked redacted `***@` placeholder when no secret exists
         let db_path = dir.path().join("unbacked_proxy.sqlite3");
@@ -4484,5 +4528,91 @@ mod tests {
                 .is_err()
         );
         assert!(!rb_db.with_extension("master.key").exists());
+    }
+
+    #[test]
+    fn test_dpapi_startup_cleans_stale_tmp_files_and_avoids_lock_toctou() {
+        let dir = tempdir().expect("tempdir");
+        let key_path = dir.path().join("bcm_v2.sqlite3.master.key");
+        let stale_tmp = crate::sqlite_sidecar_path(&key_path, ".tmp.1000.0");
+        let fresh_tmp = crate::sqlite_sidecar_path(&key_path, ".tmp.9999.1");
+        std::fs::write(&stale_tmp, b"stale-tmp-bytes").expect("write stale tmp");
+        let stale_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_tmp)
+            .expect("open stale tmp");
+        stale_file
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .expect("backdate stale tmp");
+        drop(stale_file);
+        std::fs::write(&fresh_tmp, b"fresh-tmp-bytes").expect("write fresh tmp");
+
+        let init = dpapi::LocalKeyAeadCipher::from_or_create_key_file_with_options_and_status(&key_path, false)
+            .expect("create key without hard_link");
+        assert!(init.created_new_key);
+        assert!(
+            !stale_tmp.exists(),
+            "stale .tmp.* keyfile left by crashed process must be cleaned up at startup"
+        );
+        assert!(
+            fresh_tmp.exists(),
+            "fresh .tmp.* keyfile (<60s) must NOT be deleted in case a concurrent process is writing it"
+        );
+
+        // Concurrent initialization with an existing stale `.lock` must serialize via OS flock
+        // without unlinking another live holder's lock and converge on the same key.
+        let conc_dir = tempdir().expect("conc tempdir");
+        let conc_key = conc_dir.path().join("conc.master.key");
+        let lock_file_path = crate::sqlite_sidecar_path(&conc_key, ".lock");
+        std::fs::write(&lock_file_path, b"").expect("precreate lock");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_file_path)
+            .expect("open lock");
+        f.set_modified(SystemTime::now() - Duration::from_secs(120))
+            .expect("backdate lock");
+        drop(f);
+
+        let k1 = conc_key.clone();
+        let k2 = conc_key.clone();
+        let h1 = std::thread::spawn(move || {
+            dpapi::LocalKeyAeadCipher::from_or_create_key_file_with_options_and_status(&k1, false)
+        });
+        let h2 = std::thread::spawn(move || {
+            dpapi::LocalKeyAeadCipher::from_or_create_key_file_with_options_and_status(&k2, false)
+        });
+        let r1 = h1.join().expect("t1").expect("key1");
+        let r2 = h2.join().expect("t2").expect("key2");
+        let enc = r1.cipher.seal(b"secret-1").expect("seal");
+        assert_eq!(r2.cipher.open(&enc).expect("open").as_slice(), b"secret-1");
+    }
+
+    #[test]
+    fn test_open_with_busy_retries_respects_total_time_budget() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("budget.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let seeded = Storage::open(&db_path, cipher.clone()).expect("seed db");
+        drop(seeded);
+
+        let lock_conn = Connection::open(&db_path).expect("lock conn");
+        lock_conn
+            .execute_batch("BEGIN EXCLUSIVE;")
+            .expect("acquire exclusive lock");
+
+        let started = std::time::Instant::now();
+        let outcome =
+            Storage::open_with_busy_retries_with_budget(&db_path, cipher, Duration::from_millis(450));
+        let elapsed = started.elapsed();
+
+        let _ = lock_conn.execute_batch("ROLLBACK;");
+        assert!(
+            matches!(outcome, OpenOutcome::Busy(_)),
+            "locked DB must return OpenOutcome::Busy"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "open_with_busy_retries must stay within total busy budget (elapsed={elapsed:?})"
+        );
     }
 }
