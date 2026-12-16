@@ -367,6 +367,21 @@ impl ResolvedSystemProxy {
                 || self.all_proxy.is_some())
     }
 
+    /// Returns `true` when an `https://` / `wss://` proxy (`HTTPS_PROXY` or `ALL_PROXY`) is configured.
+    /// Plain `HTTP_PROXY` only proxies `http://` traffic in `reqwest` and must not be treated as
+    /// proxying `https://` or `wss://` Binance endpoints.
+    pub fn has_https_or_all_proxy(&self) -> bool {
+        self.invalid_error.is_none() && (self.https_proxy.is_some() || self.all_proxy.is_some())
+    }
+
+    /// Returns `true` when ONLY `http_proxy` is set without `https_proxy` or `all_proxy`.
+    pub fn has_http_only_proxy(&self) -> bool {
+        self.invalid_error.is_none()
+            && self.http_proxy.is_some()
+            && self.https_proxy.is_none()
+            && self.all_proxy.is_none()
+    }
+
     pub fn is_pac_only(&self) -> bool {
         self.invalid_error.is_none() && !self.has_static_proxy() && self.pac_url.is_some()
     }
@@ -487,13 +502,16 @@ struct PoolClients {
     primary_client: reqwest::Client,
     primary_uses_proxy: bool,
     pac_only: bool,
+    http_only_proxy_without_https: bool,
     proxy_fault_reason: Option<String>,
+    fallback_fault_reason: Option<String>,
     fallback_proxy_client: Option<reqwest::Client>,
 }
 
 #[derive(Debug)]
 pub struct EndpointPool {
     clients: StdRwLock<PoolClients>,
+    uses_https_endpoints: bool,
     system_proxy_detector: SystemProxyDetector,
     prefer_proxy_tx: tokio::sync::watch::Sender<bool>,
     request_timeout: Duration,
@@ -948,6 +966,137 @@ fn run_gsettings_get(schema: &str, key: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_kde_proxy_host_port_value(raw: &str, default_scheme: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    // KDE `kioslaverc` often stores `http://127.0.0.1 7890` or `[::1] 7890` with a space before the port.
+    let normalized_space = if let Some((left, right)) = trimmed.rsplit_once(char::is_whitespace) {
+        let right = right.trim();
+        let left = left.trim();
+        if !left.is_empty() && right.parse::<u16>().is_ok_and(|p| p >= 1) {
+            if let Some(after_scheme) = left.split_once("://").map(|(_, a)| a) {
+                if after_scheme.ends_with(']') || !after_scheme.contains(':') {
+                    format!("{left}:{right}")
+                } else {
+                    trimmed.to_string()
+                }
+            } else if left.ends_with(']') || !left.contains(':') {
+                format!("{left}:{right}")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    normalize_proxy_endpoint(&normalized_space, default_scheme).ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_kde_kioslaverc(raw: &str) -> Option<LinuxGsettingsProxy> {
+    let mut in_proxy_section = false;
+    let mut proxy_type: Option<u8> = None;
+    let mut https_val: Option<String> = None;
+    let mut http_val: Option<String> = None;
+    let mut socks_val: Option<String> = None;
+    let mut pac_val: Option<String> = None;
+    let mut no_proxy_rules: Vec<String> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_proxy_section = trimmed.eq_ignore_ascii_case("[Proxy Settings]");
+            continue;
+        }
+        if !in_proxy_section {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "ProxyType" => proxy_type = val.parse::<u8>().ok(),
+            "httpsProxy" => https_val = parse_kde_proxy_host_port_value(val, "http"),
+            "httpProxy" => http_val = parse_kde_proxy_host_port_value(val, "http"),
+            "socksProxy" => socks_val = parse_kde_proxy_host_port_value(val, "socks5h"),
+            "Proxy Config Script" => {
+                if !val.is_empty() && !val.chars().any(char::is_control) {
+                    pac_val = Some(val.to_string());
+                }
+            }
+            "NoProxyFor" => {
+                no_proxy_rules.extend(split_bypass_entries(val));
+            }
+            _ => {}
+        }
+    }
+
+    let extract_hp = |url_opt: Option<String>| -> Option<(String, u16)> {
+        let u = url::Url::parse(&url_opt?).ok()?;
+        let host = u.host_str()?.trim_matches(['[', ']']).to_string();
+        let port = u.port_or_known_default()?;
+        Some((host, port))
+    };
+
+    match proxy_type {
+        Some(1) => {
+            let parsed = LinuxGsettingsProxy {
+                https: extract_hp(https_val),
+                http: extract_hp(http_val),
+                socks: extract_hp(socks_val),
+                pac_url: None,
+                ignore_hosts: no_proxy_rules,
+            };
+            (parsed.https.is_some() || parsed.http.is_some() || parsed.socks.is_some())
+                .then_some(parsed)
+        }
+        Some(2) => pac_val.map(|pac| LinuxGsettingsProxy {
+            pac_url: Some(pac),
+            ignore_hosts: no_proxy_rules,
+            ..LinuxGsettingsProxy::default()
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_kde_kioslaverc_proxy() -> Option<LinuxGsettingsProxy> {
+    let mut candidates = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let t = xdg.trim();
+        if !t.is_empty() {
+            candidates.push(std::path::PathBuf::from(t).join("kioslaverc"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let t = home.trim();
+        if !t.is_empty() {
+            let base = std::path::PathBuf::from(t);
+            candidates.push(base.join(".config").join("kioslaverc"));
+            candidates.push(base.join(".kde").join("share").join("config").join("kioslaverc"));
+            candidates.push(base.join(".kde4").join("share").join("config").join("kioslaverc"));
+        }
+    }
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Some(parsed) = parse_linux_kde_kioslaverc(&raw) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn read_linux_gsettings_proxy() -> Option<LinuxGsettingsProxy> {
     use std::sync::{Mutex, OnceLock};
@@ -1009,7 +1158,8 @@ pub(crate) fn read_linux_gsettings_proxy() -> Option<LinuxGsettingsProxy> {
             }
             _ => None,
         }
-    })();
+    })()
+    .or_else(read_linux_kde_kioslaverc_proxy);
 
     let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     *guard = Some((Instant::now(), parsed.clone()));
@@ -1320,6 +1470,40 @@ fn push_unique_bypass_rules(dest: &mut Vec<String>, items: impl IntoIterator<Ite
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AndroidSystemProxySnapshot {
+    pub https_proxy: Option<String>,
+    pub http_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub pac_url: Option<String>,
+    pub bypass_rules: Vec<String>,
+}
+
+static ANDROID_SYSTEM_PROXY: std::sync::OnceLock<StdRwLock<Option<AndroidSystemProxySnapshot>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_android_system_proxy(snapshot: Option<AndroidSystemProxySnapshot>) {
+    let normalized = snapshot.filter(|s| {
+        s.https_proxy.is_some()
+            || s.http_proxy.is_some()
+            || s.all_proxy.is_some()
+            || s.pac_url.is_some()
+    });
+    let lock = ANDROID_SYSTEM_PROXY.get_or_init(|| StdRwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = normalized;
+    }
+    crate::ws_ticker::reset_ws_resolved_proxy_cache();
+}
+
+pub(crate) fn read_android_system_proxy() -> Option<AndroidSystemProxySnapshot> {
+    ANDROID_SYSTEM_PROXY
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|guard| guard.clone())
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_system_proxy_with_sources<FEnv, FWin, FMac, FLin>(
     get_env: FEnv,
     get_win: FWin,
@@ -1331,6 +1515,23 @@ where
     FWin: Fn() -> Option<WindowsRegistryProxy>,
     FMac: Fn() -> Option<MacosScutilProxy>,
     FLin: Fn() -> Option<LinuxGsettingsProxy>,
+{
+    resolve_system_proxy_with_all_sources(get_env, get_win, get_mac, get_lin, || None)
+}
+
+pub(crate) fn resolve_system_proxy_with_all_sources<FEnv, FWin, FMac, FLin, FAnd>(
+    get_env: FEnv,
+    get_win: FWin,
+    get_mac: FMac,
+    get_lin: FLin,
+    get_android: FAnd,
+) -> ResolvedSystemProxy
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FWin: Fn() -> Option<WindowsRegistryProxy>,
+    FMac: Fn() -> Option<MacosScutilProxy>,
+    FLin: Fn() -> Option<LinuxGsettingsProxy>,
+    FAnd: Fn() -> Option<AndroidSystemProxySnapshot>,
 {
     let mut resolved = ResolvedSystemProxy::default();
 
@@ -1429,6 +1630,44 @@ where
             .map(|(h, p)| format!("socks5h://{}", format_proxy_host_port(&h, p)));
         resolved.pac_url = lin.pac_url;
         push_unique_bypass_rules(&mut resolved.bypass_rules, lin.ignore_hosts);
+    } else if let Some(and) = get_android() {
+        if let Some(ref raw_https) = and.https_proxy {
+            match normalize_proxy_endpoint(raw_https, "http") {
+                Ok(u) => resolved.https_proxy = Some(u),
+                Err(_) => {
+                    resolved.invalid_error =
+                        Some("invalid android system https proxy".to_string());
+                }
+            }
+        }
+        if resolved.invalid_error.is_none() {
+            if let Some(ref raw_http) = and.http_proxy {
+                match normalize_proxy_endpoint(raw_http, "http") {
+                    Ok(u) => resolved.http_proxy = Some(u),
+                    Err(_) => {
+                        resolved.invalid_error =
+                            Some("invalid android system http proxy".to_string());
+                    }
+                }
+            }
+        }
+        if resolved.invalid_error.is_none() {
+            if let Some(ref raw_all) = and.all_proxy {
+                match normalize_proxy_endpoint(raw_all, "socks5h") {
+                    Ok(u) => resolved.all_proxy = Some(u),
+                    Err(_) => {
+                        resolved.invalid_error =
+                            Some("invalid android system socks proxy".to_string());
+                    }
+                }
+            }
+        }
+        if resolved.invalid_error.is_none() && !resolved.has_static_proxy() {
+            resolved.pac_url = and
+                .pac_url
+                .filter(|u| !u.trim().is_empty() && !u.chars().any(char::is_control));
+        }
+        push_unique_bypass_rules(&mut resolved.bypass_rules, and.bypass_rules);
     }
 
     for key in ["NO_PROXY", "no_proxy"] {
@@ -1442,11 +1681,12 @@ where
 }
 
 pub fn resolve_system_proxy() -> ResolvedSystemProxy {
-    resolve_system_proxy_with_sources(
+    resolve_system_proxy_with_all_sources(
         |key| std::env::var(key).ok(),
         read_windows_registry_proxy_settings,
         read_macos_scutil_proxy,
         read_linux_gsettings_proxy,
+        read_android_system_proxy,
     )
 }
 
@@ -1458,6 +1698,10 @@ pub async fn resolve_system_proxy_async() -> ResolvedSystemProxy {
 
 pub fn has_usable_static_system_proxy() -> bool {
     resolve_system_proxy().has_static_proxy()
+}
+
+pub fn has_usable_https_system_proxy() -> bool {
+    resolve_system_proxy().has_https_or_all_proxy()
 }
 
 /// Applies explicit OS/env system proxy routes + bypass list to a `reqwest::ClientBuilder`.
@@ -1605,7 +1849,7 @@ fn default_headers() -> HeaderMap {
     headers
 }
 
-fn has_explicit_valid_proxy_port(raw: &str) -> bool {
+pub(crate) fn has_explicit_valid_proxy_port(raw: &str) -> bool {
     let Some(scheme_idx) = raw.find("://") else {
         return false;
     };
@@ -1806,6 +2050,7 @@ pub struct ProxyHttpClients {
     system_proxy_sig: Option<String>,
     pub primary: reqwest::Client,
     pub fallback: Option<reqwest::Client>,
+    fallback_is_http_only: bool,
     prefer_fallback: Arc<AtomicBool>,
     skip_loopback_fallback: bool,
 }
@@ -1988,11 +2233,16 @@ impl ProxyHttpClients {
             }
         };
 
+        let fallback_is_http_only = !explicit_proxy_url
+            && matches!(proxy_mode, ProxyMode::DirectFirstAuto)
+            && resolved_for_os.is_some_and(ResolvedSystemProxy::has_http_only_proxy);
+
         Ok(Self {
             proxy_mode: proxy_mode.clone(),
             system_proxy_sig: sys_sig,
             primary,
             fallback,
+            fallback_is_http_only,
             prefer_fallback: Arc::new(AtomicBool::new(false)),
             skip_loopback_fallback: !explicit_proxy_url,
         })
@@ -2004,6 +2254,7 @@ impl ProxyHttpClients {
             system_proxy_sig: None,
             primary: client,
             fallback: None,
+            fallback_is_http_only: false,
             prefer_fallback: Arc::new(AtomicBool::new(false)),
             skip_loopback_fallback: true,
         }
@@ -2028,9 +2279,11 @@ impl ProxyHttpClients {
     }
 
     fn active_fallback_client(&self, url: &str) -> Option<&reqwest::Client> {
-        self.fallback
-            .as_ref()
-            .filter(|_| !self.skip_loopback_fallback || !is_loopback_url(url))
+        self.fallback.as_ref().filter(|_| {
+            (!self.skip_loopback_fallback || !is_loopback_url(url))
+                && (!self.fallback_is_http_only
+                    || url.trim().to_ascii_lowercase().starts_with("http://"))
+        })
     }
 
     fn can_retry_error(policy: FallbackPolicy, err: &reqwest::Error) -> bool {
@@ -2073,7 +2326,15 @@ impl ProxyHttpClients {
                     && matches!(resp.status().as_u16(), 451 | 403 | 502 | 503 | 504)
                 {
                     if let Some(second) = second_client {
-                        return build_req(second).send().await;
+                        return match build_req(second).send().await {
+                            Ok(r2) => {
+                                if !matches!(r2.status().as_u16(), 451 | 403 | 502 | 503 | 504) {
+                                    self.prefer_fallback.store(next_prefer, Ordering::Release);
+                                }
+                                Ok(r2)
+                            }
+                            Err(e) => Err(e),
+                        };
                     }
                 }
                 Ok(resp)
@@ -2083,7 +2344,9 @@ impl ProxyHttpClients {
                     if let Some(second) = second_client {
                         return match build_req(second).send().await {
                             Ok(resp) => {
-                                self.prefer_fallback.store(next_prefer, Ordering::Release);
+                                if !matches!(resp.status().as_u16(), 451 | 403 | 502 | 503 | 504) {
+                                    self.prefer_fallback.store(next_prefer, Ordering::Release);
+                                }
                                 Ok(resp)
                             }
                             Err(second_err) => Err(second_err),
@@ -2511,6 +2774,7 @@ fn build_pool_clients(
     sys_sig: Option<String>,
     detector: &SystemProxyDetector,
     timeout: Duration,
+    uses_https_endpoints: bool,
 ) -> Result<PoolClients, BinanceNetError> {
     let resolved = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
         ResolvedSystemProxy::default()
@@ -2523,11 +2787,30 @@ fn build_pool_clients(
         resolved.signature.clone().or(sys_sig)
     };
     let pac_only = resolved.is_pac_only();
+    let has_effective_proxy = if uses_https_endpoints {
+        resolved.has_https_or_all_proxy()
+    } else {
+        resolved.has_static_proxy()
+    };
+    let http_only_proxy_without_https = uses_https_endpoints && resolved.has_http_only_proxy();
+    let fallback_fault_reason = if matches!(proxy_mode, ProxyMode::DirectFirstAuto) {
+        if let Some(ref err) = resolved.invalid_error {
+            Some(format!("系统代理配置无效：{err}"))
+        } else if pac_only {
+            Some("系统仅配置了 PAC 自动代理（当前暂不支持 PAC 脚本解析）".to_string())
+        } else if http_only_proxy_without_https {
+            Some("仅检测到 HTTP_PROXY，未配置 HTTPS_PROXY / ALL_PROXY".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (primary_client, primary_uses_proxy, fallback_proxy_client) = match proxy_mode {
         ProxyMode::DirectFirstAuto => {
             let direct = build_client(timeout, proxy_mode, true)?;
             let sys_fallback = match effective_sig.as_deref() {
-                Some(_) if detector.uses_explicit_proxy_url() || resolved.has_static_proxy() => {
+                Some(_) if detector.uses_explicit_proxy_url() || has_effective_proxy => {
                     build_system_proxy_client(timeout, effective_sig.as_deref(), detector, &resolved)
                         .ok()
                 }
@@ -2541,7 +2824,7 @@ fn build_pool_clients(
             let uses_proxy = if detector.uses_explicit_proxy_url() {
                 effective_sig.is_some()
             } else {
-                resolved.has_static_proxy()
+                has_effective_proxy
             };
             (client, uses_proxy, None)
         }
@@ -2556,7 +2839,9 @@ fn build_pool_clients(
         primary_client,
         primary_uses_proxy,
         pac_only,
+        http_only_proxy_without_https,
         proxy_fault_reason: None,
+        fallback_fault_reason,
         fallback_proxy_client,
     })
 }
@@ -2581,7 +2866,9 @@ fn build_fail_closed_pool_clients(
         primary_client: dead_client,
         primary_uses_proxy: true,
         pac_only: false,
+        http_only_proxy_without_https: false,
         proxy_fault_reason: fault_reason,
+        fallback_fault_reason: None,
         fallback_proxy_client: None,
     })
 }
@@ -2623,8 +2910,17 @@ impl EndpointPool {
         detector: SystemProxyDetector,
         cooldowns: Arc<EgressCooldownRegistry>,
     ) -> Result<Self, BinanceNetError> {
+        let uses_https_endpoints = endpoints
+            .iter()
+            .any(|u| u.trim().to_ascii_lowercase().starts_with("https://"));
         let sys_sig = detector.current_signature();
-        let clients = build_pool_clients(&proxy_mode, sys_sig, &detector, timeout)?;
+        let clients = build_pool_clients(
+            &proxy_mode,
+            sys_sig,
+            &detector,
+            timeout,
+            uses_https_endpoints,
+        )?;
         Self::from_clients_with_detector_and_cooldowns(
             endpoints,
             clients,
@@ -2684,6 +2980,9 @@ impl EndpointPool {
             ));
         }
 
+        let uses_https_endpoints = endpoints
+            .iter()
+            .any(|u| u.trim().to_ascii_lowercase().starts_with("https://"));
         let initial_via_proxy = clients.primary_uses_proxy;
         let initial_state = endpoints
             .into_iter()
@@ -2706,6 +3005,7 @@ impl EndpointPool {
         let (prefer_proxy_tx, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             clients: StdRwLock::new(clients),
+            uses_https_endpoints,
             system_proxy_detector: detector,
             prefer_proxy_tx,
             request_timeout: timeout,
@@ -2803,12 +3103,21 @@ impl EndpointPool {
         )
     }
 
-    fn snapshot_proxy_context(&self) -> (ProxyMode, Option<String>, bool) {
+    fn snapshot_fallback_fault_reason(&self) -> Option<String> {
+        self.clients
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .fallback_fault_reason
+            .clone()
+    }
+
+    fn snapshot_proxy_context(&self) -> (ProxyMode, Option<String>, bool, bool) {
         let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
         (
             guard.proxy_mode.clone(),
             guard.system_proxy_sig.clone(),
             guard.pac_only,
+            guard.http_only_proxy_without_https,
         )
     }
 
@@ -2833,6 +3142,7 @@ impl EndpointPool {
             latest_sig.clone(),
             &self.system_proxy_detector,
             self.request_timeout,
+            self.uses_https_endpoints,
         ) {
             Ok(clients) => clients,
             Err(err) if matches!(proxy_mode, ProxyMode::SystemProxy) => {
@@ -2900,6 +3210,7 @@ impl EndpointPool {
 
         let detector = self.system_proxy_detector.clone();
         let timeout = self.request_timeout;
+        let uses_https_endpoints = self.uses_https_endpoints;
         let prepared = tokio::task::spawn_blocking(move || {
             let latest_sig = detector.current_signature();
             if current_sig == latest_sig {
@@ -2910,6 +3221,7 @@ impl EndpointPool {
                 latest_sig.clone(),
                 &detector,
                 timeout,
+                uses_https_endpoints,
             ) {
                 Ok(clients) => clients,
                 Err(err) if matches!(proxy_mode, ProxyMode::SystemProxy) => {
@@ -3287,9 +3599,12 @@ impl EndpointPool {
         let fallback_rate_limit_until = fallback_client
             .as_ref()
             .and_then(|_| self.active_rate_limit_until(true));
-        let (active_proxy_mode, active_sys_sig, pac_only) = self.snapshot_proxy_context();
+        let (active_proxy_mode, active_sys_sig, pac_only, http_only_without_https) =
+            self.snapshot_proxy_context();
         let pac_only_sys_proxy =
             matches!(active_proxy_mode, ProxyMode::SystemProxy) && pac_only;
+        let http_only_sys_proxy =
+            matches!(active_proxy_mode, ProxyMode::SystemProxy) && http_only_without_https;
         let non_win_missing_sys_proxy = cfg!(not(windows))
             && matches!(active_proxy_mode, ProxyMode::SystemProxy)
             && active_sys_sig.is_none();
@@ -3503,6 +3818,11 @@ impl EndpointPool {
                                 let err_msg = if pac_only_sys_proxy {
                                     format!(
                                         "系统仅配置了 PAC 自动代理（当前暂不支持 PAC 脚本解析，已按直连运行；请在系统代理中开启静态端口或改用「固定自定义代理地址」）：{}",
+                                        primary_err
+                                    )
+                                } else if http_only_sys_proxy {
+                                    format!(
+                                        "仅检测到 HTTP_PROXY，未配置 HTTPS_PROXY / ALL_PROXY，当前 HTTPS 节点按直连运行（请在系统代理或环境变量补全 HTTPS_PROXY / ALL_PROXY，或改用「固定自定义代理地址」）：{}",
                                         primary_err
                                     )
                                 } else if non_win_missing_sys_proxy {
@@ -4142,6 +4462,10 @@ impl EndpointPool {
         let mut all_errors = primary_errors;
         if let Some(sys_errors) = fallback_transport_errors {
             all_errors.extend(sys_errors);
+        } else if fallback_proxy_client.is_none() {
+            if let Some(reason) = self.snapshot_fallback_fault_reason() {
+                all_errors.push(reason);
+            }
         }
         Err(BinanceNetError::AllEndpointsFailed(all_errors.join("; ")))
     }
@@ -4588,19 +4912,28 @@ mod proxy_client_tests {
         .expect("clients");
 
         let url = format!("http://{primary_addr}/test");
+        let post_clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_secs(3),
+            None,
+            true,
+        )
+        .expect("post clients");
+        let post_resp = post_clients
+            .send_request_with_fallback(&url, |c| c.post(&url).body("{}"))
+            .await
+            .expect("POST 451 should not double-send");
+        assert_eq!(post_resp.status().as_u16(), 451);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
         let get_resp = clients
             .send_request_with_fallback(&url, |c| c.get(&url))
             .await
             .expect("GET 451 should fall back to proxy");
         assert_eq!(get_resp.status().as_u16(), 200);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
-
-        let post_resp = clients
-            .send_request_with_fallback(&url, |c| c.post(&url).body("{}"))
-            .await
-            .expect("POST 451 should not double-send");
-        assert_eq!(post_resp.status().as_u16(), 451);
-        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert!(clients.prefer_fallback_active());
     }
 
     #[tokio::test]
@@ -6053,5 +6386,154 @@ mod response_limit_tests {
             elapsed < Duration::from_secs(2),
             "timed out subprocess must not block for 10s (elapsed={elapsed:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_627_send_request_with_fallback_451_updates_prefer_fallback() {
+        use std::sync::atomic::AtomicUsize;
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind primary");
+        let primary_addr = primary_listener.local_addr().expect("primary addr");
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let p_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = primary_listener.accept().await {
+                let h = p_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 451 Unavailable For Legal Reasons\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let fb_hits = proxy_hits.clone();
+        let fb_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let h = fb_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_secs(3),
+            None,
+            true,
+        )
+        .expect("clients");
+
+        let url = format!("http://{primary_addr}/test");
+        let r1 = clients
+            .send_request_with_fallback(&url, |c| c.get(&url))
+            .await
+            .expect("first GET 451 falls back");
+        assert_eq!(r1.status().as_u16(), 200);
+        assert!(
+            clients.prefer_fallback_active(),
+            "send_with_policy 451 fallback success must activate prefer_fallback"
+        );
+        let p_before = primary_hits.load(Ordering::SeqCst);
+        let r2 = clients
+            .send_request_with_fallback(&url, |c| c.get(&url))
+            .await
+            .expect("second GET uses sticky fallback");
+        assert_eq!(r2.status().as_u16(), 200);
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            p_before,
+            "second GET must skip 451 primary when prefer_fallback is active"
+        );
+        p_srv.abort();
+        fb_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_627_http_only_proxy_does_not_claim_via_proxy_for_https() {
+        let http_only_resolved = ResolvedSystemProxy {
+            http_proxy: Some("http://127.0.0.1:7890".to_string()),
+            signature: Some("http=http://127.0.0.1:7890".to_string()),
+            ..ResolvedSystemProxy::default()
+        };
+        let pool = EndpointPool::new_with_resolved_proxy_detector_for_test(
+            vec!["https://fapi.binance.com".to_string()],
+            ProxyMode::SystemProxy,
+            Duration::from_secs(2),
+            Arc::new(move || http_only_resolved.clone()),
+        )
+        .expect("pool");
+        let snapshot = pool.state.read().await;
+        assert!(
+            !snapshot[0].via_proxy,
+            "HTTP_PROXY-only config must NOT falsely report via_proxy=true for https:// endpoints"
+        );
+    }
+
+    #[test]
+    fn test_issue_627_kde_kioslaverc_and_android_system_proxy_detection() {
+        let kde_manual = r#"
+[General]
+ShowIcons=true
+
+[Proxy Settings]
+ProxyType=1
+httpProxy=http://127.0.0.1 80
+httpsProxy=https://[::1] 443
+socksProxy=127.0.0.1 1080
+NoProxyFor=localhost,127.0.0.1,*.local
+"#;
+        let kde_parsed = parse_linux_kde_kioslaverc(kde_manual).expect("kde manual proxy");
+        assert_eq!(kde_parsed.http, Some(("127.0.0.1".into(), 80)));
+        assert_eq!(kde_parsed.https, Some(("::1".into(), 443)));
+        assert_eq!(kde_parsed.socks, Some(("127.0.0.1".into(), 1080)));
+        assert_eq!(kde_parsed.ignore_hosts, vec!["localhost", "127.0.0.1", "*.local"]);
+
+        let kde_pac = r#"
+[Proxy Settings]
+ProxyType=2
+Proxy Config Script=http://127.0.0.1:7890/pac.js
+"#;
+        let kde_pac_parsed = parse_linux_kde_kioslaverc(kde_pac).expect("kde pac");
+        assert_eq!(
+            kde_pac_parsed.pac_url.as_deref(),
+            Some("http://127.0.0.1:7890/pac.js")
+        );
+
+        let android_resolved = resolve_system_proxy_with_all_sources(
+            |_| None,
+            || None,
+            || None,
+            || None,
+            || {
+                Some(AndroidSystemProxySnapshot {
+                    https_proxy: Some("http://192.168.1.10:7890".into()),
+                    http_proxy: Some("http://192.168.1.10:7890".into()),
+                    all_proxy: None,
+                    pac_url: None,
+                    bypass_rules: vec!["localhost".into()],
+                })
+            },
+        );
+        assert!(android_resolved.has_https_or_all_proxy());
+        assert_eq!(
+            android_resolved.https_proxy.as_deref(),
+            Some("http://192.168.1.10:7890")
+        );
+        assert_eq!(android_resolved.bypass_rules, vec!["localhost"]);
     }
 }

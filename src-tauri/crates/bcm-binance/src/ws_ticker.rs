@@ -169,12 +169,17 @@ fn configure_ws_tcp_stream(tcp: &TcpStream) {
     let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
 }
 
-/// Clears the sticky WS fallback-proxy preference (e.g. when proxy settings or OS proxy change).
-pub fn reset_ws_prefer_fallback_proxy() {
+/// Clears cached OS system proxy resolution in `ws_ticker` without discarding sticky fallback state.
+pub(crate) fn reset_ws_resolved_proxy_cache() {
     WS_PROXY_RESET_EPOCH.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut cache) = WS_RESOLVED_PROXY_CACHE.write() {
         *cache = None;
     }
+}
+
+/// Clears the sticky WS fallback-proxy preference (e.g. when proxy settings or OS proxy change).
+pub fn reset_ws_prefer_fallback_proxy() {
+    reset_ws_resolved_proxy_cache();
     WS_PREFER_FALLBACK_PROXY.store(false, Ordering::Relaxed);
     WS_FALLBACK_SET_EPOCH_SECS.store(0, Ordering::Relaxed);
     let mut guard = WS_FALLBACK_PROXY_SIG
@@ -202,6 +207,10 @@ pub struct FuturesWsStatus {
     pub last_frame_at_ms: Option<i64>,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub reconnect_count: u64,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub dropped_frames: u64,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub resync_seq: u64,
 }
 
 /// Connection and packet-reception telemetry for the full-market anomaly & liquidation WS stream.
@@ -224,6 +233,8 @@ pub struct AnomalyWsStatus {
     pub total_frames: u64,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub total_liq_events: u64,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub dropped_events: u64,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -253,15 +264,21 @@ pub fn sanitize_ws_error_with_context(raw_err: &str, stream_label: &str) -> Stri
     let lower = raw_err.to_ascii_lowercase();
     if lower.contains("redacted") {
         "代理凭据已加密保护或解密失败，请在「免梯网络」重新保存代理".to_string()
-    } else if lower.contains("unsupported proxy scheme")
+    } else if lower.contains("invalid android system")
+        || lower.contains("unsupported proxy scheme")
         || lower.contains("invalid proxy url")
         || lower.contains("invalid system proxy")
         || lower.contains("invalid windows registry proxy")
         || lower.contains("proxy url is empty")
         || lower.contains("proxy url missing host")
         || lower.contains("missing port")
+        || lower.contains("missing explicit port")
     {
         "代理地址配置无效，请在「免梯网络」检查代理设置".to_string()
+    } else if lower.contains("pac-only") {
+        "直连超时且系统仅配置 PAC 代理（暂不支持 PAC 脚本解析，请改用静态系统代理或自定义代理）".to_string()
+    } else if lower.contains("only http_proxy is set") {
+        "直连超时且仅配置 HTTP_PROXY（未设 HTTPS_PROXY/ALL_PROXY，WSS 无法走代理）".to_string()
     } else if lower.contains("no fallback proxy") {
         "直连超时且未检测到可用系统代理".to_string()
     } else if lower.contains("proxy") && lower.contains("timed out") {
@@ -526,6 +543,52 @@ fn update_futures_status_if_active(
     }
 }
 
+fn forward_futures_ws_event(
+    ev: FuturesWsEvent,
+    tx: &mpsc::Sender<FuturesWsEvent>,
+    status_tx: Option<&watch::Sender<FuturesWsStatus>>,
+    cancel: &CancellationToken,
+    last_drop_log: &mut Option<Instant>,
+    last_resync_bump: &mut Option<Instant>,
+) -> bool {
+    let needs_resync = matches!(ev, FuturesWsEvent::Kline { .. } | FuturesWsEvent::Depth(_));
+    match tx.try_send(ev) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let log_due = last_drop_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if log_due {
+                *last_drop_log = Some(Instant::now());
+                eprintln!(
+                    "[bcm-binance] futures market WS channel full, dropping frame (needs_resync={needs_resync})"
+                );
+            }
+            let resync_due = needs_resync
+                && last_resync_bump.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+            if resync_due {
+                *last_resync_bump = Some(Instant::now());
+            }
+            // Only wake status watchers at most once per second (or on resync trigger) to avoid
+            // saturating the status channel / IPC during a burst of dropped frames.
+            if resync_due || log_due {
+                update_futures_status_if_active(status_tx, cancel, |st| {
+                    st.dropped_frames = st.dropped_frames.saturating_add(1);
+                    if resync_due {
+                        st.resync_seq = st.resync_seq.saturating_add(1);
+                    }
+                });
+            } else if let Some(tx_st) = status_tx {
+                if !cancel.is_cancelled() {
+                    tx_st.send_modify(|st| {
+                        st.dropped_frames = st.dropped_frames.saturating_add(1);
+                    });
+                }
+            }
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 pub fn spawn_futures_market_ws_stream_with_idle_and_status(
     ws_urls: Vec<String>,
     proxy_mode: ProxyMode,
@@ -549,6 +612,8 @@ pub fn spawn_futures_market_ws_stream_with_idle_and_status(
         let ping_write_timeout = Duration::from_secs(2).min(idle_rotate);
         let mut had_disconnected = false;
         let sticky_proxy = WsProxyStickyState::new();
+        let mut last_drop_log: Option<Instant> = None;
+        let mut last_resync_bump: Option<Instant> = None;
 
         while !cancel.is_cancelled() {
             let target_url = &ws_urls[idx % ws_urls.len()];
@@ -649,10 +714,15 @@ pub fn spawn_futures_market_ws_stream_with_idle_and_status(
                                     update_futures_status_if_active(status_tx.as_ref(), &cancel, |st| {
                                         st.last_frame_at_ms = Some(now_ms);
                                     });
-                                    match tx.try_send(ev) {
-                                        Ok(()) => {}
-                                        Err(mpsc::error::TrySendError::Full(_)) => {}
-                                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                    if !forward_futures_ws_event(
+                                        ev,
+                                        &tx,
+                                        status_tx.as_ref(),
+                                        &cancel,
+                                        &mut last_drop_log,
+                                        &mut last_resync_bump,
+                                    ) {
+                                        return;
                                     }
                                 }
                             }
@@ -668,10 +738,15 @@ pub fn spawn_futures_market_ws_stream_with_idle_and_status(
                                         update_futures_status_if_active(status_tx.as_ref(), &cancel, |st| {
                                             st.last_frame_at_ms = Some(now_ms);
                                         });
-                                        match tx.try_send(ev) {
-                                            Ok(()) => {}
-                                            Err(mpsc::error::TrySendError::Full(_)) => {}
-                                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                        if !forward_futures_ws_event(
+                                            ev,
+                                            &tx,
+                                            status_tx.as_ref(),
+                                            &cancel,
+                                            &mut last_drop_log,
+                                            &mut last_resync_bump,
+                                        ) {
+                                            return;
                                         }
                                     }
                                 }
@@ -937,14 +1012,23 @@ async fn process_anomaly_payload(
     update_status_if_active(status_tx, cancel, |st| {
         st.total_frames = st.total_frames.saturating_add(1);
         st.last_frame_at_ms = Some(now_ms);
-        if is_liq {
-            st.total_liq_events = st.total_liq_events.saturating_add(1);
-            st.last_liq_at_ms = Some(now_ms);
-        }
     });
     if let Some(ev) = parsed {
         match tx.try_send(ev) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Ok(()) => {
+                if is_liq {
+                    update_status_if_active(status_tx, cancel, |st| {
+                        st.total_liq_events = st.total_liq_events.saturating_add(1);
+                        st.last_liq_at_ms = Some(now_ms);
+                    });
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                eprintln!("[bcm-binance] anomaly WS channel full, dropping parsed event");
+                update_status_if_active(status_tx, cancel, |st| {
+                    st.dropped_events = st.dropped_events.saturating_add(1);
+                });
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 update_status_if_active(status_tx, cancel, |st| {
                     st.connected = false;
@@ -1394,11 +1478,12 @@ fn parse_proxy_url_spec(proxy_url: &str) -> Result<ProxySpec, String> {
         .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "proxy url missing host".to_string())?;
-    let port = parsed.port().unwrap_or(match scheme {
-        ProxyScheme::Http => 8080,
-        ProxyScheme::Https => 443,
-        ProxyScheme::Socks5 => 1080,
-    });
+    if !crate::endpoints::has_explicit_valid_proxy_port(trimmed) {
+        return Err("proxy url missing explicit port".to_string());
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "proxy url missing explicit port".to_string())?;
     let (username, password) = if !parsed.username().is_empty() || parsed.password().is_some() {
         (
             Some(zeroize::Zeroizing::new(percent_decode_str(parsed.username()))),
@@ -1922,24 +2007,54 @@ fn system_proxy_spec_from_resolved(
     if resolved.should_bypass_url(target_url) {
         return Ok(None);
     }
-    if let Some(candidate) = [
-        resolved.https_proxy.as_deref(),
-        resolved.http_proxy.as_deref(),
-        resolved.all_proxy.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .next()
-    {
+    let lower_target = target_url.trim().to_ascii_lowercase();
+    let candidate = if lower_target.starts_with("wss://") || lower_target.starts_with("https://") {
+        resolved
+            .https_proxy
+            .as_deref()
+            .or(resolved.all_proxy.as_deref())
+    } else if lower_target.starts_with("ws://") || lower_target.starts_with("http://") {
+        resolved
+            .http_proxy
+            .as_deref()
+            .or(resolved.all_proxy.as_deref())
+    } else {
+        resolved
+            .https_proxy
+            .as_deref()
+            .or(resolved.http_proxy.as_deref())
+            .or(resolved.all_proxy.as_deref())
+    };
+    if let Some(candidate) = candidate {
         return parse_proxy_url_spec(candidate).map(Some);
     }
     Ok(None)
 }
 
-async fn connect_ws_system_proxy_with_spec(
+fn system_proxy_missing_reason(
+    resolved: &crate::endpoints::ResolvedSystemProxy,
+    target_url: &str,
+) -> Option<String> {
+    if resolved.is_pac_only() {
+        Some("direct ws connect failed and system proxy is PAC-only".to_string())
+    } else if resolved.has_http_only_proxy()
+        && (target_url.trim().to_ascii_lowercase().starts_with("wss://")
+            || target_url.trim().to_ascii_lowercase().starts_with("https://"))
+    {
+        Some(
+            "direct ws connect failed and only HTTP_PROXY is set without HTTPS_PROXY/ALL_PROXY"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+async fn connect_ws_system_proxy_with_spec_and_reason(
     target_url: &str,
     timeout_dur: Duration,
     spec_res: Result<Option<ProxySpec>, String>,
+    missing_reason: Option<String>,
 ) -> Result<(WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, bool), String> {
     if let Some(proxy) = spec_res? {
         let ws = tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
@@ -1947,10 +2062,20 @@ async fn connect_ws_system_proxy_with_spec(
             .map_err(|_| "ws system proxy connect timed out".to_string())??;
         return Ok((ws, true));
     }
-    let ws = tokio::time::timeout(timeout_dur, connect_ws_direct(target_url))
-        .await
-        .map_err(|_| "ws connect timed out".to_string())??;
-    Ok((ws, false))
+    match tokio::time::timeout(timeout_dur, connect_ws_direct(target_url)).await {
+        Ok(Ok(ws)) => Ok((ws, false)),
+        Ok(Err(err)) => Err(missing_reason.unwrap_or(err)),
+        Err(_) => Err(missing_reason.unwrap_or_else(|| "ws connect timed out".to_string())),
+    }
+}
+
+#[cfg(test)]
+async fn connect_ws_system_proxy_with_spec(
+    target_url: &str,
+    timeout_dur: Duration,
+    spec_res: Result<Option<ProxySpec>, String>,
+) -> Result<(WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, bool), String> {
+    connect_ws_system_proxy_with_spec_and_reason(target_url, timeout_dur, spec_res, None).await
 }
 
 async fn cached_resolve_system_proxy_async() -> crate::endpoints::ResolvedSystemProxy {
@@ -1978,6 +2103,7 @@ async fn connect_ws_direct_first_with_sticky_state(
     cur_sig: Option<String>,
     cur_proxy: Option<ProxySpec>,
     sticky: &WsProxyStickyState,
+    no_proxy_reason: Option<String>,
 ) -> Result<(WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, bool), String> {
     let mut tried_proxy_first = false;
     if cur_proxy.is_none() {
@@ -2011,7 +2137,8 @@ async fn connect_ws_direct_first_with_sticky_state(
         }
         return res.map(|ws| (ws, true));
     }
-    Err("direct ws connect failed and no fallback proxy configured".into())
+    Err(no_proxy_reason
+        .unwrap_or_else(|| "direct ws connect failed and no fallback proxy configured".into()))
 }
 
 #[cfg(test)]
@@ -2088,13 +2215,23 @@ async fn connect_ws_with_optional_proxy_state(
         ProxyMode::SystemProxy => {
             let resolved = cached_resolve_system_proxy_async().await;
             let spec_res = system_proxy_spec_from_resolved(&resolved, target_url);
-            connect_ws_system_proxy_with_spec(target_url, timeout_dur, spec_res).await
+            let missing_reason = system_proxy_missing_reason(&resolved, target_url);
+            connect_ws_system_proxy_with_spec_and_reason(
+                target_url,
+                timeout_dur,
+                spec_res,
+                missing_reason,
+            )
+            .await
         }
         ProxyMode::DirectFirstAuto => {
             let resolved = cached_resolve_system_proxy_async().await;
-            let cur_proxy = system_proxy_spec_from_resolved(&resolved, target_url)
-                .ok()
-                .flatten();
+            let (cur_proxy, no_proxy_reason) =
+                match system_proxy_spec_from_resolved(&resolved, target_url) {
+                    Ok(Some(spec)) => (Some(spec), None),
+                    Ok(None) => (None, system_proxy_missing_reason(&resolved, target_url)),
+                    Err(err) => (None, Some(err)),
+                };
             connect_ws_direct_first_with_sticky_state(
                 target_url,
                 Duration::from_secs(3),
@@ -2102,6 +2239,7 @@ async fn connect_ws_with_optional_proxy_state(
                 resolved.signature,
                 cur_proxy,
                 sticky,
+                no_proxy_reason,
             )
             .await
         }
@@ -3926,5 +4064,135 @@ mod tests {
         // Global reset clears s2 via epoch
         reset_ws_prefer_fallback_proxy();
         assert!(!s2.is_preferring_for(&sig));
+    }
+
+    #[test]
+    fn test_issue_627_ws_custom_proxy_port_and_http_only_proxy() {
+        assert!(
+            parse_proxy_url_spec("http://127.0.0.1").is_err(),
+            "ws_ticker parse_proxy_url_spec must require explicit port just like endpoints.rs"
+        );
+        let p80 = parse_proxy_url_spec("http://127.0.0.1:80").expect("explicit :80 must succeed");
+        assert_eq!(p80.port, 80);
+        let p443 = parse_proxy_url_spec("https://127.0.0.1:443").expect("explicit :443 must succeed");
+        assert_eq!(p443.port, 443);
+        let http_only = crate::endpoints::ResolvedSystemProxy {
+            http_proxy: Some("http://127.0.0.1:7890".to_string()),
+            signature: Some("http=http://127.0.0.1:7890".to_string()),
+            ..crate::endpoints::ResolvedSystemProxy::default()
+        };
+        let wss_spec =
+            system_proxy_spec_from_resolved(&http_only, "wss://fstream.binance.com/ws/!forceOrder@arr")
+                .expect("http-only resolved must not error");
+        assert!(
+            wss_spec.is_none(),
+            "HTTP_PROXY alone must NOT route wss:// when HTTPS_PROXY/ALL_PROXY is unset (align with reqwest)"
+        );
+        let ws_spec = system_proxy_spec_from_resolved(&http_only, "ws://127.0.0.1:9000/ws")
+            .expect("ws:// should resolve http_proxy");
+        assert!(ws_spec.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_issue_636_ws_anomaly_total_liq_not_inflated_when_channel_full() {
+        let (tx, _rx) = mpsc::channel::<AnomalyWsEvent>(1);
+        let (status_tx, status_rx) = watch::channel(AnomalyWsStatus::default());
+        let cancel = CancellationToken::new();
+        let frame = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000001000,"o":{"s":"BTCUSDT","S":"SELL","X":"FILLED","l":"1.5","ap":"50000","T":1700000001000}}}"#;
+
+        let out1 = process_anomaly_payload(frame, 100_000.0, &tx, Some(&status_tx), &cancel).await;
+        assert!(matches!(out1, AnomalyPayloadOutcome::ParsedEvent));
+        let out2 = process_anomaly_payload(frame, 100_000.0, &tx, Some(&status_tx), &cancel).await;
+        assert!(matches!(out2, AnomalyPayloadOutcome::ParsedEvent));
+
+        let st = status_rx.borrow().clone();
+        assert_eq!(
+            st.total_liq_events, 1,
+            "total_liq_events must only count events actually enqueued, not dropped events"
+        );
+        assert_eq!(
+            st.dropped_events, 1,
+            "dropped_events must record exact full-channel drops"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_627_and_636_ws_direct_first_invalid_error_and_futures_dropped_frames() {
+        // 1) DirectFirstAuto surfaces invalid_error instead of swallowing it as "no fallback proxy"
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let invalid_resolved = crate::endpoints::ResolvedSystemProxy {
+            invalid_error: Some("invalid system proxy env HTTPS_PROXY".into()),
+            ..crate::endpoints::ResolvedSystemProxy::default()
+        };
+        let no_proxy_reason = system_proxy_spec_from_resolved(
+            &invalid_resolved,
+            &format!("ws://{dead_addr}/ws"),
+        )
+        .err();
+        let sticky = WsProxyStickyState::new();
+        let err = match connect_ws_direct_first_with_sticky_state(
+            &format!("ws://{dead_addr}/ws"),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            None,
+            None,
+            &sticky,
+            no_proxy_reason,
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("must fail when direct dead and proxy invalid"),
+        };
+        assert!(
+            err.contains("invalid system proxy"),
+            "DirectFirstAuto must preserve invalid_error when direct fails, got: {err}"
+        );
+        let ui_msg = sanitize_ws_error(&err);
+        assert!(ui_msg.contains("配置无效"), "got: {ui_msg}");
+
+        // 2) forward_futures_ws_event records dropped_frames & resync_seq on full channel
+        let (tx, _rx) = mpsc::channel::<FuturesWsEvent>(1);
+        let (st_tx, st_rx) = watch::channel(FuturesWsStatus::default());
+        let cancel = CancellationToken::new();
+        let mut last_log = None;
+        let mut last_resync = None;
+        let depth_ev = FuturesWsEvent::Depth(bcm_core::OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            bids: Vec::new(),
+            asks: Vec::new(),
+            updated_at_ms: 1,
+        });
+        assert!(forward_futures_ws_event(
+            depth_ev.clone(),
+            &tx,
+            Some(&st_tx),
+            &cancel,
+            &mut last_log,
+            &mut last_resync
+        ));
+        assert!(forward_futures_ws_event(
+            depth_ev.clone(),
+            &tx,
+            Some(&st_tx),
+            &cancel,
+            &mut last_log,
+            &mut last_resync
+        ));
+        // Second drop within 1s debounces resync_seq at 1 instead of bursting REST backfills
+        assert!(forward_futures_ws_event(
+            depth_ev,
+            &tx,
+            Some(&st_tx),
+            &cancel,
+            &mut last_log,
+            &mut last_resync
+        ));
+        let st = st_rx.borrow().clone();
+        assert_eq!(st.dropped_frames, 2);
+        assert_eq!(st.resync_seq, 1);
     }
 }

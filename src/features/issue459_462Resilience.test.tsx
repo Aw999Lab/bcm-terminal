@@ -350,6 +350,8 @@ describe('issues #459 & #462 resilience regressions', () => {
         connected_at_ms: 1000,
         last_frame_at_ms: Date.now() - 30_000,
         reconnect_count: 0,
+        dropped_frames: 0,
+        resync_seq: 0,
       });
     });
 

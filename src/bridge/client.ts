@@ -506,6 +506,7 @@ const rawDefaultBridge: BcmBridge = {
       last_liq_at_ms: now - 15_000,
       total_frames: 120,
       total_liq_events: 4,
+      dropped_events: 0,
     };
   },
 
@@ -635,6 +636,8 @@ const rawDefaultBridge: BcmBridge = {
       connected_at_ms: now - 30_000,
       last_frame_at_ms: now - 500,
       reconnect_count: 0,
+      dropped_frames: 0,
+      resync_seq: 0,
     };
   },
 

@@ -1151,6 +1151,13 @@ pub struct AppCoreState {
     pub(crate) alert_overflow_state: Arc<Mutex<AlertOverflowState>>,
     pub(crate) alert_priority_overflow_state: Arc<Mutex<AlertOverflowState>>,
     pub(crate) text_burst_flush_scheduled: Arc<AtomicBool>,
+    pub(crate) alert_persist_tx: tokio::sync::mpsc::Sender<AlertEvent>,
+    pub(crate) alert_persist_rx: Mutex<Option<tokio::sync::mpsc::Receiver<AlertEvent>>>,
+    pub(crate) anomaly_persist_spill_sem: Arc<tokio::sync::Semaphore>,
+    pub alert_dispatch_dropped_count: AtomicU64,
+    pub alert_persist_dropped_count: AtomicU64,
+    pub anomaly_persist_dropped_count: AtomicU64,
+    pub(crate) alert_drop_warned_at_ms: AtomicI64,
     pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
     pub watched_traders_op_lock: Mutex<()>,
     pub watched_traders_notify: Arc<Notify>,
@@ -2099,6 +2106,7 @@ impl AppCoreState {
         let meme_persistence_locked = meme_locked || newer_schema_locked;
 
         let backend_name = key_status.backend_name;
+        let (alert_persist_tx, alert_persist_rx) = tokio::sync::mpsc::channel(512);
         Ok(Self {
             storage_slot: StdRwLock::new(storage),
             egress_cooldowns,
@@ -2197,6 +2205,13 @@ impl AppCoreState {
             alert_overflow_state: Arc::new(Mutex::new(AlertOverflowState::default())),
             alert_priority_overflow_state: Arc::new(Mutex::new(AlertOverflowState::new_priority())),
             text_burst_flush_scheduled: Arc::new(AtomicBool::new(false)),
+            alert_persist_tx,
+            alert_persist_rx: Mutex::new(Some(alert_persist_rx)),
+            anomaly_persist_spill_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+            alert_dispatch_dropped_count: AtomicU64::new(0),
+            alert_persist_dropped_count: AtomicU64::new(0),
+            anomaly_persist_dropped_count: AtomicU64::new(0),
+            alert_drop_warned_at_ms: AtomicI64::new(0),
             watched_traders_cache: StdRwLock::new(initial_watched_traders),
             watched_traders_op_lock: Mutex::new(()),
             watched_traders_notify: Arc::new(Notify::new()),
@@ -3824,6 +3839,8 @@ impl AppCoreState {
         tauri::async_runtime::spawn(async move {
             let mut last_reconnect_count = 0u64;
             let mut last_public_reconnect_count = 0u64;
+            let mut last_market_resync_seq = 0u64;
+            let mut last_public_resync_seq = 0u64;
             let mut pending_initial_backfill = trigger_backfill_on_connect;
             let mut backfill_seq: u64 = 0;
             let active_backfill_seq = Arc::new(AtomicU64::new(0));
@@ -3842,6 +3859,8 @@ impl AppCoreState {
                 let mut st = market_st.clone();
                 st.symbol = status_sym.clone();
                 st.interval = status_int.clone();
+                st.dropped_frames = market_st.dropped_frames.saturating_add(pub_st.dropped_frames);
+                st.resync_seq = market_st.resync_seq.saturating_add(pub_st.resync_seq);
                 if pub_st.reconnecting {
                     st.reconnecting = true;
                 }
@@ -3864,14 +3883,26 @@ impl AppCoreState {
                     break;
                 }
 
+                let market_gap_resync =
+                    market_st.connected && market_st.resync_seq > last_market_resync_seq;
+                let public_gap_resync =
+                    pub_st.connected && pub_st.resync_seq > last_public_resync_seq;
+                if market_st.resync_seq > last_market_resync_seq {
+                    last_market_resync_seq = market_st.resync_seq;
+                }
+                if pub_st.resync_seq > last_public_resync_seq {
+                    last_public_resync_seq = pub_st.resync_seq;
+                }
+
                 let market_needs_backfill = should_trigger_futures_backfill(
                     market_st.connected,
                     market_st.reconnect_count,
                     last_reconnect_count,
                     pending_initial_backfill,
-                );
-                let public_needs_backfill = pub_st.connected
-                    && pub_st.reconnect_count > last_public_reconnect_count;
+                ) || market_gap_resync;
+                let public_needs_backfill = (pub_st.connected
+                    && pub_st.reconnect_count > last_public_reconnect_count)
+                    || public_gap_resync;
 
                 if market_needs_backfill || public_needs_backfill {
                     if market_needs_backfill {
@@ -5427,7 +5458,40 @@ impl AppCoreState {
         }
     }
 
+    pub(crate) fn apply_android_system_proxy_info(
+        info: tauri_plugin_bcm_android::AndroidSystemProxyInfo,
+    ) {
+        bcm_binance::set_android_system_proxy(Some(bcm_binance::AndroidSystemProxySnapshot {
+            https_proxy: info.https_proxy,
+            http_proxy: info.http_proxy,
+            all_proxy: info.all_proxy,
+            pac_url: info.pac_url,
+            bypass_rules: info.bypass_rules,
+        }));
+    }
+
+    pub async fn sync_android_system_proxy(&self, app: Option<&AppHandle>) {
+        #[cfg(target_os = "android")]
+        {
+            use tauri_plugin_bcm_android::BcmAndroidExt;
+            let app_opt = app.cloned().or_else(|| {
+                self.futures_app_handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+            });
+            if let Some(handle) = app_opt {
+                if let Ok(info) = handle.bcm_android().get_system_proxy().await {
+                    Self::apply_android_system_proxy_info(info);
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = app;
+    }
+
     pub async fn handle_android_network_change(&self) {
+        self.sync_android_system_proxy(None).await;
         let _save_guard = self.save_settings_lock.lock().await;
         let proxy_mode = self
             .get_settings_sync()
@@ -5555,6 +5619,9 @@ impl AppCoreState {
                     }
                 }
                 "networkChanged" => {
+                    if let Some(sp) = ev.system_proxy {
+                        Self::apply_android_system_proxy_info(sp);
+                    }
                     need_network_rebuild = true;
                 }
                 "appResumed" => {
@@ -5570,11 +5637,13 @@ impl AppCoreState {
                 self.sync_android_foreground_status(app).await;
             }
         } else if need_resume_sync {
+            self.sync_android_system_proxy(app).await;
             let _ = self.handle_android_resume(app).await;
         }
     }
 
     pub async fn probe_all_endpoints(&self) -> Vec<EndpointHealth> {
+        self.sync_android_system_proxy(None).await;
         let (fapi_pool, bapi_pool) = {
             let _save_guard = self.save_settings_lock.lock().await;
             self.cancel_background_proxy_probe();
@@ -5708,13 +5777,107 @@ impl AppCoreState {
         });
     }
 
+    fn ensure_alert_persist_worker_started(self: &Arc<Self>) {
+        let rx_opt = self
+            .alert_persist_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let Some(mut rx) = rx_opt else {
+            return;
+        };
+        let state_bg = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            const MAX_DRAIN_BATCH: usize = 64;
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    _ = state_bg.shutdown.cancelled() => {
+                        loop {
+                            let mut tail = Vec::new();
+                            while tail.len() < MAX_DRAIN_BATCH {
+                                match rx.try_recv() {
+                                    Ok(ev) => tail.push(ev),
+                                    Err(_) => break,
+                                }
+                            }
+                            if tail.is_empty() {
+                                break;
+                            }
+                            let storage = state_bg.active_storage();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                storage.append_alerts_ignore_batch(&tail)
+                            })
+                            .await;
+                        }
+                        break;
+                    }
+                    msg = rx.recv() => match msg {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
+                let mut batch = Vec::with_capacity(MAX_DRAIN_BATCH);
+                batch.push(first);
+                while batch.len() < MAX_DRAIN_BATCH {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                let storage = state_bg.active_storage();
+                let res = tokio::task::spawn_blocking(move || {
+                    storage.append_alerts_ignore_batch(&batch)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        eprintln!("[bcm-app] alert batch sqlite persist failed: {err}");
+                    }
+                    Err(join_err) => {
+                        eprintln!("[bcm-app] alert batch sqlite persist panicked: {join_err}");
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn record_degraded_drop_warning(&self, msg: &str) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if should_run_periodic_prune(&self.alert_drop_warned_at_ms, now_ms, 60_000) {
+            self.record_startup_warning(msg);
+        }
+    }
+
+    pub(crate) fn enqueue_alert_log_persist(self: &Arc<Self>, event: AlertEvent) {
+        self.ensure_alert_persist_worker_started();
+        if let Err(err) = self.alert_persist_tx.try_send(event) {
+            self.alert_persist_dropped_count
+                .fetch_add(1, Ordering::Relaxed);
+            eprintln!("[bcm-app] alert sqlite persist queue full/closed, dropped local alert log: {err}");
+            self.record_degraded_drop_warning(
+                "极端行情告警写入队列达到上限，部分普通历史记录已降级合并；请检查本机磁盘 I/O 或稍后查看摘要",
+            );
+        }
+    }
+
     pub fn spawn_alert_dispatch(self: &Arc<Self>, event: AlertEvent) {
+        // Persist to local SQLite immediately on a dedicated writer queue so slow/blocked
+        // outbound webhooks or saturated dispatch queues never drop local alert history.
+        self.enqueue_alert_log_persist(event.clone());
+
         if event.is_high_priority_user_alert() {
             let Ok(queue_permit) = self
                 .alert_dispatch_priority_queue_sem
                 .clone()
                 .try_acquire_owned()
             else {
+                self.alert_dispatch_dropped_count
+                    .fetch_add(1, Ordering::Relaxed);
                 eprintln!("[bcm-app] priority alert dispatch queue saturated (>64), coalescing overflow");
                 let should_spawn = self
                     .alert_priority_overflow_state
@@ -5743,7 +5906,12 @@ impl AppCoreState {
         }
 
         let Ok(queue_permit) = self.alert_dispatch_queue_sem.clone().try_acquire_owned() else {
+            self.alert_dispatch_dropped_count
+                .fetch_add(1, Ordering::Relaxed);
             eprintln!("[bcm-app] alert dispatch queue saturated (>64), coalescing into overflow summary");
+            self.record_degraded_drop_warning(
+                "极端行情外发告警队列已饱和，超限通知已自动合并为拥堵摘要，全部完整明细已保留在本地告警历史",
+            );
             let should_spawn = self
                 .alert_overflow_state
                 .lock()
@@ -5782,6 +5950,15 @@ impl AppCoreState {
         &self,
         event: &AlertEvent,
     ) -> Result<DispatchOutcome, String> {
+        let pre_storage = self.active_storage();
+        let pre_event = event.clone();
+        tokio::task::spawn_blocking(move || {
+            pre_storage.append_alerts_ignore_batch(std::slice::from_ref(&pre_event))
+        })
+        .await
+        .map_err(|e| format!("预写入告警历史任务异常: {e}"))?
+        .map_err(|e| e.to_string())?;
+
         let outcome = if self.is_sandbox() {
             DispatchOutcome::default()
         } else {
@@ -5855,12 +6032,16 @@ impl AppCoreState {
             .iter()
             .map(|c| c.label_zh().to_string())
             .collect();
-        let storage = self.active_storage();
-        let event_owned = event.clone();
-        tokio::task::spawn_blocking(move || storage.append_alert(&event_owned, &delivered_names))
+        if !delivered_names.is_empty() {
+            let storage = self.active_storage();
+            let event_owned = event.clone();
+            tokio::task::spawn_blocking(move || {
+                storage.update_alert_delivered_channels(&event_owned, &delivered_names)
+            })
             .await
-            .map_err(|e| format!("写入告警历史任务异常: {e}"))?
+            .map_err(|e| format!("更新告警触达通道任务异常: {e}"))?
             .map_err(|e| e.to_string())?;
+        }
         Ok(outcome)
     }
 
@@ -7845,7 +8026,24 @@ enum UpdaterProxyStrategy {
 
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 fn has_effective_system_proxy() -> bool {
-    bcm_binance::has_usable_static_system_proxy()
+    bcm_binance::has_usable_https_system_proxy()
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+fn plan_download_fallback_strategy(
+    proxy_mode: &ProxyMode,
+    used_strategy: &UpdaterProxyStrategy,
+    has_sys_proxy: bool,
+    retryable: bool,
+) -> Option<UpdaterProxyStrategy> {
+    if !retryable || !matches!(proxy_mode, ProxyMode::DirectFirstAuto) {
+        return None;
+    }
+    match used_strategy {
+        UpdaterProxyStrategy::Direct if has_sys_proxy => Some(UpdaterProxyStrategy::System),
+        UpdaterProxyStrategy::System => Some(UpdaterProxyStrategy::Direct),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -8172,7 +8370,7 @@ fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
             if let Some(ref err) = resolved.invalid_error {
                 return Err(format!("系统代理配置无效：{err}"));
             }
-            resolved.has_static_proxy().then(|| resolved.clone())
+            resolved.has_https_or_all_proxy().then(|| resolved.clone())
         } else {
             None
         }
@@ -8625,16 +8823,18 @@ pub async fn install_app_update(
             if state.is_tray_available() && app.tray_by_id("main-tray").is_none() {
                 let _ = crate::ensure_desktop_tray(&app, state.shutdown.clone());
             }
-            let can_fallback = used_strategy == UpdaterProxyStrategy::Direct
-                && has_sys_proxy
-                && is_retryable_download_error(&err, finished_download);
-            if !can_fallback {
+            let Some(fallback_strategy) = plan_download_fallback_strategy(
+                &proxy_mode,
+                &used_strategy,
+                has_sys_proxy,
+                is_retryable_download_error(&err, finished_download),
+            ) else {
                 return Err(sanitize_error_for_ui(&format_updater_error_zh_with_phase(
                     "下载并安装更新失败",
                     &err,
                     finished_download,
                 )));
-            }
+            };
             let _ = app.emit(
                 "app-update-progress",
                 AppUpdateProgress {
@@ -8646,7 +8846,7 @@ pub async fn install_app_update(
             let (Some(fallback_update), _) = sanitize_ui_result(
                 check_desktop_updater_with_passes(
                     &app,
-                    vec![UpdaterProxyStrategy::System],
+                    vec![fallback_strategy.clone()],
                     None,
                     Some(state.shutdown.clone()),
                 )
@@ -8668,6 +8868,10 @@ pub async fn install_app_update(
                         done,
                     ))
                 })?;
+            state.prefer_system_updater.store(
+                fallback_strategy == UpdaterProxyStrategy::System,
+                Ordering::SeqCst,
+            );
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -12240,8 +12444,8 @@ mod tests {
     fn test_updater_plan_passes_direct_first_and_proxy_validation() {
         assert_eq!(
             has_effective_system_proxy(),
-            bcm_binance::has_usable_static_system_proxy(),
-            "has_effective_system_proxy must reflect actual usable static proxy detection"
+            bcm_binance::has_usable_https_system_proxy(),
+            "has_effective_system_proxy must reflect actual usable HTTPS system proxy detection"
         );
         assert_eq!(
             plan_updater_passes(&ProxyMode::DirectFirstAuto, false).unwrap(),
@@ -16389,6 +16593,7 @@ mod tests {
                     reason: Some("user_stopped".into()),
                     transport: None,
                     foreground_service_active: Some(false),
+                    system_proxy: None,
                 }],
             )
             .await;
@@ -16413,6 +16618,7 @@ mod tests {
                     reason: Some("timeout_data_sync_6h".into()),
                     transport: None,
                     foreground_service_active: Some(false),
+                    system_proxy: None,
                 }],
             )
             .await;
@@ -17758,6 +17964,116 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "cg_secret_99999"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_636_alert_sqlite_persists_before_slow_webhook_and_on_saturation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hook");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"code\":0,\"msg\":\"ok\"}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory state"));
+        state
+            .save_secret_sync("feishu_webhook", &format!("http://{addr}/hook"))
+            .expect("save webhook");
+        let mut settings = state.get_settings_sync().expect("settings");
+        settings.feishu_enabled = true;
+        settings.text_cooldown_secs = Some(0);
+        state.save_settings_sync(settings).expect("save settings");
+
+        // Enqueue 72 alerts (> 64 queue cap) while webhooks take 3s each
+        for i in 0..72 {
+            state.spawn_alert_dispatch(AlertEvent {
+                id: format!("slow-hook-{i}"),
+                category: AlertCategory::MarketAnomaly,
+                severity: AlertSeverity::Important,
+                cooldown_key: format!("elf:SLOW{i}USDT:rapid_move"),
+                title: format!("SLOW_{i}"),
+                summary: "extreme dump".into(),
+                symbol: Some(format!("SLOW{i}USDT")),
+                timestamp_ms: 1_700_000_000_000 + i,
+            });
+        }
+
+        // Wait up to 600ms (well before the 3s webhook completes!) and check local SQLite history
+        let deadline = Instant::now() + Duration::from_millis(600);
+        let mut persisted_count = 0usize;
+        while Instant::now() < deadline {
+            let alerts = state.list_alerts_sync(200).expect("list alerts");
+            persisted_count = alerts
+                .iter()
+                .filter(|a| a.event.id.starts_with("slow-hook-"))
+                .count();
+            if persisted_count == 72 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            persisted_count, 72,
+            "all 72 alerts (including overflowed >64 and those waiting on 3s webhooks) must be persisted to SQLite immediately"
+        );
+        assert_eq!(
+            state.alert_dispatch_dropped_count.load(Ordering::Relaxed),
+            8,
+            "overflowed 8 outbound alerts (>64) must increment alert_dispatch_dropped_count"
+        );
+        srv.abort();
+    }
+
+    #[test]
+    fn test_issue_627_updater_bidirectional_download_fallback_under_direct_first_auto() {
+        assert_eq!(
+            plan_download_fallback_strategy(
+                &ProxyMode::DirectFirstAuto,
+                &UpdaterProxyStrategy::Direct,
+                true,
+                true,
+            ),
+            Some(UpdaterProxyStrategy::System)
+        );
+        assert_eq!(
+            plan_download_fallback_strategy(
+                &ProxyMode::DirectFirstAuto,
+                &UpdaterProxyStrategy::System,
+                true,
+                true,
+            ),
+            Some(UpdaterProxyStrategy::Direct),
+            "DirectFirstAuto must support System -> Direct download fallback when proxy drops mid-download"
+        );
+        assert_eq!(
+            plan_download_fallback_strategy(
+                &ProxyMode::SystemProxy,
+                &UpdaterProxyStrategy::System,
+                true,
+                true,
+            ),
+            None,
+            "SystemProxy must NEVER fall back to Direct during download"
+        );
+        assert_eq!(
+            plan_download_fallback_strategy(
+                &ProxyMode::DirectFirstAuto,
+                &UpdaterProxyStrategy::System,
+                true,
+                false,
+            ),
+            None
         );
     }
 }

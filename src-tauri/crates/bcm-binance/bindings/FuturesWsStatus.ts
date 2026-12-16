@@ -3,4 +3,4 @@
 /**
  * Live connection status and reconnect telemetry for the active per-symbol futures WS streams.
  */
-export type FuturesWsStatus = { symbol: string, interval: string, connected: boolean, reconnecting: boolean, using_proxy: boolean, active_endpoint: string, last_error: string | null, connected_at_ms: number | null, last_frame_at_ms: number | null, reconnect_count: number, };
+export type FuturesWsStatus = { symbol: string, interval: string, connected: boolean, reconnecting: boolean, using_proxy: boolean, active_endpoint: string, last_error: string | null, connected_at_ms: number | null, last_frame_at_ms: number | null, reconnect_count: number, dropped_frames: number, resync_seq: number, };

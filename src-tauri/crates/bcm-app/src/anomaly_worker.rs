@@ -4,7 +4,7 @@ use bcm_anomaly::{
     FundingRateRankItem, LiquidationOrderTick, PriceAlertRule, ShortTermElfEngine,
 };
 use bcm_binance::{AnomalyWsEvent, AnomalyWsStatus, BinanceNetError};
-use bcm_core::TickerTick;
+use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, TickerTick};
 use bcm_storage::Storage;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -514,17 +514,44 @@ fn enqueue_anomaly_persist(
         triggered_updates,
     }) {
         let batch = err.into_inner();
-        eprintln!("[bcm-app] anomaly persist queue full/closed, spilling triggered_updates fallback");
-        if !batch.triggered_updates.is_empty() {
+        let dropped_items = batch.items.len();
+        let dropped_updates = batch.triggered_updates.len();
+        if let Ok(permit) = state.anomaly_persist_spill_sem.clone().try_acquire_owned() {
+            eprintln!(
+                "[bcm-app] anomaly persist queue full/closed, using bounded spill (items={dropped_items}, updates={dropped_updates})"
+            );
             let st = state.clone();
-            let updates = batch.triggered_updates;
             drop(tokio::task::spawn_blocking(move || {
-                if let Err(db_err) = st.persist_price_alert_rules_triggered_to_storage(&updates) {
-                    eprintln!(
-                        "[bcm-app] anomaly_worker fallback failed to persist triggered price alert rules: {db_err}"
-                    );
+                let _permit = permit;
+                if !batch.items.is_empty() {
+                    if let Err(db_err) = st.active_storage().append_elf_anomalies_batch(&batch.items)
+                    {
+                        eprintln!(
+                            "[bcm-app] anomaly_worker spill failed to persist elf_anomalies batch: {db_err}"
+                        );
+                    }
+                }
+                if !batch.triggered_updates.is_empty() {
+                    if let Err(db_err) =
+                        st.persist_price_alert_rules_triggered_to_storage(&batch.triggered_updates)
+                    {
+                        eprintln!(
+                            "[bcm-app] anomaly_worker spill failed to persist triggered price alert rules: {db_err}"
+                        );
+                    }
                 }
             }));
+        } else {
+            let lost = (dropped_items + dropped_updates) as u64;
+            state
+                .anomaly_persist_dropped_count
+                .fetch_add(lost, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[bcm-app] anomaly persist queue and bounded spill saturated, dropped items={dropped_items}, updates={dropped_updates}"
+            );
+            state.record_degraded_drop_warning(
+                "极端行情短线精灵落盘队列达到上限，部分历史记录已降级丢弃",
+            );
         }
     }
 }
@@ -544,17 +571,163 @@ fn should_wake_host_popup(item: &ElfAnomalyItem) -> bool {
     item.phone_triggered || matches!(item.kind, AnomalyKind::PriceTargetHit)
 }
 
+pub(crate) struct LiqTickThrottler {
+    normal_interval: Duration,
+    large_interval: Duration,
+    last_emit_at: Option<Instant>,
+    pending: Option<(LiquidationOrderTick, bool)>,
+}
+
+impl LiqTickThrottler {
+    pub(crate) fn new(normal_interval: Duration, large_interval: Duration) -> Self {
+        Self {
+            normal_interval,
+            large_interval,
+            last_emit_at: None,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn on_tick(
+        &mut self,
+        now: Instant,
+        tick: LiquidationOrderTick,
+        is_large: bool,
+    ) -> Option<LiquidationOrderTick> {
+        let min_gap = if is_large {
+            self.large_interval
+        } else {
+            self.normal_interval
+        };
+        let can_emit = self
+            .last_emit_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= min_gap);
+        if can_emit {
+            self.last_emit_at = Some(now);
+            self.pending = None;
+            return Some(tick);
+        }
+        // Preserve an already-queued large liquidation unless incoming is also large or higher notional.
+        let should_replace = match &self.pending {
+            None => true,
+            Some((prev, prev_large)) => {
+                (is_large && !*prev_large)
+                    || (is_large == *prev_large && tick.notional_usdt >= prev.notional_usdt)
+            }
+        };
+        if should_replace {
+            self.pending = Some((tick, is_large));
+        }
+        None
+    }
+
+    pub(crate) fn next_flush_at(&self) -> Option<Instant> {
+        let ((_, is_large), prev) = (self.pending.as_ref()?, self.last_emit_at?);
+        let interval = if *is_large {
+            self.large_interval
+        } else {
+            self.normal_interval
+        };
+        prev.checked_add(interval)
+    }
+
+    pub(crate) fn flush_due(&mut self, now: Instant) -> Option<LiquidationOrderTick> {
+        let deadline = self.next_flush_at()?;
+        if now >= deadline {
+            self.last_emit_at = Some(now);
+            self.pending.take().map(|(tick, _)| tick)
+        } else {
+            None
+        }
+    }
+}
+
+const MAX_ELF_EVENTS_PER_BATCH: usize = 25;
+const MAX_INDIVIDUAL_NON_POPUP_HOST_ALERTS_PER_BATCH: usize = 2;
+
+pub(crate) fn coalesce_host_alerts_batch(
+    emissions: &[AnomalyEmission],
+) -> Vec<(AlertEvent, bool)> {
+    let mut out = Vec::new();
+    let mut non_popup_market: Vec<&AnomalyEmission> = Vec::new();
+
+    for em in emissions {
+        if !should_route_to_host_alert(&em.item) {
+            continue;
+        }
+        if should_wake_host_popup(&em.item) {
+            out.push((em.alert.clone(), true));
+        } else {
+            non_popup_market.push(em);
+        }
+    }
+
+    if non_popup_market.len() <= MAX_INDIVIDUAL_NON_POPUP_HOST_ALERTS_PER_BATCH {
+        for em in non_popup_market {
+            out.push((em.alert.clone(), false));
+        }
+        return out;
+    }
+
+    for em in non_popup_market
+        .iter()
+        .take(MAX_INDIVIDUAL_NON_POPUP_HOST_ALERTS_PER_BATCH)
+    {
+        out.push((em.alert.clone(), false));
+    }
+
+    let overflow = &non_popup_market[MAX_INDIVIDUAL_NON_POPUP_HOST_ALERTS_PER_BATCH..];
+    let mut syms: Vec<String> = Vec::new();
+    let mut latest_ts = 0i64;
+    for em in overflow {
+        latest_ts = latest_ts.max(em.item.timestamp_ms);
+        let sym = em.item.symbol.trim();
+        if !sym.is_empty() && syms.len() < 8 && !syms.iter().any(|s| s == sym) {
+            syms.push(sym.to_string());
+        }
+    }
+    let sym_label = if syms.is_empty() {
+        "多币种".to_string()
+    } else {
+        syms.join(", ")
+    };
+    static BATCH_ALERT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let rest_count = overflow.len();
+    let seq = BATCH_ALERT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    out.push((
+        AlertEvent {
+            id: format!("elf-batch-{latest_ts}-{rest_count}-{seq}"),
+            category: AlertCategory::MarketAnomaly,
+            severity: AlertSeverity::Important,
+            cooldown_key: format!("elf:batch:{latest_ts}"),
+            title: format!("[批量异动汇总] 本轮另有 {rest_count} 条行情异动"),
+            summary: format!(
+                "涉及标的：{sym_label}；完整明细已写入本地告警与短线精灵历史"
+            ),
+            symbol: syms.into_iter().next(),
+            timestamp_ms: latest_ts,
+        },
+        false,
+    ));
+    out
+}
+
 fn emit_and_dispatch_nonblocking(
     app: &AppHandle,
     state: &Arc<AppCoreState>,
     emissions: Vec<AnomalyEmission>,
 ) {
-    for em in emissions {
-        let _ = app.emit("elf-anomaly-event", &em.item);
-        if should_route_to_host_alert(&em.item) {
-            present_alert_on_host(app, state, &em.alert, should_wake_host_popup(&em.item));
-            state.spawn_alert_dispatch(em.alert);
+    let host_alerts = coalesce_host_alerts_batch(&emissions);
+    let mut elf_emitted = 0usize;
+    for em in &emissions {
+        if should_wake_host_popup(&em.item) || elf_emitted < MAX_ELF_EVENTS_PER_BATCH {
+            let _ = app.emit("elf-anomaly-event", &em.item);
+            elf_emitted += 1;
         }
+    }
+    for (alert, wake_popup) in host_alerts {
+        present_alert_on_host(app, state, &alert, wake_popup);
+        state.spawn_alert_dispatch(alert);
     }
 }
 
@@ -779,9 +952,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 let initial_status = ws_status_rx.borrow_and_update().clone();
                 let mut last_emitted_status: Option<AnomalyWsStatus> = None;
                 let mut last_status_emit_at = Instant::now() - Duration::from_secs(10);
-                let liq_emit_interval = Duration::from_millis(150);
-                let mut last_liq_emit_at: Option<Instant> = None;
-                let mut pending_liq_tick: Option<LiquidationOrderTick> = None;
+                let mut liq_throttler = LiqTickThrottler::new(
+                    Duration::from_millis(150),
+                    Duration::from_millis(50),
+                );
                 if initial_status != AnomalyWsStatus::default() {
                     last_emitted_status = Some(initial_status.clone());
                     last_status_emit_at = Instant::now();
@@ -790,21 +964,18 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
 
                 loop {
                     let liq_flush_sleep = async {
-                        match (pending_liq_tick.as_ref(), last_liq_emit_at) {
-                            (Some(_), Some(prev)) => {
-                                if let Some(deadline) = prev.checked_add(liq_emit_interval) {
-                                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
-                                        .await;
-                                }
+                        match liq_throttler.next_flush_at() {
+                            Some(deadline) => {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                    .await;
                             }
-                            _ => std::future::pending::<()>().await,
+                            None => std::future::pending::<()>().await,
                         }
                     };
                     tokio::select! {
                         _ = state.shutdown.cancelled() => break,
                         _ = liq_flush_sleep => {
-                            if let Some(tick) = pending_liq_tick.take() {
-                                last_liq_emit_at = Some(Instant::now());
+                            if let Some(tick) = liq_throttler.flush_due(Instant::now()) {
                                 let _ = app.emit("liquidation-tick", &tick);
                             }
                         }
@@ -882,17 +1053,11 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                             };
                             let cfg = state.get_anomaly_config_cached();
                             if let Some(normalized_liq) = maybe_liq {
-                                let now_inst = Instant::now();
                                 let is_large = normalized_liq.notional_usdt >= cfg.single_liq_usdt;
-                                let can_emit = is_large
-                                    || last_liq_emit_at
-                                        .is_none_or(|prev| now_inst.saturating_duration_since(prev) >= liq_emit_interval);
-                                if can_emit {
-                                    last_liq_emit_at = Some(now_inst);
-                                    pending_liq_tick = None;
-                                    let _ = app.emit("liquidation-tick", &normalized_liq);
-                                } else {
-                                    pending_liq_tick = Some(normalized_liq);
+                                if let Some(emit_tick) =
+                                    liq_throttler.on_tick(Instant::now(), normalized_liq, is_large)
+                                {
+                                    let _ = app.emit("liquidation-tick", &emit_tick);
                                 }
                             }
                             let voice_enabled = state
@@ -1725,5 +1890,123 @@ mod tests {
             !oneshot.enabled && oneshot.triggered_at_ms == Some(2_000),
             "upsert of another rule must preserve in-memory disabled one-shot state"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_636_anomaly_worker_bounded_spill_large_liq_throttle_and_batch_coalescing() {
+        use bcm_anomaly::LiquidationOrderTick;
+
+        // 1) Large liquidation ticks cannot bypass throttling unthrottled on every 1ms tick
+        let mut throttler =
+            LiqTickThrottler::new(Duration::from_millis(150), Duration::from_millis(50));
+        let t0 = Instant::now();
+        let make_tick = |sym: &str, notional: f64| LiquidationOrderTick {
+            symbol: sym.into(),
+            side: "SELL".into(),
+            price: 100.0,
+            qty: notional / 100.0,
+            notional_usdt: notional,
+            timestamp_ms: 1_700_000_000_000,
+        };
+        assert!(throttler
+            .on_tick(t0, make_tick("BTCUSDT", 500_000.0), true)
+            .is_some());
+        // 5ms later: even a large liquidation must be throttled, not spammed to WebView
+        assert!(throttler
+            .on_tick(t0 + Duration::from_millis(5), make_tick("ETHUSDT", 900_000.0), true)
+            .is_none());
+        // Small tick at 10ms must NOT overwrite the pending $900k large liquidation
+        assert!(throttler
+            .on_tick(t0 + Duration::from_millis(10), make_tick("DOGEUSDT", 10_000.0), false)
+            .is_none());
+        let flushed = throttler
+            .flush_due(t0 + Duration::from_millis(55))
+            .expect("pending large tick flushes at large_interval");
+        assert_eq!(flushed.symbol, "ETHUSDT");
+
+        // 2) Batch host alert coalescing preserves popup alerts and coalesces excess MarketAnomaly alerts
+        let make_em = |id: &str, sym: &str, kind: AnomalyKind, phone: bool| AnomalyEmission {
+            item: ElfAnomalyItem {
+                id: id.into(),
+                symbol: sym.into(),
+                kind,
+                is_bullish: false,
+                headline: id.into(),
+                detail: "detail".into(),
+                price: 100.0,
+                delta_pct: Some(5.0),
+                notional_usdt: Some(100_000.0),
+                phone_triggered: phone,
+                timestamp_ms: 1_700_000_000_000,
+            },
+            triggered_rule_id: None,
+            alert: AlertEvent {
+                id: id.into(),
+                category: AlertCategory::MarketAnomaly,
+                severity: AlertSeverity::Important,
+                cooldown_key: id.into(),
+                title: id.into(),
+                summary: "detail".into(),
+                symbol: Some(sym.into()),
+                timestamp_ms: 1_700_000_000_000,
+            },
+        };
+        let mut batch = vec![make_em("prule-1", "BTCUSDT", AnomalyKind::PriceTargetHit, true)];
+        for i in 0..10 {
+            batch.push(make_em(
+                &format!("dump-{i}"),
+                &format!("COIN{i}USDT"),
+                AnomalyKind::RapidDump,
+                false,
+            ));
+        }
+        let host_alerts = coalesce_host_alerts_batch(&batch);
+        assert_eq!(
+            host_alerts.len(),
+            4,
+            "1 popup + 2 individual + 1 coalesced summary = 4 host alerts instead of 11"
+        );
+        assert!(host_alerts[0].1 && host_alerts[0].0.id == "prule-1");
+        assert!(host_alerts[3].0.title.contains("批量异动汇总"));
+
+        // 3) Bounded spill persists items when persist_tx is full, and counts drops when spill is saturated
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory state"));
+        let (persist_tx, _persist_rx) = mpsc::channel::<PersistAnomalyBatch>(1);
+        let em1 = make_em("fill-1", "BTCUSDT", AnomalyKind::RapidPump, false);
+        let em2 = make_em("spill-1", "ETHUSDT", AnomalyKind::RapidDump, false);
+        enqueue_anomaly_persist(&state, &persist_tx, &[em1], Vec::new());
+        // Channel is now full; next enqueue must spill both item + triggered_updates via bounded spill
+        enqueue_anomaly_persist(
+            &state,
+            &persist_tx,
+            &[em2],
+            vec![("rule-missing".into(), true, 1_700_000_000_000)],
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut found_spill = false;
+        while Instant::now() < deadline {
+            let stored = state.active_storage().list_elf_anomalies(20).expect("list elf");
+            if stored.iter().any(|x| x.id == "spill-1") {
+                found_spill = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(found_spill, "spilled ElfAnomalyItem must be persisted instead of silently dropped");
+
+        // Saturate all 4 spill permits and verify drop counter increments cleanly
+        let mut held_permits = Vec::new();
+        while let Ok(p) = state.anomaly_persist_spill_sem.clone().try_acquire_owned() {
+            held_permits.push(p);
+        }
+        let em3 = make_em("drop-1", "SOLUSDT", AnomalyKind::RapidDump, false);
+        enqueue_anomaly_persist(&state, &persist_tx, &[em3], Vec::new());
+        assert_eq!(
+            state
+                .anomaly_persist_dropped_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        drop(held_permits);
     }
 }

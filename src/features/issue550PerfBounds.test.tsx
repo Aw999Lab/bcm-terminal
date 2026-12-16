@@ -177,6 +177,8 @@ describe('Issue #550 performance bounds, coalescing, and cold startup deferral',
       connected_at_ms: Date.now(),
       reconnect_count: 0,
       last_frame_at_ms: Date.now(),
+      dropped_frames: 0,
+      resync_seq: 0,
     });
     awsDef.resolve({
       connected: true,
@@ -188,6 +190,7 @@ describe('Issue #550 performance bounds, coalescing, and cold startup deferral',
       last_liq_at_ms: null,
       total_frames: 0,
       total_liq_events: 0,
+      dropped_events: 0,
     });
     subBtcDef.resolve(undefined);
     subEthDef.resolve(undefined);

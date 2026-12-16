@@ -80,6 +80,7 @@ describe('Bundle regression tests (#276, #294, #304, #268, #287, #323)', () => {
           last_liq_at_ms: 1_800_000_000_000 + i * 100,
           total_frames: i + 1,
           total_liq_events: i + 1,
+          dropped_events: 0,
         });
       }
     });
