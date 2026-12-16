@@ -25,7 +25,9 @@ use bcm_core::{
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
-    platform_cipher_for_db_with_status, platform_cipher_in_memory, secret_storage_backend_name,
+    log_event, platform_cipher_for_db_with_status, platform_cipher_in_memory,
+    read_recent_app_logs, redact_log_message, secret_storage_backend_name, BackupExportOptions,
+    BackupExportResult, BackupImportMode, BackupImportResult, BackupPreviewResult, LogLevel,
     MasterKeyStatus, Storage, StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 #[cfg(test)]
@@ -503,6 +505,40 @@ pub struct RuntimeProfileInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub db_error_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+#[serde(default)]
+pub struct DiagnosticReport {
+    pub filename: String,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub generated_at_ms: i64,
+    pub app_version: String,
+    pub platform: String,
+    pub runtime_profile: String,
+    pub db_degraded: bool,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub worker_panic_count: u64,
+    pub recent_logs_count: u32,
+    pub markdown_text: String,
+}
+
+impl Default for DiagnosticReport {
+    fn default() -> Self {
+        Self {
+            filename: String::new(),
+            generated_at_ms: 0,
+            app_version: String::new(),
+            platform: String::new(),
+            runtime_profile: "primary".to_string(),
+            db_degraded: false,
+            worker_panic_count: 0,
+            recent_logs_count: 0,
+            markdown_text: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1171,6 +1207,11 @@ fn read_secret_checked_from_storage(
         Ok(val) => val,
         Err(err) => {
             eprintln!("[bcm-app] failed to decrypt secret '{key}': {err}");
+            log_event(
+                LogLevel::Error,
+                "secrets",
+                &format!("failed to decrypt secret '{key}': {err}"),
+            );
             decrypt_errors.push((key.to_string(), err.to_string()));
             None
         }
@@ -1397,6 +1438,7 @@ impl AppCoreState {
         let warning = format!(
             "{prefix}发生异常并已自动重启（本模块第 {attempt} 次 / 累计 {total} 次：{safe_reason}）；若持续出现请重启客户端"
         );
+        log_event(LogLevel::Error, worker_name, &warning);
         if let Ok(mut guard) = self.startup_warnings.write() {
             guard.retain(|existing| !existing.starts_with(&prefix));
             push_bounded_startup_warning(&mut guard, warning.clone());
@@ -1441,6 +1483,7 @@ impl AppCoreState {
             let warn_msg = format!(
                 "本地数据库启动失败（{summary}），已切换至只读保护态；为防配置与密钥退出后丢失，当前写入操作已被拦截"
             );
+            log_event(LogLevel::Error, "storage", &warn_msg);
             push_bounded_startup_warning(&mut w, warn_msg);
         }
     }
@@ -6389,6 +6432,530 @@ pub async fn get_secret_status(
         tokio::task::spawn_blocking(move || st.get_secret_status_sync())
             .await
             .map_err(|e| format!("读取密钥状态任务异常: {e}"))?,
+    )
+}
+
+impl AppCoreState {
+    pub async fn import_config_backup_and_reload(
+        &self,
+        backup_content: &str,
+        passphrase: Option<&str>,
+        mode: BackupImportMode,
+    ) -> Result<(BackupImportResult, AppSettings, bool), String> {
+        let _save_guard = self.save_settings_lock.lock().await;
+        self.ensure_db_writable()?;
+        let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
+        let storage = self.active_storage();
+        let content_owned = backup_content.to_string();
+        let pass_owned = passphrase.map(ToOwned::to_owned);
+        let cooldowns = self.egress_cooldowns.clone();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let (
+            import_res,
+            core,
+            strategy_hydrated,
+            meme_hydrated,
+            rebuilt_pools,
+        ) = tokio::task::spawn_blocking(move || {
+            let prepared = storage
+                .inspect_backup_for_import(&content_owned, pass_owned.as_deref(), mode)
+                .map_err(|e| e.to_string())?;
+
+            // Validate every section BEFORE writing anything to SQLite.
+            for entry in &prepared.secrets {
+                let key = entry.key.trim();
+                let val = entry.value.trim();
+                if key == "custom_proxy_url" {
+                    if val.len() > 2048 || val.chars().any(char::is_control) {
+                        return Err("备份中的自定义代理凭据格式无效".into());
+                    }
+                    if !val.is_empty() {
+                        bcm_binance::validate_proxy_mode(&ProxyMode::CustomProxy {
+                            url: val.to_string(),
+                        })
+                        .map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    Self::validate_secret_entry(key, val)?;
+                }
+            }
+
+            if let Some(ref settings) = prepared.settings {
+                validate_settings_bounds(settings)?;
+                let effective_proxy = match &settings.proxy_mode {
+                    ProxyMode::CustomProxy { url } if bcm_core::url_has_redacted_userinfo(url) => {
+                        if let Some(full) = prepared
+                            .secrets
+                            .iter()
+                            .find(|s| s.key == "custom_proxy_url")
+                            .map(|s| s.value.trim())
+                            .filter(|v| !v.is_empty())
+                        {
+                            ProxyMode::CustomProxy {
+                                url: full.to_string(),
+                            }
+                        } else if let Ok(Some(existing_full)) = storage.get_secret("custom_proxy_url")
+                        {
+                            ProxyMode::CustomProxy {
+                                url: existing_full.to_string(),
+                            }
+                        } else {
+                            return Err("自定义代理凭据缺失，无法验证代理配置".into());
+                        }
+                    }
+                    other => other.clone(),
+                };
+                bcm_binance::validate_proxy_mode(&effective_proxy).map_err(|e| e.to_string())?;
+            }
+
+            if let Some(ref anomaly_cfg) = prepared.anomaly_config {
+                validate_anomaly_rule_config(anomaly_cfg)?;
+            }
+            if prepared.watched_traders.len() > MAX_WATCHED_TRADERS {
+                return Err(format!("备份中关注带单员数量超出上限（最多 {MAX_WATCHED_TRADERS} 名）"));
+            }
+            if prepared.price_alert_rules.len() > MAX_PRICE_ALERT_RULES {
+                return Err(format!("备份中价格闹钟数量超出上限（最多 {MAX_PRICE_ALERT_RULES} 条）"));
+            }
+            if prepared.watched_square_creators.len() > MAX_WATCHED_SQUARE_CREATORS {
+                return Err(format!(
+                    "备份中广场关注创作者数量超出上限（最多 {MAX_WATCHED_SQUARE_CREATORS} 名）"
+                ));
+            }
+            if let Some(ref strat) = prepared.strategy_state {
+                let _: StrategyConfig = serde_json::from_str(&strat.config_json)
+                    .map_err(|e| format!("备份策略配置 JSON 无效: {e}"))?;
+                let _: PaperPortfolio = serde_json::from_str(&strat.portfolio_json)
+                    .map_err(|e| format!("备份策略模拟盘 JSON 无效: {e}"))?;
+            }
+            if let Some(ref meme) = prepared.meme_sniper_state {
+                let _: MemeSniperConfig = serde_json::from_str(&meme.config_json)
+                    .map_err(|e| format!("备份金狗雷达配置 JSON 无效: {e}"))?;
+                let _: MemeSniperPortfolio = serde_json::from_str(&meme.portfolio_json)
+                    .map_err(|e| format!("备份金狗模拟盘 JSON 无效: {e}"))?;
+            }
+
+            // Pre-build proxy pools BEFORE committing SQLite so pool failure never leaves DB/cache torn.
+            let target_proxy = if let Some(ref settings) = prepared.settings {
+                match (&settings.proxy_mode, mode) {
+                    (ProxyMode::CustomProxy { url }, _)
+                        if bcm_core::url_has_redacted_userinfo(url) =>
+                    {
+                        if let Some(full) = prepared
+                            .secrets
+                            .iter()
+                            .find(|s| s.key == "custom_proxy_url")
+                            .map(|s| s.value.trim())
+                            .filter(|v| !v.is_empty())
+                        {
+                            Some(ProxyMode::CustomProxy {
+                                url: full.to_string(),
+                            })
+                        } else {
+                            storage
+                                .get_secret("custom_proxy_url")
+                                .ok()
+                                .flatten()
+                                .map(|z| ProxyMode::CustomProxy {
+                                    url: z.to_string(),
+                                })
+                        }
+                    }
+                    (other, BackupImportMode::Replace) => Some(other.clone()),
+                    (other, BackupImportMode::Merge) => {
+                        if prev_proxy.is_none() {
+                            Some(other.clone())
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let rebuilt_pools = if let Some(ref next_p) = target_proxy {
+                if prev_proxy.as_ref() != Some(next_p) {
+                    let (new_pool, new_bapi, pool_warn) =
+                        Self::build_startup_pools_with_fail_closed(next_p, cooldowns)?;
+                    if let Some(msg) = pool_warn {
+                        log_event(LogLevel::Warn, "backup", &msg);
+                    }
+                    let cg_prepared = DerivativesHttpPool::build_cg_client_for(next_p);
+                    Some((Arc::new(new_pool), Arc::new(new_bapi), cg_prepared))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let res = storage
+                .commit_prepared_backup(&prepared, mode)
+                .map_err(|e| e.to_string())?;
+            let core = Self::hydrate_core_tables(&storage);
+            let strategy_hydrated = Self::hydrate_strategy_state(&storage, now_ms);
+            let meme_hydrated = Self::hydrate_meme_state(&storage);
+            Ok::<_, String>((res, core, strategy_hydrated, meme_hydrated, rebuilt_pools))
+        })
+        .await
+        .map_err(|e| format!("导入配置备份任务异常: {e}"))??;
+
+        let next_settings = core.settings;
+        let next_proxy = next_settings.proxy_mode.clone();
+        let settings_for_emit = Self::redact_settings_for_frontend(&next_settings);
+        let popup_enabled = next_settings.popup_enabled;
+
+        self.invalidate_coinglass_api_key_cache();
+        {
+            let _op_guard = self
+                .settings_op_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut sc = self.settings_cache.write().unwrap_or_else(|p| p.into_inner());
+            *sc = next_settings;
+        }
+        {
+            let _op_guard = self
+                .anomaly_config_op_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut ac = self
+                .anomaly_config_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *ac = core.anomaly_cfg;
+        }
+        {
+            let _rules_op = self
+                .price_alert_rules_op_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut pr = self
+                .price_alert_rules_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *pr = Arc::new(core.price_rules);
+            if let Ok(mut pending) = self.pending_price_rule_updates.lock() {
+                pending.clear();
+            }
+        }
+        {
+            let _op_guard = self
+                .watched_traders_op_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut wt = self
+                .watched_traders_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *wt = core.watched_traders;
+        }
+        {
+            self.bump_strategy_epoch();
+            let _strat_guard = self.strategy_op_lock.lock().await;
+            {
+                let mut cfg_guard = self.strategy_config.write().await;
+                let mut port_guard = self.paper_portfolio.write().await;
+                *cfg_guard = strategy_hydrated.0;
+                *port_guard = strategy_hydrated.1;
+            }
+            self.testnet_failed_bar_guard.write().await.clear();
+            self.bump_strategy_epoch();
+        }
+        {
+            self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+            let _meme_guard = self.meme_op_lock.lock().await;
+            {
+                let mut cfg_guard = self.meme_sniper_config.write().await;
+                let mut port_guard = self.meme_sniper_portfolio.write().await;
+                *cfg_guard = meme_hydrated.0;
+                *port_guard = meme_hydrated.1;
+            }
+            self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let newer_locked = self.newer_schema_locked.load(Ordering::SeqCst);
+        self.settings_persistence_locked
+            .store(core.settings_persistence_locked || newer_locked, Ordering::SeqCst);
+        self.custom_proxy_secret_locked
+            .store(core.custom_proxy_secret_locked, Ordering::SeqCst);
+        self.anomaly_cfg_persistence_locked
+            .store(core.anomaly_cfg_persistence_locked || newer_locked, Ordering::SeqCst);
+        self.strategy_persistence_locked
+            .store(strategy_hydrated.2 || newer_locked, Ordering::SeqCst);
+        self.meme_persistence_locked
+            .store(meme_hydrated.2 || newer_locked, Ordering::SeqCst);
+        if let Ok(mut w) = self.startup_warnings.write() {
+            if !core.custom_proxy_secret_locked {
+                w.retain(|msg| !Self::is_custom_proxy_startup_warning(msg));
+            }
+            if !core.settings_persistence_locked && !newer_locked {
+                w.retain(|msg| !msg.contains("启动读取基础配置失败"));
+            }
+            if !core.anomaly_cfg_persistence_locked && !newer_locked {
+                w.retain(|msg| !msg.contains("启动读取异动规则配置失败"));
+            }
+            for msg in core.warnings {
+                push_bounded_startup_warning(&mut w, sanitize_error_for_ui(&msg));
+            }
+        }
+
+        self.derivatives_cache.write().await.clear();
+        let cg_cache = self.derivatives_http_pool.read().await.cg_cache().clone();
+        *cg_cache.write().await = None;
+
+        if let Some((new_pool, new_bapi, (cg_sig, cg_client))) = rebuilt_pools {
+            self.apply_proxy_pools(next_proxy, new_pool, new_bapi, |pool, proxy| {
+                pool.apply_prepared_proxy(proxy, cg_sig, cg_client);
+            })
+            .await;
+        } else {
+            self.refresh_runtime_system_proxy_pools(next_proxy).await;
+            self.clear_copy_and_trader_caches().await;
+        }
+        self.signal_watched_traders_changed();
+        log_event(
+            LogLevel::Info,
+            "backup",
+            &format!(
+                "imported config backup mode={:?} secrets={} traders={}",
+                import_res.mode,
+                import_res.imported_secrets_count,
+                import_res.summary.watched_traders_count
+            ),
+        );
+        Ok((import_res, settings_for_emit, popup_enabled))
+    }
+
+    pub async fn build_diagnostic_report_for_version(
+        &self,
+        app_version: &str,
+    ) -> Result<DiagnosticReport, String> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let profile = self.get_runtime_profile_info_with_version(app_version);
+        let proxy_desc = match self.get_settings_sync().map(|s| s.proxy_mode) {
+            Ok(ProxyMode::DirectFirstAuto) => "DirectFirstAuto".to_string(),
+            Ok(ProxyMode::SystemProxy) => "SystemProxy".to_string(),
+            Ok(ProxyMode::CustomProxy { url }) => {
+                format!("CustomProxy({})", bcm_core::redact_url_userinfo(&url))
+            }
+            Err(_) => "unknown".to_string(),
+        };
+        let endpoints = self.endpoint_pool.read().await.snapshot_health().await;
+        let anomaly_ws = self.anomaly_ws_status_tx.borrow().clone();
+        let futures_ws = self.futures_ws_status_tx.borrow().clone();
+        let secret_backend = self
+            .secret_storage_backend
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let storage = self.active_storage();
+        let (db_summary, recent_logs) = tokio::task::spawn_blocking(move || {
+            (
+                storage.diagnostic_db_summary().ok(),
+                read_recent_app_logs(120),
+            )
+        })
+        .await
+        .map_err(|e| format!("收集诊断信息任务异常: {e}"))?;
+
+        let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        let runtime_profile = profile
+            .profile
+            .clone()
+            .unwrap_or_else(|| "primary".to_string());
+        let worker_panic_count = self.worker_panic_count();
+
+        let mut md = Vec::new();
+        md.push("# BCM Terminal 脱敏诊断报告".to_string());
+        md.push(String::new());
+        md.push(format!("- 应用版本: `v{app_version}`"));
+        md.push(format!("- 运行平台: `{platform}`"));
+        md.push(format!("- 运行档案: `{runtime_profile}` (sandbox={})", profile.sandbox));
+        md.push(format!("- 网络策略: `{}`", redact_log_message(&proxy_desc)));
+        md.push(format!("- 密钥存储后端: `{}`", redact_log_message(&secret_backend)));
+        md.push(format!(
+            "- 数据库状态: degraded={} | worker_panics={worker_panic_count}",
+            profile.db_degraded
+        ));
+        if let Some(ref db_err) = profile.db_error_summary {
+            md.push(format!("- 数据库异常摘要: {}", redact_log_message(db_err)));
+        }
+        if let Some(ref db) = db_summary {
+            md.push(format!(
+                "- SQLite 自检: read_ops={} write_ops={} newer_schema={:?} corrupt_recovered={} traders={} price_rules={} square_creators={} bookmarks={} secrets={}",
+                db.read_ops,
+                db.write_ops,
+                db.newer_schema_version,
+                db.recovered_from_corrupt_db,
+                db.watched_traders_count,
+                db.price_alert_rules_count,
+                db.watched_square_creators_count,
+                db.square_bookmarks_count,
+                db.secrets_count
+            ));
+        }
+
+        md.push(String::new());
+        md.push("## WebSocket 与节点健康".to_string());
+        md.push(format!(
+            "- 异动流 WS: connected={} using_proxy={} total_frames={} active_endpoint={} last_error={}",
+            anomaly_ws.connected,
+            anomaly_ws.using_proxy,
+            anomaly_ws.total_frames,
+            redact_log_message(&anomaly_ws.active_endpoint),
+            anomaly_ws
+                .last_error
+                .as_deref()
+                .map(redact_log_message)
+                .unwrap_or_else(|| "none".to_string())
+        ));
+        md.push(format!(
+            "- 合约盘口 WS: symbol={} interval={} connected={} reconnecting={} using_proxy={} reconnect_count={} active_endpoint={} last_error={}",
+            futures_ws.symbol,
+            futures_ws.interval,
+            futures_ws.connected,
+            futures_ws.reconnecting,
+            futures_ws.using_proxy,
+            futures_ws.reconnect_count,
+            redact_log_message(&futures_ws.active_endpoint),
+            futures_ws
+                .last_error
+                .as_deref()
+                .map(redact_log_message)
+                .unwrap_or_else(|| "none".to_string())
+        ));
+        for ep in &endpoints {
+            let err_note = ep
+                .last_error
+                .as_deref()
+                .map(redact_log_message)
+                .unwrap_or_else(|| "none".to_string());
+            md.push(format!(
+                "- 节点 `{}`: healthy={} via_proxy={} latency_ms={:?} last_error={}",
+                ep.base_url, ep.healthy, ep.via_proxy, ep.latency_ms, err_note
+            ));
+        }
+
+        if let Some(warns) = profile.startup_warnings.as_ref().filter(|w| !w.is_empty()) {
+            md.push(String::new());
+            md.push("## 启动告警".to_string());
+            for w in warns {
+                md.push(format!("- {}", redact_log_message(w)));
+            }
+        }
+
+        md.push(String::new());
+        md.push(format!("## 近期脱敏运行日志（最近 {} 条）", recent_logs.len()));
+        if recent_logs.is_empty() {
+            md.push("- （暂无持久化日志记录）".to_string());
+        } else {
+            md.push("```text".to_string());
+            for line in &recent_logs {
+                md.push(redact_log_message(line));
+            }
+            md.push("```".to_string());
+        }
+
+        let markdown_text = md.join("\n");
+        let filename = format!("bcm-terminal-diagnostics-v{app_version}-{now_ms}.md");
+        Ok(DiagnosticReport {
+            filename,
+            generated_at_ms: now_ms,
+            app_version: app_version.to_string(),
+            platform,
+            runtime_profile,
+            db_degraded: profile.db_degraded,
+            worker_panic_count,
+            recent_logs_count: recent_logs.len() as u32,
+            markdown_text,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn export_config_backup(
+    options: BackupExportOptions,
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<BackupExportResult, String> {
+    let app_version = app.package_info().version.to_string();
+    let storage = state.active_storage();
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || {
+            storage
+                .export_backup(&app_version, &options)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("导出配置备份任务异常: {e}"))?,
+    )
+}
+
+#[tauri::command]
+pub async fn preview_config_backup(
+    backup_content: String,
+    passphrase: Option<String>,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<BackupPreviewResult, String> {
+    let storage = state.active_storage();
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || {
+            storage
+                .preview_backup(&backup_content, passphrase.as_deref())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("预览配置备份任务异常: {e}"))?,
+    )
+}
+
+#[tauri::command]
+pub async fn import_config_backup(
+    backup_content: String,
+    passphrase: Option<String>,
+    mode: BackupImportMode,
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<BackupImportResult, String> {
+    let (res, settings_for_emit, popup_enabled) = sanitize_ui_result(
+        state
+            .import_config_backup_and_reload(&backup_content, passphrase.as_deref(), mode)
+            .await,
+    )?;
+    let _ = app.emit("settings-updated", &settings_for_emit);
+    let strategy_snapshot = state.get_strategy_dashboard_state().await;
+    let _ = app.emit("strategy-state-updated", &strategy_snapshot);
+    let meme_snapshot = state.get_meme_radar_dashboard_state().await;
+    let _ = app.emit("meme-radar-updated", &meme_snapshot);
+    if !popup_enabled {
+        let _ = state.clear_overlay_alerts_and_bump();
+        let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
+        #[cfg(desktop)]
+        if let Some(overlay) = app.get_webview_window("alert-overlay") {
+            let _ = overlay.hide();
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn export_diagnostic_report(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<DiagnosticReport, String> {
+    let app_version = app.package_info().version.to_string();
+    sanitize_ui_result(
+        state
+            .build_diagnostic_report_for_version(&app_version)
+            .await,
     )
 }
 
@@ -17069,5 +17636,128 @@ mod tests {
         let _ = h_settings.join();
         let _ = h_anom.join();
         let _ = h_trader.join();
+    }
+
+    #[tokio::test]
+    async fn test_issue_358_backup_import_reloads_state_and_diagnostic_report_redacts() {
+        let src_dir = tempfile::tempdir().expect("src");
+        let dst_dir = tempfile::tempdir().expect("dst");
+        let src_storage = Arc::new(
+            Storage::open(
+                &src_dir.path().join("src.sqlite3"),
+                platform_cipher_in_memory().expect("cipher"),
+            )
+            .expect("open src"),
+        );
+        let dst_storage = Arc::new(
+            Storage::open(
+                &dst_dir.path().join("dst.sqlite3"),
+                platform_cipher_in_memory().expect("cipher"),
+            )
+            .expect("open dst"),
+        );
+
+        let src_settings = AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: "http://alice:supersecret@127.0.0.1:7890".to_string(),
+            },
+            tts_enabled: false,
+            ..Default::default()
+        };
+        src_storage
+            .save_settings(&src_settings)
+            .expect("save src settings");
+        src_storage
+            .set_secret("coinglass_api_key", "cg_secret_99999")
+            .expect("save cg");
+
+        let exported = src_storage
+            .export_backup(
+                "0.5.37",
+                &BackupExportOptions {
+                    passphrase: Some("backup-pass-358".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("export backup");
+
+        let dst_state = AppCoreState::from_storage(dst_storage).expect("dst state");
+        let (import_res, emitted, _) = dst_state
+            .import_config_backup_and_reload(
+                &exported.content,
+                Some("backup-pass-358"),
+                BackupImportMode::Replace,
+            )
+            .await
+            .expect("import and reload");
+        assert_eq!(import_res.imported_secrets_count, 2);
+        assert!(!emitted.tts_enabled);
+        let loaded_after = dst_state.get_settings_sync().expect("settings");
+        assert!(!loaded_after.tts_enabled);
+        assert_eq!(
+            loaded_after.proxy_mode,
+            ProxyMode::CustomProxy {
+                url: "http://alice:supersecret@127.0.0.1:7890".to_string()
+            }
+        );
+
+        let log_dir = dst_dir.path().join("logs");
+        let logger = bcm_storage::init_rolling_logger(&log_dir).expect("init logger");
+        logger.write(
+            LogLevel::Error,
+            "test",
+            concat!("failed at /", "Users/alice/private.db token=cg_secret_99999"),
+        );
+
+        let report = dst_state
+            .build_diagnostic_report_for_version("0.5.37")
+            .await
+            .expect("diagnostic report");
+        assert!(report.markdown_text.contains("v0.5.37"));
+        assert!(!report.markdown_text.contains("supersecret"));
+        assert!(!report.markdown_text.contains("cg_secret_99999"));
+        assert!(!report.markdown_text.contains("alice"));
+        assert!(report.recent_logs_count >= 1);
+
+        // Reject SSRF/disallowed secret key in backup before touching SQLite
+        let bad_dir = tempfile::tempdir().expect("bad");
+        let bad_storage = Arc::new(
+            Storage::open(
+                &bad_dir.path().join("bad.sqlite3"),
+                platform_cipher_in_memory().expect("cipher"),
+            )
+            .expect("open bad"),
+        );
+        bad_storage
+            .set_secret("feishu_webhook", "http://169.254.169.254/latest/meta-data")
+            .expect("seed bad webhook");
+        let bad_export = bad_storage
+            .export_backup(
+                "0.5.37",
+                &BackupExportOptions {
+                    passphrase: Some("bad-pass".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("export bad");
+        let err = dst_state
+            .import_config_backup_and_reload(
+                &bad_export.content,
+                Some("bad-pass"),
+                BackupImportMode::Replace,
+            )
+            .await
+            .expect_err("non-HTTPS metadata SSRF webhook in backup must be rejected before commit");
+        assert!(err.contains("https://") || err.contains("飞书"));
+        // Destination secret must remain intact
+        assert_eq!(
+            dst_state
+                .active_storage()
+                .get_secret("coinglass_api_key")
+                .expect("get")
+                .unwrap()
+                .as_str(),
+            "cg_secret_99999"
+        );
     }
 }

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   buildReleaseNotes,
+  buildReleaseTitle,
   buildUpdaterSummary,
   collectCommitsSince,
   findNonChineseUserCommits,
@@ -445,6 +446,50 @@ describe('generate-release-notes', () => {
         );
         expect(linkOut).toContain('check-zh passed');
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds single-line Simplified Chinese release title and writes --title-out (#624)', () => {
+    const title = buildReleaseTitle({
+      tag: 'v0.5.38',
+      commits: [
+        { sha: '1111111', subject: 'chore(docs): 同步内部文档' },
+        { sha: '2222222', subject: 'feat(backup): 新增口令加密配置备份 (#358)' },
+        { sha: '3333333', subject: 'fix(log): 新增运行日志与脱敏诊断报告 (#358)' },
+      ],
+      strictZh: true,
+    });
+    expect(title).toBe('BCM Terminal v0.5.38：新增口令加密配置备份、新增运行日志与脱敏诊断报告');
+    expect(title).not.toContain('\n');
+
+    const fallbackTitle = buildReleaseTitle({ tag: 'v0.5.38', commits: [] });
+    expect(fallbackTitle).toContain('BCM Terminal v0.5.38：');
+
+    const repoRoot = path.resolve(SCRIPTS_DIR, '..');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-reltitle-'));
+    try {
+      const notesOut = path.join(tmpDir, 'notes.md');
+      const titleOut = path.join(tmpDir, 'title.txt');
+      execFileSync(
+        process.execPath,
+        [
+          './scripts/generate-release-notes.mjs',
+          '--tag',
+          'v0.5.38',
+          '--prev-tag',
+          '',
+          '--out',
+          notesOut,
+          '--title-out',
+          titleOut,
+        ],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      const writtenTitle = fs.readFileSync(titleOut, 'utf8').trim();
+      expect(writtenTitle).toMatch(/^BCM Terminal v0\.5\.38：/);
+      expect(writtenTitle).not.toContain('\n');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

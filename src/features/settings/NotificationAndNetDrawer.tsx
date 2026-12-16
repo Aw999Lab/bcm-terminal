@@ -20,7 +20,9 @@ import {
   playAlertAudio,
   stopAlertAudio,
 } from '../../utils/alertAudio';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import { prefersReducedMotion } from '../../utils/scroll';
+import { getProfileScopedStorageKey } from '../../utils/storageNamespace';
 import {
   normalizeTrustedReleaseUrl,
   validateCustomProxyUrl,
@@ -36,8 +38,12 @@ import type {
   AppSettings,
   AppUpdateInfo,
   AppUpdateProgress,
+  BackupImportMode,
+  BackupLocalPrefs,
+  BackupPreviewResult,
   BcmBridge,
   ChannelKind,
+  DiagnosticReport,
   EndpointHealth,
   MobileMonitoringStatus,
   ProxyMode,
@@ -108,6 +114,126 @@ function parseMinuteOfDay(raw: string, fallback: number): number {
   return hh * 60 + mm;
 }
 
+function readBackupLocalPrefs(): BackupLocalPrefs {
+  try {
+    return {
+      academy_completed_json: window.localStorage.getItem(
+        getProfileScopedStorageKey('bcm_academy_completed_v1'),
+      ),
+      futures_copy_sizer_json: window.localStorage.getItem(
+        getProfileScopedStorageKey('bcm_futures_copy_sizer_v1'),
+      ),
+    };
+  } catch {
+    return { academy_completed_json: null, futures_copy_sizer_json: null };
+  }
+}
+
+function applyRestoredLocalPrefs(localPrefs: BackupLocalPrefs, mode: BackupImportMode): void {
+  try {
+    if (localPrefs.academy_completed_json) {
+      const academyKey = getProfileScopedStorageKey('bcm_academy_completed_v1');
+      let parsedIncoming: {
+        version?: number;
+        completedIds?: unknown[];
+        quizSelection?: Record<string, number>;
+      } | null = null;
+      try {
+        const parsed = JSON.parse(localPrefs.academy_completed_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedIncoming = parsed as {
+            version?: number;
+            completedIds?: unknown[];
+            quizSelection?: Record<string, number>;
+          };
+        }
+      } catch {
+        parsedIncoming = null;
+      }
+      if (parsedIncoming) {
+        if (mode === 'replace') {
+          window.localStorage.setItem(academyKey, JSON.stringify(parsedIncoming));
+        } else {
+          const existingRaw = window.localStorage.getItem(academyKey);
+          if (!existingRaw) {
+            window.localStorage.setItem(academyKey, JSON.stringify(parsedIncoming));
+          } else {
+            try {
+              const cur = JSON.parse(existingRaw) as {
+                version?: number;
+                completedIds?: unknown[];
+                quizSelection?: Record<string, number>;
+              };
+              const mergedIds = Array.from(
+                new Set([
+                  ...(Array.isArray(cur.completedIds) ? cur.completedIds : []),
+                  ...(Array.isArray(parsedIncoming.completedIds) ? parsedIncoming.completedIds : []),
+                ]),
+              );
+              const mergedQuiz = {
+                ...(parsedIncoming.quizSelection ?? {}),
+                ...(cur.quizSelection ?? {}),
+              };
+              window.localStorage.setItem(
+                academyKey,
+                JSON.stringify({
+                  version: cur.version ?? parsedIncoming.version ?? 1,
+                  completedIds: mergedIds,
+                  quizSelection: mergedQuiz,
+                }),
+              );
+            } catch {
+              // Preserve existing valid localStorage if local payload is non-JSON.
+            }
+          }
+        }
+      }
+    }
+    if (localPrefs.futures_copy_sizer_json) {
+      const sizerKey = getProfileScopedStorageKey('bcm_futures_copy_sizer_v1');
+      let validSizerJson: string | null = null;
+      try {
+        const parsed = JSON.parse(localPrefs.futures_copy_sizer_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          validSizerJson = JSON.stringify(parsed);
+        }
+      } catch {
+        validSizerJson = null;
+      }
+      if (validSizerJson && (mode === 'replace' || !window.localStorage.getItem(sizerKey))) {
+        window.localStorage.setItem(sizerKey, validSizerJson);
+      }
+    }
+  } catch {
+    // Ignore storage quota or restricted webview errors.
+  }
+}
+
+function triggerTextDownload(filename: string, content: string, mimeType: string): boolean {
+  try {
+    if (typeof document === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return false;
+    }
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    if (!navigator.userAgent.includes('jsdom')) {
+      a.click();
+    }
+    document.body.removeChild(a);
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function ProbeSpinnerSvg() {
   return (
     <svg
@@ -162,6 +288,7 @@ interface DrawerProps {
   onSecretStatusChange?: (next: SecretStatus) => void;
   onPersonalReadonlySecretsMutated?: () => void;
   onTriggerDemo?: () => Promise<void> | void;
+  onBackupRestored?: () => void;
 }
 
 function formatBytesMb(bytes: number): string {
@@ -207,6 +334,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   onSecretStatusChange,
   onPersonalReadonlySecretsMutated,
   onTriggerDemo,
+  onBackupRestored,
 }: DrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTabKind>(initialTab);
   const feishuToggleId = useId();
@@ -309,6 +437,31 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   };
   const [openReleaseError, setOpenReleaseError] = useState<string | null>(null);
   const openReleaseSeqRef = useRef(0);
+  const [backupIncludeSettings, setBackupIncludeSettings] = useState(true);
+  const [backupIncludeAnomaly, setBackupIncludeAnomaly] = useState(true);
+  const [backupIncludeTraders, setBackupIncludeTraders] = useState(true);
+  const [backupIncludeSquare, setBackupIncludeSquare] = useState(true);
+  const [backupIncludeStrategy, setBackupIncludeStrategy] = useState(true);
+  const [backupIncludeSecrets, setBackupIncludeSecrets] = useState(true);
+  const [backupIncludeLocalPrefs, setBackupIncludeLocalPrefs] = useState(true);
+  const [backupExportPassphrase, setBackupExportPassphrase] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupStatusMsg, setBackupStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [exportedBackupFallback, setExportedBackupFallback] = useState<{
+    filename: string;
+    content: string;
+  } | null>(null);
+  const [backupImportFilename, setBackupImportFilename] = useState<string | null>(null);
+  const [backupImportContent, setBackupImportContent] = useState('');
+  const [backupImportPassphrase, setBackupImportPassphrase] = useState('');
+  const [backupPreview, setBackupPreview] = useState<BackupPreviewResult | null>(null);
+  const [backupImportMode, setBackupImportMode] = useState<BackupImportMode>('merge');
+  const [diagnosticBusy, setDiagnosticBusy] = useState(false);
+  const [diagnosticReport, setDiagnosticReport] = useState<DiagnosticReport | null>(null);
+  const [diagnosticStatusMsg, setDiagnosticStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const backupActionSeqRef = useRef(0);
+  const diagnosticSeqRef = useRef(0);
   const confirmInstallDialogRef = useRef<HTMLDivElement | null>(null);
   const confirmInstallCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const installUpdateBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -338,7 +491,22 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       confirmInstallClickLockRef.current = false;
     }
     if (!open) {
+      backupActionSeqRef.current += 1;
+      diagnosticSeqRef.current += 1;
       setConfirmClearTarget(null);
+      setBackupBusy(false);
+      setDiagnosticBusy(false);
+      setBackupExportPassphrase('');
+      setBackupImportPassphrase('');
+      setBackupPreview(null);
+      setBackupImportContent('');
+      setBackupImportFilename(null);
+      setExportedBackupFallback(null);
+      if (backupFileInputRef.current) {
+        backupFileInputRef.current.value = '';
+      }
+      setBackupStatusMsg(null);
+      setDiagnosticStatusMsg(null);
     }
   }, [open, activeTab, updateInfo?.supported, updateInfo?.update_available, installingUpdate, confirmingInstall]);
 
@@ -3568,6 +3736,491 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               )}
               </div>
             </div>
+
+            {bridge.exportConfigBackup && bridge.previewConfigBackup && bridge.importConfigBackup && (
+              <div
+                className="num"
+                style={{
+                  background: 'var(--color-CardBg)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 10,
+                  padding: 16,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>跨机配置加密备份与恢复（.bcmbackup）</div>
+                  <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    PBKDF2 + ChaCha20-Poly1305
+                  </span>
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', lineHeight: 1.55 }}>
+                  将通知/网络配置、关注列表、闹钟规则、广场收藏、AI 策略与加密密钥打包为可迁移备份文件，支持新设备一键还原。
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 6, fontSize: 12 }}>
+                  {[
+                    { label: '基础与网络设置', checked: backupIncludeSettings, set: setBackupIncludeSettings },
+                    { label: '异动阈值规则', checked: backupIncludeAnomaly, set: setBackupIncludeAnomaly },
+                    { label: '跟单与价格闹钟', checked: backupIncludeTraders, set: setBackupIncludeTraders },
+                    { label: '广场关注与收藏', checked: backupIncludeSquare, set: setBackupIncludeSquare },
+                    { label: '策略与金狗参数', checked: backupIncludeStrategy, set: setBackupIncludeStrategy },
+                    { label: 'API 与通道密钥', checked: backupIncludeSecrets, set: setBackupIncludeSecrets },
+                    { label: '学院与算仓偏好', checked: backupIncludeLocalPrefs, set: setBackupIncludeLocalPrefs },
+                  ].map((item) => (
+                    <label key={item.label} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={item.checked}
+                        disabled={backupBusy}
+                        onChange={(e) => item.set(e.target.checked)}
+                        style={{ accentColor: '#FCD535' }}
+                      />
+                      <span>{item.label}</span>
+                    </label>
+                  ))}
+                </div>
+
+                <div>
+                  <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
+                    备份加密口令{backupIncludeSecrets ? '（导出含密钥时必填）' : '（可选，留空则不加密）'}
+                  </div>
+                  <div className="bn-field" style={{ height: 34 }}>
+                    <input
+                      type="password"
+                      maxLength={256}
+                      aria-label="备份加密口令"
+                      placeholder={backupIncludeSecrets ? '输入至少 6 位口令以加密全部配置与密钥' : '可选：输入口令以加密备份文件'}
+                      value={backupExportPassphrase}
+                      disabled={backupBusy}
+                      onChange={(e) => setBackupExportPassphrase(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    disabled={backupBusy || !settingsReady}
+                    onClick={async () => {
+                      if (!bridge.exportConfigBackup) return;
+                      if (backupIncludeSecrets && !backupExportPassphrase.trim()) {
+                        setBackupStatusMsg({ ok: false, text: '导出包含 API 或通道密钥时，必须填写备份加密口令。' });
+                        return;
+                      }
+                      const seq = ++backupActionSeqRef.current;
+                      setBackupBusy(true);
+                      setBackupStatusMsg(null);
+                      setExportedBackupFallback(null);
+                      try {
+                        const res = await bridge.exportConfigBackup({
+                          include_settings: backupIncludeSettings,
+                          include_anomaly: backupIncludeAnomaly,
+                          include_traders: backupIncludeTraders,
+                          include_square: backupIncludeSquare,
+                          include_strategy: backupIncludeStrategy,
+                          include_secrets: backupIncludeSecrets,
+                          include_local_prefs: backupIncludeLocalPrefs,
+                          passphrase: backupExportPassphrase.trim() || null,
+                          local_prefs: backupIncludeLocalPrefs
+                            ? readBackupLocalPrefs()
+                            : { academy_completed_json: null, futures_copy_sizer_json: null },
+                        });
+                        if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                        const downloaded = triggerTextDownload(res.filename, res.content, 'application/json');
+                        setBackupExportPassphrase('');
+                        setExportedBackupFallback({ filename: res.filename, content: res.content });
+                        setBackupStatusMsg({
+                          ok: true,
+                          text: downloaded
+                            ? `已生成${res.encrypted ? '口令加密' : '未加密'}备份 ${res.filename}（含 ${res.summary.watched_traders_count} 名跟单员、${res.summary.secrets_count} 项密钥）。`
+                            : `已生成${res.encrypted ? '口令加密' : '未加密'}备份 ${res.filename}（当前 WebView 不支持自动下载，请点击下方「复制备份内容」保存）。`,
+                        });
+                      } catch (err) {
+                        if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                        setBackupStatusMsg({
+                          ok: false,
+                          text: formatUserErrorZh(err, { proxyMode: settings.proxy_mode }),
+                        });
+                      } finally {
+                        if (seq === backupActionSeqRef.current) {
+                          setBackupBusy(false);
+                        }
+                      }
+                    }}
+                  >
+                    {backupBusy ? '处理中...' : '导出配置备份 (.bcmbackup)'}
+                  </button>
+                  {exportedBackupFallback && (
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      onClick={async () => {
+                        const copied = await copyTextToClipboard(exportedBackupFallback.content);
+                        setBackupStatusMsg(
+                          copied
+                            ? {
+                                ok: true,
+                                text: `已将备份内容（${exportedBackupFallback.filename}）复制到剪贴板，请妥善保存为 .bcmbackup 文件。`,
+                              }
+                            : {
+                                ok: false,
+                                text: '剪贴板写入受限，请直接重新点击导出或更换浏览器环境保存。',
+                              },
+                        );
+                      }}
+                    >
+                      复制备份内容
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ borderTop: '1px solid var(--color-Line)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600 }}>从 .bcmbackup 文件恢复</div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <input
+                      ref={backupFileInputRef}
+                      type="file"
+                      accept=".bcmbackup,.json"
+                      aria-label="选择备份文件"
+                      disabled={backupBusy}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const seq = ++backupActionSeqRef.current;
+                        try {
+                          const text =
+                            typeof file.text === 'function'
+                              ? await file.text()
+                              : await new Promise<string>((resolve, reject) => {
+                                  const reader = new FileReader();
+                                  reader.onload = () => resolve(String(reader.result ?? ''));
+                                  reader.onerror = () => reject(reader.error ?? new Error('文件读取失败'));
+                                  reader.readAsText(file);
+                                });
+                          if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                          setBackupImportFilename(file.name);
+                          setBackupImportContent(text);
+                          setBackupPreview(null);
+                          setBackupStatusMsg(null);
+                        } catch (err) {
+                          if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                          setBackupStatusMsg({
+                            ok: false,
+                            text: `读取备份文件失败：${formatUserErrorZh(err)}`,
+                          });
+                        }
+                      }}
+                      style={{ fontSize: 12, maxWidth: '100%' }}
+                    />
+                    {backupImportFilename && (
+                      <span style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                        已选：{backupImportFilename}
+                      </span>
+                    )}
+                  </div>
+                  <div className="bn-field" style={{ height: 34 }}>
+                    <input
+                      type="password"
+                      maxLength={256}
+                      aria-label="导入解密口令"
+                      placeholder="若备份已加密，请输入导出时设置的口令"
+                      value={backupImportPassphrase}
+                      disabled={backupBusy}
+                      onChange={(e) => setBackupImportPassphrase(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input
+                        type="radio"
+                        name="bcm-backup-import-mode"
+                        checked={backupImportMode === 'merge'}
+                        disabled={backupBusy}
+                        onChange={() => setBackupImportMode('merge')}
+                        style={{ accentColor: '#FCD535' }}
+                      />
+                      <span>合并追加（保留本地已有项）</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input
+                        type="radio"
+                        name="bcm-backup-import-mode"
+                        checked={backupImportMode === 'replace'}
+                        disabled={backupBusy}
+                        onChange={() => setBackupImportMode('replace')}
+                        style={{ accentColor: '#FCD535' }}
+                      />
+                      <span>覆盖替换（以备份为准）</span>
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      disabled={backupBusy || !backupImportContent.trim()}
+                      onClick={async () => {
+                        if (!bridge.previewConfigBackup) return;
+                        const seq = ++backupActionSeqRef.current;
+                        setBackupBusy(true);
+                        setBackupStatusMsg(null);
+                        try {
+                          const preview = await bridge.previewConfigBackup(
+                            backupImportContent,
+                            backupImportPassphrase.trim() || null,
+                          );
+                          if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                          setBackupPreview(preview);
+                        } catch (err) {
+                          if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                          setBackupPreview(null);
+                          setBackupStatusMsg({
+                            ok: false,
+                            text: formatUserErrorZh(err, { proxyMode: settings.proxy_mode }),
+                          });
+                        } finally {
+                          if (seq === backupActionSeqRef.current) {
+                            setBackupBusy(false);
+                          }
+                        }
+                      }}
+                    >
+                      预览备份内容
+                    </button>
+                    <button
+                      type="button"
+                      className="bn-btn-yellow"
+                      disabled={backupBusy || !backupImportContent.trim() || !settingsReady}
+                      onClick={async () => {
+                        if (!bridge.importConfigBackup) return;
+                        const seq = ++backupActionSeqRef.current;
+                        setBackupBusy(true);
+                        setBackupStatusMsg(null);
+                        try {
+                          const imported = await bridge.importConfigBackup(
+                            backupImportContent,
+                            backupImportPassphrase.trim() || null,
+                            backupImportMode,
+                          );
+                          if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                          applyRestoredLocalPrefs(imported.local_prefs, imported.mode);
+                          setBackupImportPassphrase('');
+                          setBackupPreview(null);
+                          setBackupImportContent('');
+                          setBackupImportFilename(null);
+                          if (backupFileInputRef.current) {
+                            backupFileInputRef.current.value = '';
+                          }
+                          const proxyNotice = imported.proxy_reset_to_direct
+                            ? ' 原自定义代理含加密凭据但备份未含密钥，代理已安全重置为「自动直连」。'
+                            : '';
+                          setBackupStatusMsg({
+                            ok: true,
+                            text: `备份导入成功（模式：${imported.mode === 'replace' ? '覆盖替换' : '合并追加'}，已重新加密导入 ${imported.imported_secrets_count} 项密钥）。${proxyNotice}`,
+                          });
+                          onBackupRestored?.();
+                        } catch (err) {
+                          if (!openRef.current || seq !== backupActionSeqRef.current) return;
+                          setBackupStatusMsg({
+                            ok: false,
+                            text: formatUserErrorZh(err, { proxyMode: settings.proxy_mode }),
+                          });
+                        } finally {
+                          if (seq === backupActionSeqRef.current) {
+                            setBackupBusy(false);
+                          }
+                        }
+                      }}
+                    >
+                      确认导入恢复
+                    </button>
+                  </div>
+
+                  {backupPreview && (
+                    <div
+                      data-testid="backup-preview-summary"
+                      style={{
+                        background: 'var(--color-BasicBg)',
+                        border: '1px solid var(--color-Line)',
+                        borderRadius: 6,
+                        padding: '8px 10px',
+                        fontSize: 12,
+                        color: 'var(--color-SecondaryText)',
+                        lineHeight: 1.55,
+                      }}
+                    >
+                      <div>
+                        备份版本：v{backupPreview.app_version}（格式 v{backupPreview.format_version}）·{' '}
+                        {backupPreview.encrypted
+                          ? backupPreview.locked
+                            ? '已加密（输入口令后可解锁密钥明细）'
+                            : '已口令验证通过'
+                          : '未加密'}
+                      </div>
+                      <div>
+                        包含条目：跟单员 {backupPreview.summary.watched_traders_count} 名 · 价格闹钟{' '}
+                        {backupPreview.summary.price_alert_rules_count} 条 · 广场收藏{' '}
+                        {backupPreview.summary.square_bookmarks_count} 条 · 密钥{' '}
+                        {backupPreview.summary.secrets_count} 项
+                      </div>
+                    </div>
+                  )}
+
+                  {backupStatusMsg && (
+                    <div
+                      role={backupStatusMsg.ok ? 'status' : 'alert'}
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        fontSize: 12,
+                        lineHeight: 1.5,
+                        background: backupStatusMsg.ok
+                          ? 'rgba(14, 203, 129, 0.12)'
+                          : 'rgba(246, 70, 93, 0.12)',
+                        border: `1px solid ${backupStatusMsg.ok ? 'var(--color-Buy)' : 'var(--color-Sell)'}`,
+                        color: backupStatusMsg.ok ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      {backupStatusMsg.text}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {bridge.exportDiagnosticReport && (
+              <div
+                className="num"
+                style={{
+                  background: 'var(--color-CardBg)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 10,
+                  padding: 16,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 14 }}>运行日志与脱敏诊断报告</div>
+                <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', lineHeight: 1.55 }}>
+                  自动汇总版本、代理策略（已脱敏凭据）、WS 健康、SQLite 自检及近期脱敏错误日志，提交 GitHub Issue 时可直接附带。
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    disabled={diagnosticBusy}
+                    onClick={async () => {
+                      if (!bridge.exportDiagnosticReport) return;
+                      const seq = ++diagnosticSeqRef.current;
+                      setDiagnosticBusy(true);
+                      setDiagnosticStatusMsg(null);
+                      try {
+                        const report = await bridge.exportDiagnosticReport();
+                        if (!openRef.current || seq !== diagnosticSeqRef.current) return;
+                        setDiagnosticReport(report);
+                        setDiagnosticStatusMsg({
+                          ok: true,
+                          text: `已生成脱敏诊断报告（含 ${report.recent_logs_count} 条近期日志，已自动剔除本地路径与密钥）。`,
+                        });
+                      } catch (err) {
+                        if (!openRef.current || seq !== diagnosticSeqRef.current) return;
+                        setDiagnosticStatusMsg({
+                          ok: false,
+                          text: formatUserErrorZh(err, { proxyMode: settings.proxy_mode }),
+                        });
+                      } finally {
+                        if (seq === diagnosticSeqRef.current) {
+                          setDiagnosticBusy(false);
+                        }
+                      }
+                    }}
+                  >
+                    {diagnosticBusy ? '收集中...' : '生成脱敏诊断报告'}
+                  </button>
+                  {diagnosticReport && (
+                    <>
+                      <button
+                        type="button"
+                        className="bn-btn-gray"
+                        onClick={async () => {
+                          const copied = await copyTextToClipboard(diagnosticReport.markdown_text);
+                          setDiagnosticStatusMsg(
+                            copied
+                              ? { ok: true, text: '脱敏诊断报告已复制到剪贴板。' }
+                              : { ok: false, text: '无法访问剪贴板，请点击「下载诊断报告」保存或手动选中下方报告文本复制。' },
+                          );
+                        }}
+                      >
+                        复制诊断报告
+                      </button>
+                      <button
+                        type="button"
+                        className="bn-btn-yellow"
+                        onClick={() => {
+                          const downloaded = triggerTextDownload(
+                            diagnosticReport.filename,
+                            diagnosticReport.markdown_text,
+                            'text/markdown;charset=utf-8',
+                          );
+                          setDiagnosticStatusMsg(
+                            downloaded
+                              ? { ok: true, text: `已下载诊断文件 ${diagnosticReport.filename}。` }
+                              : { ok: false, text: '当前运行环境不支持直接下载文件，请点击「复制诊断报告」获取完整文本。' },
+                          );
+                        }}
+                      >
+                        下载诊断报告 (.md)
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {diagnosticReport && (
+                  <pre
+                    data-testid="diagnostic-report-preview"
+                    style={{
+                      margin: 0,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      background: 'var(--color-BasicBg)',
+                      border: '1px solid var(--color-Line)',
+                      color: 'var(--color-SecondaryText)',
+                      fontSize: 11,
+                      lineHeight: 1.45,
+                      maxHeight: 180,
+                      overflowY: 'auto',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {diagnosticReport.markdown_text}
+                  </pre>
+                )}
+
+                {diagnosticStatusMsg && (
+                  <div
+                    role={diagnosticStatusMsg.ok ? 'status' : 'alert'}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                      background: diagnosticStatusMsg.ok
+                        ? 'rgba(14, 203, 129, 0.12)'
+                        : 'rgba(246, 70, 93, 0.12)',
+                      border: `1px solid ${diagnosticStatusMsg.ok ? 'var(--color-Buy)' : 'var(--color-Sell)'}`,
+                      color: diagnosticStatusMsg.ok ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                    }}
+                  >
+                    {diagnosticStatusMsg.text}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
         </div>

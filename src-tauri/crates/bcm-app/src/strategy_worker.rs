@@ -118,6 +118,11 @@ async fn persist_strategy_state_with_log(
 ) {
     if let Err(err) = state.persist_strategy_state().await {
         eprintln!("[bcm-app] strategy_worker failed to persist state ({sym}): {err}");
+        bcm_storage::log_event(
+            bcm_storage::LogLevel::Error,
+            "strategy_worker",
+            &format!("failed to persist state ({sym}): {err}"),
+        );
         state
             .append_strategy_log("ERROR", sym, format!("{err_prefix}: {err}"))
             .await;
@@ -350,6 +355,11 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
             .await;
         if let Err(err) = state.persist_strategy_state().await {
             eprintln!("[bcm-app] strategy_worker failed to persist kill-switch state: {err}");
+            bcm_storage::log_event(
+                bcm_storage::LogLevel::Error,
+                "strategy_worker",
+                &format!("failed to persist kill-switch state: {err}"),
+            );
             state
                 .append_strategy_log(
                     "ERROR",
@@ -399,6 +409,11 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         Ok(v) => v,
         Err(err) => {
             eprintln!("[bcm-app] strategy_worker failed to decrypt ai_filter_api_key: {err}");
+            bcm_storage::log_event(
+                bcm_storage::LogLevel::Error,
+                "strategy_worker",
+                &format!("failed to decrypt ai_filter_api_key: {err}"),
+            );
             if cfg.ai_filter.enabled {
                 state
                     .append_strategy_log(
@@ -433,6 +448,11 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 (Ok(k), Ok(s)) => (k, s),
                 (Err(err), _) | (_, Err(err)) => {
                     eprintln!("[bcm-app] strategy_worker failed to decrypt Testnet secrets: {err}");
+                    bcm_storage::log_event(
+                        bcm_storage::LogLevel::Error,
+                        "strategy_worker",
+                        &format!("failed to decrypt Testnet secrets: {err}"),
+                    );
                     state
                         .append_strategy_log(
                             "ERROR",
@@ -3792,6 +3812,11 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
             }
             Err(err) => {
                 eprintln!("[bcm-app] meme_radar_cycle mtm-only error: {err}");
+                bcm_storage::log_event(
+                    bcm_storage::LogLevel::Error,
+                    "meme_radar",
+                    &format!("mtm-only cycle error: {err}"),
+                );
             }
         }
         if let Some(secs) = price_report.rate_limited_retry_secs {
@@ -3902,6 +3927,11 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
             .await
         {
             eprintln!("[bcm-app] meme_radar_cycle outcome error: {err}");
+            bcm_storage::log_event(
+                bcm_storage::LogLevel::Error,
+                "meme_radar",
+                &format!("outcome cycle error: {err}"),
+            );
         } else if let Some(price_err) = price_report.error {
             *state.meme_last_error.write().await = Some(bcm_core::sanitize_error_for_ui(&price_err));
         }

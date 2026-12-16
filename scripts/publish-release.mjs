@@ -180,6 +180,7 @@ export function collectGitHubDiagnostics({ repo, execGh, env }) {
 export async function publishGitHubRelease(options, deps = {}) {
   const {
     tag,
+    title = '',
     repo,
     targetCommitish = '',
     notesFile,
@@ -193,6 +194,7 @@ export async function publishGitHubRelease(options, deps = {}) {
   } = options;
 
   if (!tag) throw new Error('Release --tag is required');
+  const resolvedTitle = String(title || '').replace(/[\r\n]+/g, ' ').trim() || tag;
   if (!repo) throw new Error('Repository --repo is required');
   if (!notesFile || !fs.existsSync(notesFile)) {
     throw new Error(`Release notes file does not exist: ${notesFile}`);
@@ -250,7 +252,7 @@ export async function publishGitHubRelease(options, deps = {}) {
           logger.log(
             `[publish-release] Release ${tag} already exists (${existing.url || 'no-url'}); syncing notes and uploading ${assets.length} assets with --clobber (token=${candidate.source}, attempt=${attempt})...`,
           );
-          const editArgs = ['release', 'edit', tag, '--repo', repo, '--title', tag, '--notes-file', notesFile];
+          const editArgs = ['release', 'edit', tag, '--repo', repo, '--title', resolvedTitle, '--notes-file', notesFile];
           if (!prerelease && existing.isPrerelease) {
             editArgs.push('--prerelease=false');
           }
@@ -277,7 +279,7 @@ export async function publishGitHubRelease(options, deps = {}) {
           '--repo',
           repo,
           '--title',
-          tag,
+          resolvedTitle,
           '--notes-file',
           notesFile,
         ];
@@ -343,8 +345,12 @@ export async function publishGitHubRelease(options, deps = {}) {
 
 if (process.argv[1] && isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]))) {
   const { values: args } = parseCliArgs(process.argv.slice(2), { flags: ['prerelease', 'verify-tag'] });
+  const titleFile = String(args['title-file'] || '').trim();
+  const titleFromFile = titleFile && fs.existsSync(titleFile) ? fs.readFileSync(titleFile, 'utf8').trim() : '';
+  const resolvedCliTitle = String(args.title || titleFromFile || '').trim();
   publishGitHubRelease({
     tag: String(args.tag || process.env.RESOLVED_TAG || '').trim(),
+    title: resolvedCliTitle,
     repo: String(args.repo || process.env.GITHUB_REPOSITORY || '').trim(),
     targetCommitish: String(args.target || process.env.GITHUB_SHA || '').trim(),
     notesFile: String(args['notes-file'] || 'release-notes.md').trim(),

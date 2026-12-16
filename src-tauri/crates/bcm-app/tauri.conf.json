@@ -33,7 +33,7 @@
     "shortDescription": "币安跟单穿透、衍生品清算雷达与确定性量化策略原生终端",
     "longDescription": "BCM Terminal 是一款基于 Tauri 2 构建的高性能原生交易监控与分析终端，集成 U 本位合约看盘、带单员隐藏仓位穿透、短线精灵异动雷达、清算磁吸估算、确定性量化策略回测与实盘/模拟监控。",
     "category": "Finance",
-    "copyright": "Copyright (c) 2026 BinanceCopyMonitor Contributors",
+    "copyright": "Copyright (c) 2026 BCM Terminal Contributors",
     "publisher": "Aw999Lab",
     "homepage": "https://github.com/Aw999Lab/bcm-terminal",
     "android": {

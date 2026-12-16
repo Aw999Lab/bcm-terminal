@@ -16,6 +16,8 @@ import visualPrototypeHtml from '../docs/prototypes/visual-terminal-prototype.ht
 import bugReportYml from '../.github/ISSUE_TEMPLATE/bug_report.yml?raw';
 import prTemplateMd from '../.github/pull_request_template.md?raw';
 import tasteIndexHtml from '../taste/binance/index.html?raw';
+import bcmAppLibRs from '../src-tauri/crates/bcm-app/src/lib.rs?raw';
+import bcmStorageLibRs from '../src-tauri/crates/bcm-storage/src/lib.rs?raw';
 import packageJson from '../package.json';
 import { defaultBridge } from './bridge/client';
 
@@ -108,9 +110,9 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(readmeMd).toMatch(/STRAT\["bcm-strategy<br\/>6套量化回测[^"]*「链上 P 小将 · 枯坐抓金狗」"\]/);
   });
 
-  it('keeps contributors, code-standards, LESSONS, and dogfood docs aligned with AGENTS.md (#467, #537, #586)', () => {
+  it('keeps contributors, code-standards, LESSONS, and dogfood docs aligned with AGENTS.md (#467, #537, #586, #624)', () => {
     expect(contributorsMd).toContain('简体中文');
-    expect(dogfoodMd).toMatch(/Hard-Blocked Outbound Channels[\s\S]*ntfy/);
+    expect(dogfoodMd).toMatch(/外发通道硬阻断[\s\S]*ntfy/);
     expect(dogfoodMd).toMatch(/macOS[\s\S]*Linux/);
     expect(dogfoodMd).toContain('cdp-unsupported');
     expect(dogfoodMd).toMatch(/WKWebView|WebKitGTK/);
@@ -119,18 +121,42 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(dogfoodMd).not.toContain('sha1(scenario + assertion + version)');
     expect(dogfoodMd).toContain('${scenario}:${assertion}');
     expect(codeStandardsMd).toMatch(
-      /attach the `layoutScore`[^.\n]*in the PR description or fast-lane commit \/ Issue verification comment/,
+      /PR 描述或快车道提交\/Issue 验收评论中附上 `layoutScore`/,
     );
     expect(codeStandardsMd).toContain('npm run build:vite');
     expect(codeStandardsMd).not.toMatch(/\bnpm run build\b(?!:)/);
     expect(lessonsMd).not.toMatch(/branched from `origin\/main`, open a PR, and merge via `gh pr merge/);
   });
 
-  it('keeps docs/subsystems/README.md, UI tokens spec, archived docs, GitHub templates, and taste canvas synchronized', () => {
-    expect(subsystemsReadmeMd).toContain('10 anomaly types');
-    expect(subsystemsReadmeMd).toContain('6 quant presets');
+  it('keeps docs/subsystems/README.md, UI tokens spec, archived docs, GitHub templates, and taste canvas synchronized (#624)', () => {
+    expect(subsystemsReadmeMd).toContain('10 种异动类型');
+    expect(subsystemsReadmeMd).toContain('6 套量化策略预设');
     expect(subsystemsReadmeMd).toContain('6-tab');
     expect(subsystemsReadmeMd).toContain('MemeRadarTab');
+
+    // Every registered Tauri IPC command in bcm-app/src/lib.rs must be indexed in docs/subsystems/README.md
+    const handlerMatch = bcmAppLibRs.match(/generate_handler!\[([\s\S]*?)\]/);
+    expect(handlerMatch).not.toBeNull();
+    const registeredCommands = Array.from(
+      handlerMatch![1].matchAll(/commands::([a-z0-9_]+)/gi),
+    ).map((m) => m[1]);
+    expect(registeredCommands.length).toBeGreaterThanOrEqual(70);
+    for (const cmd of registeredCommands) {
+      expect(subsystemsReadmeMd, `Missing IPC command ${cmd} in docs/subsystems/README.md`).toContain(
+        `\`${cmd}\``,
+      );
+    }
+
+    // Every SQLite table in bcm-storage/src/lib.rs must be indexed in docs/subsystems/README.md
+    const sqliteTables = Array.from(
+      bcmStorageLibRs.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z0-9_]+)/gi),
+    ).map((m) => m[1]);
+    expect(sqliteTables.length).toBeGreaterThanOrEqual(15);
+    for (const tbl of sqliteTables) {
+      expect(subsystemsReadmeMd, `Missing SQLite table ${tbl} in docs/subsystems/README.md`).toContain(
+        `\`${tbl}\``,
+      );
+    }
 
     expect(uiTokensMd).toContain('6-Tab');
     expect(uiTokensMd).not.toContain('5-Tab');

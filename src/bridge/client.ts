@@ -9,9 +9,15 @@ import type {
   AppSettings,
   AppUpdateInfo,
   AppUpdateProgress,
+  BackupExportOptions,
+  BackupExportResult,
+  BackupImportMode,
+  BackupImportResult,
+  BackupPreviewResult,
   BcmBridge,
   ChannelKind,
   DerivativesOverview,
+  DiagnosticReport,
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
@@ -1269,6 +1275,170 @@ const rawDefaultBridge: BcmBridge = {
       );
     }
     return () => {};
+  },
+
+  async exportConfigBackup(options: BackupExportOptions): Promise<BackupExportResult> {
+    if (isTauriRuntime()) {
+      return invoke<BackupExportResult>('export_config_backup', { options });
+    }
+    const nowMs = Date.now();
+    const summary = {
+      has_settings: options.include_settings,
+      has_anomaly_config: options.include_anomaly,
+      watched_traders_count: 0,
+      price_alert_rules_count: 0,
+      watched_square_creators_count: 0,
+      square_bookmarks_count: 0,
+      has_strategy_state: options.include_strategy,
+      has_meme_sniper_state: options.include_strategy,
+      secrets_count: 0,
+      has_academy_progress: Boolean(options.local_prefs.academy_completed_json),
+      has_copy_sizer_prefs: Boolean(options.local_prefs.futures_copy_sizer_json),
+    };
+    const payloadJson = JSON.stringify({
+      includes_secrets: false,
+      settings: options.include_settings ? localSettings : null,
+      local_prefs: options.local_prefs,
+    });
+    const payloadB64 = btoa(unescape(encodeURIComponent(payloadJson)));
+    const content = JSON.stringify(
+      {
+        magic: 'BCM-BACKUP-V1',
+        format_version: 1,
+        app_version: '0.5.37',
+        exported_at_ms: nowMs,
+        encrypted: false,
+        summary,
+        payload_b64: payloadB64,
+      },
+      null,
+      2,
+    );
+    return {
+      filename: `bcm-terminal-backup-preview-${nowMs}.bcmbackup`,
+      content,
+      encrypted: false,
+      summary,
+    };
+  },
+
+  async previewConfigBackup(
+    backupContent: string,
+    passphrase?: string | null,
+  ): Promise<BackupPreviewResult> {
+    if (isTauriRuntime()) {
+      return invoke<BackupPreviewResult>('preview_config_backup', {
+        backupContent,
+        passphrase: passphrase ?? null,
+      });
+    }
+    const env = JSON.parse(backupContent) as {
+      magic?: string;
+      format_version?: number;
+      app_version?: string;
+      exported_at_ms?: number;
+      encrypted?: boolean;
+      summary?: BackupPreviewResult['summary'];
+    };
+    if (env.magic !== 'BCM-BACKUP-V1') {
+      throw new Error('不是有效的 BCM Terminal 备份文件（魔数不匹配）');
+    }
+    return {
+      format_version: env.format_version ?? 1,
+      app_version: env.app_version ?? '0.5.37',
+      exported_at_ms: env.exported_at_ms ?? Date.now(),
+      encrypted: Boolean(env.encrypted),
+      locked: Boolean(env.encrypted && !passphrase?.trim()),
+      summary: env.summary ?? {
+        has_settings: false,
+        has_anomaly_config: false,
+        watched_traders_count: 0,
+        price_alert_rules_count: 0,
+        watched_square_creators_count: 0,
+        square_bookmarks_count: 0,
+        has_strategy_state: false,
+        has_meme_sniper_state: false,
+        secrets_count: 0,
+        has_academy_progress: false,
+        has_copy_sizer_prefs: false,
+      },
+      secret_keys: [],
+    };
+  },
+
+  async importConfigBackup(
+    backupContent: string,
+    passphrase: string | null | undefined,
+    mode: BackupImportMode,
+  ): Promise<BackupImportResult> {
+    if (isTauriRuntime()) {
+      return invoke<BackupImportResult>('import_config_backup', {
+        backupContent,
+        passphrase: passphrase ?? null,
+        mode,
+      });
+    }
+    const env = JSON.parse(backupContent) as {
+      magic?: string;
+      app_version?: string;
+      encrypted?: boolean;
+      summary?: BackupImportResult['summary'];
+      payload_b64?: string;
+    };
+    if (env.magic !== 'BCM-BACKUP-V1' || !env.payload_b64) {
+      throw new Error('不是有效的 BCM Terminal 备份文件');
+    }
+    if (env.encrypted) {
+      throw new Error('口令加密备份请在桌面/Android 原生客户端内导入解密');
+    }
+    const payload = JSON.parse(decodeURIComponent(escape(atob(env.payload_b64)))) as {
+      settings?: AppSettings | null;
+      local_prefs?: BackupImportResult['local_prefs'];
+    };
+    if (payload.settings && mode === 'replace') {
+      localSettings = { ...payload.settings };
+    }
+    return {
+      mode,
+      app_version: env.app_version ?? '0.5.37',
+      summary: env.summary ?? {
+        has_settings: Boolean(payload.settings),
+        has_anomaly_config: false,
+        watched_traders_count: 0,
+        price_alert_rules_count: 0,
+        watched_square_creators_count: 0,
+        square_bookmarks_count: 0,
+        has_strategy_state: false,
+        has_meme_sniper_state: false,
+        secrets_count: 0,
+        has_academy_progress: Boolean(payload.local_prefs?.academy_completed_json),
+        has_copy_sizer_prefs: Boolean(payload.local_prefs?.futures_copy_sizer_json),
+      },
+      imported_secrets_count: 0,
+      local_prefs: payload.local_prefs ?? {
+        academy_completed_json: null,
+        futures_copy_sizer_json: null,
+      },
+      proxy_reset_to_direct: false,
+    };
+  },
+
+  async exportDiagnosticReport(): Promise<DiagnosticReport> {
+    if (isTauriRuntime()) {
+      return invoke<DiagnosticReport>('export_diagnostic_report');
+    }
+    const nowMs = Date.now();
+    return {
+      filename: `bcm-terminal-diagnostics-preview-${nowMs}.md`,
+      generated_at_ms: nowMs,
+      app_version: '0.5.37',
+      platform: 'browser-preview',
+      runtime_profile: 'preview',
+      db_degraded: false,
+      worker_panic_count: 0,
+      recent_logs_count: 0,
+      markdown_text: '# BCM Terminal 脱敏诊断报告（浏览器预览模式）\n\n- 当前运行于浏览器预览沙盒，无本地 SQLite 与代理网络。',
+    };
   },
 };
 

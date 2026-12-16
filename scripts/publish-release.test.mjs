@@ -336,4 +336,45 @@ describe('publish-release (#623)', () => {
     expect(res.status).not.toBe(0);
     expect(res.stderr).toContain('Release notes file does not exist');
   });
+
+  it('passes custom Simplified Chinese --title (from title option) to gh release create and edit (#624)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-pub-title-'));
+    try {
+      const { assetsDir, notesFile } = makeReleaseFixture(tmpDir);
+      const calls = [];
+      const customTitle = 'BCM Terminal v0.5.38：配置备份与脱敏诊断闭环';
+      await publishGitHubRelease(
+        {
+          tag: 'v0.5.38',
+          title: customTitle,
+          repo: 'Aw999Lab/bcm-terminal',
+          targetCommitish: 'deadbeef',
+          notesFile,
+          assetsDir,
+          env: { GH_TOKEN: 'tok' },
+        },
+        {
+          sleep: async () => {},
+          logger: { log: () => {}, warn: () => {}, error: () => {} },
+          execGh: (args) => {
+            calls.push(args);
+            if (args[0] === 'release' && args[1] === 'view') {
+              throw new Error('release not found');
+            }
+            if (args[0] === 'release' && args[1] === 'create') {
+              return 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.38\n';
+            }
+            throw new Error(`Unexpected call: ${args.join(' ')}`);
+          },
+        },
+      );
+      const createCall = calls.find((a) => a[0] === 'release' && a[1] === 'create');
+      expect(createCall).toBeDefined();
+      const titleIdx = createCall.indexOf('--title');
+      expect(titleIdx).toBeGreaterThan(-1);
+      expect(createCall[titleIdx + 1]).toBe(customTitle);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

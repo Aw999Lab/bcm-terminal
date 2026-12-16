@@ -532,11 +532,21 @@ pub(crate) async fn process_polled_snapshot_with_guards(
                     "[bcm-app] copy_poller failed to persist snapshot for {}: {err}",
                     reconciled.portfolio_id
                 );
+                bcm_storage::log_event(
+                    bcm_storage::LogLevel::Error,
+                    "copy_poller",
+                    &format!("failed to persist snapshot for {}: {err}", reconciled.portfolio_id),
+                );
             }
             Err(err) => {
                 eprintln!(
                     "[bcm-app] copy_poller persist task failed for {}: {err}",
                     reconciled.portfolio_id
+                );
+                bcm_storage::log_event(
+                    bcm_storage::LogLevel::Error,
+                    "copy_poller",
+                    &format!("persist task failed for {}: {err}", reconciled.portfolio_id),
                 );
             }
         }
@@ -781,6 +791,11 @@ async fn run_single_trader_poll(
                 eprintln!(
                     "[bcm-app] copy_poller fetch failed for {}: {safe_err_msg}",
                     trader.portfolio_id
+                );
+                bcm_storage::log_event(
+                    bcm_storage::LogLevel::Warn,
+                    "copy_poller",
+                    &format!("fetch failed for {}: {safe_err_msg}", trader.portfolio_id),
                 );
             }
             if let Some(ref app_handle) = app {

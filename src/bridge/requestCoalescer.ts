@@ -172,6 +172,22 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     }
   };
 
+  const importConfigBackup: NonNullable<BcmBridge['importConfigBackup']> = async (
+    backupContent,
+    passphrase,
+    mode,
+  ) => {
+    invalidateAll();
+    try {
+      if (!bridge.importConfigBackup) {
+        throw new Error('当前运行环境不支持配置备份导入');
+      }
+      return await bridge.importConfigBackup(backupContent, passphrase, mode);
+    } finally {
+      invalidateAll();
+    }
+  };
+
   const getDerivativesOverview: BcmBridge['getDerivativesOverview'] = (symbol, period, force) => {
     if (force) {
       return bridge.getDerivativesOverview(symbol, period ?? '5m', true);
@@ -249,6 +265,9 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
       if (prop === 'saveSettings') return saveSettings;
       if (prop === 'saveSecret') return saveSecret;
       if (prop === 'saveSecretsBatch') return saveSecretsBatch;
+      if (prop === 'importConfigBackup') {
+        return typeof target.importConfigBackup === 'function' ? importConfigBackup : undefined;
+      }
       const val = Reflect.get(target, prop, receiver);
       return typeof val === 'function' ? val.bind(target) : val;
     },

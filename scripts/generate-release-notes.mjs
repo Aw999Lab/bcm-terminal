@@ -197,6 +197,27 @@ function formatCommitBullet({ sha, subject }, { backtickSha = true } = {}) {
   return backtickSha ? `- ${cleanSubject} (\`${shortSha}\`)` : `- ${cleanSubject} (${shortSha})`;
 }
 
+export function buildReleaseTitle({
+  tag: rawTag,
+  commits = [],
+  strictZh = false,
+}) {
+  assertChineseUserCommits(commits, strictZh);
+  const { tag } = normalizeTagAndVersion(rawTag);
+  const { visibleCommits } = collectVisibleUserCommits(commits, 2);
+  const highlights = visibleCommits
+    .map((c) => formatUserFacingSubject(c.subject).replace(/[。；;，,\s]+$/g, ''))
+    .filter(Boolean);
+  if (highlights.length === 0) {
+    return `BCM Terminal ${tag}：稳定性、性能与跨端体验更新`;
+  }
+  let summary = highlights.join('、');
+  if (summary.length > 64) {
+    summary = `${summary.slice(0, 61)}...`;
+  }
+  return `BCM Terminal ${tag}：${summary}`;
+}
+
 export function buildUpdaterSummary({
   tag: rawTag,
   commits = [],
@@ -405,6 +426,10 @@ if (process.argv[1] && isCliEntrypoint(import.meta.url, path.resolve(process.arg
   if (args['summary-out']) {
     const summary = buildUpdaterSummary({ tag, commits, strictZh });
     writeFileAtomic(args['summary-out'], summary, 'utf8');
+  }
+  if (args['title-out']) {
+    const title = buildReleaseTitle({ tag, commits, strictZh });
+    writeFileAtomic(args['title-out'], `${title}\n`, 'utf8');
   }
   console.log(`Generated ${outPath} for ${tag} (prev=${prevTag || 'none'}, androidSigning=${androidSigningMode})`);
 }
