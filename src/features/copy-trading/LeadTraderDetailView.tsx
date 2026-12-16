@@ -441,6 +441,8 @@ export function LeadTraderDetailView({
         ref={backBtnRef}
         type="button"
         data-testid="ct-back-to-list"
+        aria-keyshortcuts="Escape Alt+ArrowLeft"
+        title="返回带单列表 (Esc / Alt+←)"
         onClick={onBack}
         style={{
           background: 'none',

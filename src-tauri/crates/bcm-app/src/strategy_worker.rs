@@ -1405,7 +1405,15 @@ async fn maybe_sync_testnet(
     let Some((k, s)) = tn_creds else {
         return;
     };
-    let spec = futures_client.get_or_fetch_spec(sym).await;
+    let Some(spec) = run_until_strategy_epoch_change(
+        state,
+        expected_epoch,
+        futures_client.get_or_fetch_spec(sym),
+    )
+    .await
+    else {
+        return;
+    };
     if should_abort_testnet_sync(state, expected_epoch).await {
         return;
     }
@@ -1803,7 +1811,15 @@ pub(crate) async fn process_symbol_bars_with_options(
     let last_bar_ts = closed_bars.last().map(|b| b.open_time_ms).unwrap_or(0);
     let latest_price = bars.last().map(|b| b.close).unwrap_or(0.0);
 
-    let spec = futures_client.get_or_fetch_spec(sym).await;
+    let Some(spec) = run_until_strategy_epoch_change(
+        state,
+        expected_epoch,
+        futures_client.get_or_fetch_spec(sym),
+    )
+    .await
+    else {
+        return reconciled_dirty;
+    };
     if expected_epoch.is_some_and(|e| state.strategy_epoch.load(Ordering::SeqCst) != e) {
         return reconciled_dirty;
     }

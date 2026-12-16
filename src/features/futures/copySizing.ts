@@ -265,13 +265,36 @@ export function quantizeToStep(value: number, step: number, precision: number): 
   }
   const ratio = value / step;
   if (!Number.isFinite(ratio)) return 0;
+  if (ratio > Number.MAX_SAFE_INTEGER) {
+    // Avoid integer-step precision loss when value / step exceeds 2^53.
+    if (step <= 1 && value >= 1 && value <= Number.MAX_SAFE_INTEGER) {
+      const inv = 1 / step;
+      if (Math.abs(inv - Math.round(inv)) < 1e-9) {
+        const intPart = Math.floor(value);
+        const fracPart = value - intPart;
+        if (fracPart <= 0) return intPart;
+        if (fracPart < value) {
+          return intPart + quantizeToStep(fracPart, step, effPrec);
+        }
+      }
+    }
+    let res = Math.floor(ratio) * step;
+    if (!Number.isFinite(res)) return 0;
+    if (res > value) {
+      res = value - Math.max(step, Math.abs(value) * Number.EPSILON * 2);
+      if (res < 0) res = 0;
+    }
+    return res;
+  }
   const tol = Math.min(0.25, Math.max(1e-12, ratio * 1e-13));
   let steps = Math.floor(ratio + tol);
   const roundSteps = (s: number): number => {
     const q = s * step;
     if (!Number.isFinite(q)) return 0;
     const scaled = q * factor;
-    return Number.isFinite(scaled) ? Math.round(scaled) / factor : q;
+    return Number.isFinite(scaled) && Math.abs(scaled) <= Number.MAX_SAFE_INTEGER
+      ? Math.round(scaled) / factor
+      : q;
   };
   let res = roundSteps(steps);
   if (res > value && steps > 0) {

@@ -182,16 +182,16 @@ function LeadDetailLoadingSkeleton({
             <span>正在穿透回放近 60 天成交与历史仓位记录...</span>
           </div>
           <div className="ld-card" style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-              <div className="ct-skeleton-line" style={{ width: 64, height: 64, borderRadius: '50%' }} />
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="ct-skeleton-line" style={{ width: 160, height: 22 }} />
-                <div className="ct-skeleton-line" style={{ width: 240, height: 14 }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 16, minWidth: 0, maxWidth: '100%' }}>
+              <div className="ct-skeleton-line" style={{ width: 64, height: 64, borderRadius: '50%', flexShrink: 0 }} />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0, flex: 1 }}>
+                <div className="ct-skeleton-line" style={{ width: 160, maxWidth: '100%', height: 22 }} />
+                <div className="ct-skeleton-line" style={{ width: 240, maxWidth: '100%', height: 14 }} />
               </div>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 210 }}>
-              <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
-              <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, flex: '0 1 210px', width: '100%', maxWidth: 210 }}>
+              <div className="ct-skeleton-line" style={{ width: '100%', maxWidth: 210, height: 34 }} />
+              <div className="ct-skeleton-line" style={{ width: '100%', maxWidth: 210, height: 34 }} />
             </div>
           </div>
           <div className="ld-grid">
@@ -810,8 +810,6 @@ export const CopyTradingView = memo(function CopyTradingView({
       if (
         ev.defaultPrevented ||
         isImeComposing(ev) ||
-        ev.key !== 'Escape' ||
-        hasModifierKey(ev) ||
         hasBlockingOverlayOpen() ||
         hasOpenHelpTip() ||
         isKeyboardEventInsideSelector(ev, '.bn-signal-toast') ||
@@ -819,7 +817,11 @@ export const CopyTradingView = memo(function CopyTradingView({
       ) {
         return;
       }
+      const isBackKey =
+        (ev.key === 'Escape' && !hasModifierKey(ev)) ||
+        (ev.key === 'ArrowLeft' && ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey);
       if (
+        isBackKey &&
         selectedIdRef.current !== null &&
         !isEditableKeyboardTarget(ev.target as Element | null)
       ) {

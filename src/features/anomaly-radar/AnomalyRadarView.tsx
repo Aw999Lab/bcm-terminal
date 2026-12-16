@@ -221,16 +221,31 @@ function configToTextDraft(cfg: AnomalyRuleConfig): Record<AnomalyNumericFieldKe
   };
 }
 
-function parseAnomalyNumericField(
+function validateAnomalyNumericField(
   raw: string,
-  field: { min: number; max: number; fallback: number; isInteger?: boolean },
-): number {
-  const num = parseStrictDecimal(raw);
-  if (!Number.isFinite(num)) {
-    return field.fallback;
+  field: { label: string; min: number; max: number; fallback: number; isInteger?: boolean },
+): { ok: true; value: number } | { ok: false; value: number; reason: 'invalid' | 'range'; notice: string } {
+  const trimmed = raw.trim();
+  const num = parseStrictDecimal(trimmed);
+  if (trimmed === '' || !Number.isFinite(num)) {
+    return {
+      ok: false,
+      value: field.fallback,
+      reason: 'invalid',
+      notice: `${field.label}输入无效，已调整为默认值 ${field.fallback}`,
+    };
   }
   const normalized = field.isInteger ? Math.round(num) : num;
-  return Math.min(field.max, Math.max(field.min, normalized));
+  if (normalized < field.min || normalized > field.max) {
+    const clamped = Math.min(field.max, Math.max(field.min, normalized));
+    return {
+      ok: false,
+      value: clamped,
+      reason: 'range',
+      notice: `${field.label}超出区间 (${field.min}–${field.max})，已调整为 ${clamped}`,
+    };
+  }
+  return { ok: true, value: normalized };
 }
 
 const OI_HELP_TEXT =
@@ -1628,6 +1643,15 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [localWsStatus, setLocalWsStatus] = useState<AnomalyWsStatus | null>(null);
   const reqSeqRef = useRef(0);
   const customSymbolInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAnomalyActionRef = useRef<'save' | null>(null);
+  const markPendingAnomalyAction = (action: 'save') => {
+    pendingAnomalyActionRef.current = action;
+    window.setTimeout(() => {
+      if (pendingAnomalyActionRef.current === action) {
+        pendingAnomalyActionRef.current = null;
+      }
+    }, 0);
+  };
   const inFlightOverviewSeqRef = useRef<number | null>(null);
   const failedOverviewSeqRef = useRef<number | null>(null);
 
@@ -2092,18 +2116,36 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     }
   };
 
-  const handleCommitConfigField = (key: AnomalyNumericFieldKey) => {
+  const handleCommitConfigField = (
+    key: AnomalyNumericFieldKey,
+    relatedTarget: EventTarget | null = null,
+  ) => {
+    if (
+      pendingAnomalyActionRef.current === 'save' ||
+      (relatedTarget instanceof HTMLElement && relatedTarget.dataset.anomalyAction === 'save')
+    ) {
+      return;
+    }
     const field = ANOMALY_NUMERIC_FIELDS.find((f) => f.key === key);
     if (!field) return;
-    const val = parseAnomalyNumericField(cfgText[key], field);
-    setCfgDraft((prev) => ({ ...prev, [key]: val }));
-    setCfgText((prev) => ({ ...prev, [key]: String(val) }));
+    const res = validateAnomalyNumericField(cfgText[key], field);
+    setCfgDraft((prev) => ({ ...prev, [key]: res.value }));
+    setCfgText((prev) => ({ ...prev, [key]: String(res.value) }));
+    if (!res.ok) {
+      setRuleStatusMsg(res.notice);
+    }
   };
 
   const handleSaveConfig = async () => {
+    pendingAnomalyActionRef.current = null;
     const normalizedCfg: AnomalyRuleConfig = { ...cfgDraft };
+    const adjustedNotices: string[] = [];
     for (const field of ANOMALY_NUMERIC_FIELDS) {
-      normalizedCfg[field.key] = parseAnomalyNumericField(cfgText[field.key], field);
+      const res = validateAnomalyNumericField(cfgText[field.key], field);
+      normalizedCfg[field.key] = res.value;
+      if (!res.ok) {
+        adjustedNotices.push(res.notice);
+      }
     }
     setCfgDraft(normalizedCfg);
     setCfgText(configToTextDraft(normalizedCfg));
@@ -2111,7 +2153,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       const saved = await bridge.saveAnomalyRuleConfig(normalizedCfg);
       if (!viewMountedRef.current) return;
       onRefreshConfig(saved);
-      setRuleStatusMsg('短线精灵异动阈值与防骚扰冷却参数已生效并持久化');
+      if (adjustedNotices.length > 0) {
+        setRuleStatusMsg(
+          `部分越界或非法参数已自动调整（${adjustedNotices.join('；')}），其余阈值已生效并持久化`,
+        );
+      } else {
+        setRuleStatusMsg('短线精灵异动阈值与防骚扰冷却参数已生效并持久化');
+      }
     } catch (err) {
       if (!viewMountedRef.current) return;
       setRuleStatusMsg(`阈值保存失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
@@ -3191,7 +3239,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         onChange={(e) =>
                           setCfgText((prev) => ({ ...prev, [field.key]: e.target.value }))
                         }
-                        onBlur={() => handleCommitConfigField(field.key)}
+                        onBlur={(e) => handleCommitConfigField(field.key, e.relatedTarget)}
                       />
                     </div>
                   </div>
@@ -3234,8 +3282,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 type="button"
+                data-anomaly-action="save"
                 className="bn-btn-yellow"
                 style={{ height: 38, flex: '1 1 180px' }}
+                onPointerDown={() => markPendingAnomalyAction('save')}
+                onMouseDown={() => markPendingAnomalyAction('save')}
                 onClick={() => void handleSaveConfig()}
               >
                 保存短线精灵阈值配置

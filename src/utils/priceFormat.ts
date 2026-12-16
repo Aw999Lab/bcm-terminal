@@ -242,7 +242,7 @@ export function formatCompactDollar(val: unknown, fallback = '--'): string {
 /** Format a numeric price to an exact fixed decimal precision with thousands separators, normalizing `-0`. */
 export function formatByPrecision(val: number, precision: number): string {
   if (!isFiniteNumber(val)) return '--';
-  const digits = clampPrecision(precision, 2, 10);
+  const digits = clampPrecision(precision, 2, 18);
   return formatLocaleNumber(val, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -280,6 +280,9 @@ export function smartPriceDecimals(val: number, symbol?: string): number {
     magDecimals = 6;
   } else if (abs >= 0.0001) {
     magDecimals = 7;
+  } else if (abs > 0 && abs < 1e-7) {
+    const leadingZeros = Math.max(0, Math.floor(-Math.log10(abs)));
+    magDecimals = Math.min(18, Math.max(8, leadingZeros + 3));
   } else {
     magDecimals = 8;
   }
@@ -297,6 +300,17 @@ export function formatSmartPrice(
   symbol?: string,
 ): string {
   if (!isFiniteNumber(val)) return '--';
+  if (decimalsOverride === undefined && val !== 0 && Math.abs(val) < 1e-7) {
+    const cleanSym = symbol?.trim();
+    const minDigits = Math.max(
+      8,
+      cleanSym ? defaultSymbolTradeSpec(cleanSym).price_precision : 8,
+    );
+    return formatLocaleNumber(val, {
+      minimumFractionDigits: minDigits,
+      maximumFractionDigits: 18,
+    });
+  }
   const digits =
     decimalsOverride !== undefined ? decimalsOverride : smartPriceDecimals(val, symbol);
   return formatByPrecision(val, digits);

@@ -17,6 +17,15 @@ export function SettingsHexIcon() {
   );
 }
 
+export function KeyboardShortcutsIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+      <rect x="2.5" y="5.5" width="19" height="13" rx="2.5" />
+      <path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M8 14.5h8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export function ThemeMoonIcon() {
   return (
     <svg
