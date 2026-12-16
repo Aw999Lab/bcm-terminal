@@ -132,7 +132,10 @@ pub(crate) fn compute_2r_target(
     entry_price: f64,
     initial_stop: f64,
 ) -> f64 {
-    let r_dist = (entry_price - initial_stop).abs().max(1e-8);
+    let r_dist = (entry_price - initial_stop)
+        .abs()
+        .max(entry_price.abs() * 1e-12)
+        .max(1e-18);
     match side {
         PositionSideLabel::Long => entry_price + 2.0 * r_dist,
         PositionSideLabel::Short => entry_price - 2.0 * r_dist,
@@ -197,7 +200,7 @@ pub(crate) fn ratchet_breakeven_stop_with_funding(
             let raw_ceil = (((entry_price * (1.0 - TAKER_FEE_RATE) - funding_per_unit)
                 / ((1.0 + SLIPPAGE_RATE) * (1.0 + TAKER_FEE_RATE)))
                 - entry_price * 1e-5)
-                .max((entry_price * 0.05).max(1e-8));
+                .max(entry_price.max(0.0) * 0.05);
             let capped_ceil =
                 match target_2r.filter(|t| t.is_finite() && *t > 0.0 && *t < entry_price) {
                     Some(t2r) => raw_ceil.max(t2r),
@@ -266,31 +269,71 @@ pub(crate) fn did_breakeven_ratchet_stop_trigger_same_bar(
     }
     let valid_open = open_price.filter(|p| p.is_finite() && *p > 0.0);
     let valid_close = close_price.filter(|p| p.is_finite() && *p > 0.0);
+    let tol = target_2r.abs().max(new_stop.abs()) * 1e-12;
+    let capped_at_2r = target_2r.is_finite() && (new_stop - target_2r).abs() <= tol;
     match side {
         PositionSideLabel::Long => {
-            if valid_close.is_some_and(|c| c <= new_stop) {
+            if capped_at_2r {
+                if valid_open.is_some_and(|o| o > target_2r + tol) && low_price <= new_stop {
+                    return true;
+                }
+                if valid_open.is_some_and(|o| o >= target_2r) && low_price < new_stop - tol {
+                    return true;
+                }
+            } else if valid_open.is_some_and(|o| o >= target_2r) && low_price <= new_stop {
                 return true;
             }
-            if valid_open.is_some_and(|o| o >= target_2r) && low_price <= new_stop {
+            if valid_close.is_some_and(|c| {
+                if capped_at_2r && valid_open.is_some_and(|o| o < target_2r) {
+                    c < new_stop - tol
+                } else {
+                    c <= new_stop
+                }
+            }) {
                 return true;
             }
             if let (Some(o), Some(c)) = (valid_open, valid_close) {
                 o >= new_stop && c < o && low_price <= new_stop
+            } else if valid_open.is_none() && valid_close.is_none() {
+                if capped_at_2r {
+                    low_price < new_stop - tol
+                } else {
+                    low_price <= new_stop
+                }
             } else {
-                valid_open.is_none() && valid_close.is_none() && low_price <= new_stop
+                false
             }
         }
         PositionSideLabel::Short => {
-            if valid_close.is_some_and(|c| c >= new_stop) {
+            if capped_at_2r {
+                if valid_open.is_some_and(|o| o < target_2r - tol) && high_price >= new_stop {
+                    return true;
+                }
+                if valid_open.is_some_and(|o| o <= target_2r) && high_price > new_stop + tol {
+                    return true;
+                }
+            } else if valid_open.is_some_and(|o| o <= target_2r) && high_price >= new_stop {
                 return true;
             }
-            if valid_open.is_some_and(|o| o <= target_2r) && high_price >= new_stop {
+            if valid_close.is_some_and(|c| {
+                if capped_at_2r && valid_open.is_some_and(|o| o > target_2r) {
+                    c > new_stop + tol
+                } else {
+                    c >= new_stop
+                }
+            }) {
                 return true;
             }
             if let (Some(o), Some(c)) = (valid_open, valid_close) {
                 o <= new_stop && c > o && high_price >= new_stop
+            } else if valid_open.is_none() && valid_close.is_none() {
+                if capped_at_2r {
+                    high_price > new_stop + tol
+                } else {
+                    high_price >= new_stop
+                }
             } else {
-                valid_open.is_none() && valid_close.is_none() && high_price >= new_stop
+                false
             }
         }
     }
@@ -846,7 +889,10 @@ pub fn run_backtest_with_spec_and_event(
             let unrealized_r = open_pos
                 .as_ref()
                 .map(|p| {
-                    let r_dist = (p.entry_price - p.initial_stop).abs().max(1e-8);
+                    let r_dist = (p.entry_price - p.initial_stop)
+                        .abs()
+                        .max(p.entry_price.abs() * 1e-12)
+                        .max(1e-18);
                     match p.side {
                         PositionSideLabel::Long => (bar.close - p.entry_price) / r_dist,
                         PositionSideLabel::Short => (p.entry_price - bar.close) / r_dist,
@@ -959,47 +1005,52 @@ pub fn run_backtest_with_spec_and_event(
                         if let Some(stop_px) = sig.stop_price {
                             let entry_px =
                                 apply_fill_slippage(bar.close, side == PositionSideLabel::Long);
-                            if let Ok((qty, margin_used)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
-                                equity_usdt: equity,
-                                available_margin_usdt: cash,
-                                entry_price: entry_px,
-                                stop_price: stop_px,
-                                side,
-                                risk: &risk,
-                                spec: &spec,
-                                risk_multiplier: 1.0,
-                            }) {
-                                let open_fee = entry_px * qty * TAKER_FEE_RATE;
-                                if cash >= margin_used + open_fee {
-                                    cash -= margin_used + open_fee;
-                                    let liq_price = RiskGuard::estimate_cross_liq_price(
-                                        side,
-                                        qty,
-                                        entry_px,
-                                        cash + margin_used,
-                                    )
-                                    .unwrap_or(0.0);
-                                    open_pos = Some(OpenBacktestPos {
-                                        side,
-                                        entry_price: entry_px,
-                                        initial_stop: stop_px,
-                                        stop_price: stop_px,
-                                        take_profit: sig.take_profit_price,
-                                        qty,
-                                        margin_used,
-                                        entry_fee_usdt: open_fee,
-                                        funding_fee_usdt: 0.0,
-                                        last_funding_bucket: if bar.close_time_ms > 0 {
-                                            bar.close_time_ms / FUNDING_INTERVAL_MS
-                                        } else {
-                                            0
-                                        },
-                                        liq_price,
-                                        partial_taken: false,
-                                        pyramid_count: 0,
-                                        opened_at_ms: bar.close_time_ms,
-                                        entry_mode: sig.sub_mode,
-                                    });
+                            let tp_valid = sig
+                                .take_profit_price
+                                .is_none_or(|tp| RiskGuard::validate_take_profit(side, entry_px, tp).is_ok());
+                            if tp_valid {
+                                if let Ok((qty, margin_used)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
+                                    equity_usdt: equity,
+                                    available_margin_usdt: cash,
+                                    entry_price: entry_px,
+                                    stop_price: stop_px,
+                                    side,
+                                    risk: &risk,
+                                    spec: &spec,
+                                    risk_multiplier: 1.0,
+                                }) {
+                                    let open_fee = entry_px * qty * TAKER_FEE_RATE;
+                                    if cash >= margin_used + open_fee {
+                                        cash -= margin_used + open_fee;
+                                        let liq_price = RiskGuard::estimate_cross_liq_price(
+                                            side,
+                                            qty,
+                                            entry_px,
+                                            cash + margin_used,
+                                        )
+                                        .unwrap_or(0.0);
+                                        open_pos = Some(OpenBacktestPos {
+                                            side,
+                                            entry_price: entry_px,
+                                            initial_stop: stop_px,
+                                            stop_price: stop_px,
+                                            take_profit: sig.take_profit_price,
+                                            qty,
+                                            margin_used,
+                                            entry_fee_usdt: open_fee,
+                                            funding_fee_usdt: 0.0,
+                                            last_funding_bucket: if bar.close_time_ms > 0 {
+                                                bar.close_time_ms / FUNDING_INTERVAL_MS
+                                            } else {
+                                                0
+                                            },
+                                            liq_price,
+                                            partial_taken: false,
+                                            pyramid_count: 0,
+                                            opened_at_ms: bar.close_time_ms,
+                                            entry_mode: sig.sub_mode,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -2283,6 +2334,153 @@ mod tests {
             lt.pnl_pct.abs() < 500.0,
             "backtest liquidation pnl_pct must NOT explode when margin_released is eroded, got {}",
             lt.pnl_pct
+        );
+    }
+
+    #[test]
+    fn test_issue_604_capped_2r_breakeven_does_not_self_trigger_on_exact_trigger_tick() {
+        let entry = 100.0;
+        let narrow_stop = 99.95; // r_dist = 0.05 <= 0.000655 * 100 -> raw_floor > target_2r
+        let t2r = compute_2r_target(PositionSideLabel::Long, entry, narrow_stop); // 100.10
+        let new_stop = ratchet_breakeven_stop_with_funding(
+            PositionSideLabel::Long,
+            narrow_stop,
+            entry,
+            1.0,
+            0.0,
+            Some(t2r),
+        );
+        assert!((new_stop - t2r).abs() < 1e-12, "new_stop ({new_stop}) should be capped at t2r ({t2r})");
+
+        // Real-time tick right at target_2r must NOT self-trigger same-tick SL
+        assert!(
+            !did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Long,
+                new_stop,
+                t2r,
+                None,
+                t2r,
+                t2r,
+                None,
+            ),
+            "Long realtime tick == target_2r == new_stop must not self-trigger SL"
+        );
+        // K-line bar opening below target_2r and closing right at peak target_2r must NOT self-trigger
+        assert!(
+            !did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Long,
+                new_stop,
+                t2r,
+                Some(entry),
+                entry - 0.01,
+                t2r,
+                Some(t2r),
+            ),
+            "Long K-line closing at peak target_2r must not self-trigger SL"
+        );
+        // K-line bar closing strictly below capped new_stop MUST trigger SL
+        assert!(
+            did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Long,
+                new_stop,
+                t2r,
+                Some(entry),
+                new_stop - 0.02,
+                t2r + 0.02,
+                Some(new_stop - 0.01),
+            ),
+            "Long K-line closing strictly below capped new_stop must trigger SL"
+        );
+
+        // Short side symmetric check
+        let short_stop = 100.05;
+        let short_t2r = compute_2r_target(PositionSideLabel::Short, entry, short_stop); // 99.90
+        let short_new_stop = ratchet_breakeven_stop_with_funding(
+            PositionSideLabel::Short,
+            short_stop,
+            entry,
+            1.0,
+            0.0,
+            Some(short_t2r),
+        );
+        assert!((short_new_stop - short_t2r).abs() < 1e-12);
+        assert!(
+            !did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Short,
+                short_new_stop,
+                short_t2r,
+                None,
+                short_t2r,
+                short_t2r,
+                None,
+            ),
+            "Short realtime tick == target_2r == new_stop must not self-trigger SL"
+        );
+        assert!(
+            !did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Short,
+                short_new_stop,
+                short_t2r,
+                Some(entry),
+                short_t2r,
+                entry + 0.01,
+                Some(short_t2r),
+            ),
+            "Short K-line closing at trough target_2r must not self-trigger SL"
+        );
+        assert!(
+            did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Short,
+                short_new_stop,
+                short_t2r,
+                Some(entry),
+                short_t2r - 0.02,
+                short_new_stop + 0.02,
+                Some(short_new_stop + 0.01),
+            ),
+            "Short K-line closing strictly above capped new_stop must trigger SL"
+        );
+
+        // K-line bar opening right at target_2r and rallying (never crossing below new_stop) must NOT self-trigger
+        assert!(
+            !did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Long,
+                new_stop,
+                t2r,
+                Some(t2r),
+                t2r,
+                t2r + 0.05,
+                Some(t2r + 0.04),
+            ),
+            "Long K-line opening at target_2r and rallying must not self-trigger SL"
+        );
+        // K-line bar opening inside [target_2r - tol, target_2r) and closing at target_2r must NOT self-trigger
+        let just_below_t2r = t2r - t2r * 0.5e-12;
+        assert!(
+            !did_breakeven_ratchet_stop_trigger_same_bar(
+                PositionSideLabel::Long,
+                new_stop,
+                t2r,
+                Some(just_below_t2r),
+                just_below_t2r,
+                t2r,
+                Some(t2r),
+            ),
+            "Long K-line opening just below target_2r and closing at target_2r must not self-trigger SL"
+        );
+        // Micro-price short breakeven stop must stay strictly below entry (not clamped to 1e-8)
+        let micro_entry = 1e-9;
+        let micro_short_be = ratchet_breakeven_stop_with_funding(
+            PositionSideLabel::Short,
+            micro_entry * 1.05,
+            micro_entry,
+            1e9,
+            0.0,
+            None,
+        );
+        assert!(
+            micro_short_be > 0.0 && micro_short_be < micro_entry,
+            "micro-price short BE stop ({micro_short_be}) must stay < entry ({micro_entry})"
         );
     }
 }

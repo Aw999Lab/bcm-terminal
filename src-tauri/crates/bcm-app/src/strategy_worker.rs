@@ -1664,7 +1664,10 @@ pub(crate) async fn process_symbol_bars_with_options(
         let unrealized_r = existing_pos
             .as_ref()
             .map(|p| {
-                let r_dist = (p.entry_price - p.effective_initial_stop()).abs().max(1e-8);
+                let r_dist = (p.entry_price - p.effective_initial_stop())
+                    .abs()
+                    .max(p.entry_price.abs() * 1e-12)
+                    .max(1e-18);
                 match p.side {
                     bcm_core::PositionSideLabel::Long => (last_closed_close - p.entry_price) / r_dist,
                     bcm_core::PositionSideLabel::Short => (p.entry_price - last_closed_close) / r_dist,
@@ -2381,7 +2384,7 @@ async fn log_testnet_tp_warning(
 fn tp_prices_differ(a: Option<f64>, b: Option<f64>) -> bool {
     match (a, b) {
         (None, None) => false,
-        (Some(x), Some(y)) => (x - y).abs() > 1e-9,
+        (Some(x), Some(y)) => (x - y).abs() > x.abs().max(y.abs()).min(1.0) * 1e-9,
         _ => true,
     }
 }
@@ -3006,7 +3009,8 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
             }
         }
         (Some(prev), Some(after))
-            if (after.stop_price - prev.stop_price).abs() > 1e-9
+            if (after.stop_price - prev.stop_price).abs()
+                > after.stop_price.abs().max(prev.stop_price.abs()).min(1.0) * 1e-9
                 || tp_prices_differ(prev.take_profit_price, after.take_profit_price) =>
         {
             let cid = format!("bcm_sl_{}_{}", sym.to_lowercase(), now_ms);

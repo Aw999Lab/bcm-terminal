@@ -1322,7 +1322,10 @@ impl PaperPortfolio {
         let unrealized_r = existing
             .as_ref()
             .map(|p| {
-                let r_dist = (p.entry_price - p.effective_initial_stop()).abs().max(1e-8);
+                let r_dist = (p.entry_price - p.effective_initial_stop())
+                    .abs()
+                    .max(p.entry_price.abs() * 1e-12)
+                    .max(1e-18);
                 match p.side {
                     PositionSideLabel::Long => (last_bar.close - p.entry_price) / r_dist,
                     PositionSideLabel::Short => (p.entry_price - last_bar.close) / r_dist,
@@ -1360,7 +1363,12 @@ impl PaperPortfolio {
                     };
                     let entry_px =
                         apply_fill_slippage(last_bar.close, side == PositionSideLabel::Long);
-                    if let Ok((qty, margin_used)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
+                    let tp_valid = sig
+                        .take_profit_price
+                        .is_none_or(|tp| RiskGuard::validate_take_profit(side, entry_px, tp).is_ok());
+                    if !tp_valid {
+                        None
+                    } else if let Ok((qty, margin_used)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
                         equity_usdt: self.equity_usdt,
                         available_margin_usdt: self.available_margin_usdt,
                         entry_price: entry_px,
@@ -2061,7 +2069,7 @@ impl PaperPortfolio {
                         .abs()
                         .max(prev_entry * 0.01)
                         .max(p.entry_price * 0.002);
-                    p.stop_price = (p.entry_price - risk_dist).max(p.entry_price * 0.05).max(1e-8);
+                    p.stop_price = (p.entry_price - risk_dist).max(p.entry_price * 0.05);
                     p.initial_stop = p.stop_price;
                 }
                 PositionSideLabel::Short if p.stop_price <= p.entry_price => {
@@ -2086,9 +2094,15 @@ impl PaperPortfolio {
             let target_2r =
                 compute_2r_target(p.side, p.entry_price, p.effective_initial_stop());
             if let Some(tp) = p.take_profit_price {
-                let prev_r = (prev_entry - prev_initial_stop).abs().max(1e-8);
+                let prev_r = (prev_entry - prev_initial_stop)
+                    .abs()
+                    .max(prev_entry.abs() * 1e-12)
+                    .max(1e-18);
                 let prev_mult = ((tp - prev_entry).abs() / prev_r).max(2.2);
-                let new_r = (p.entry_price - p.effective_initial_stop()).abs().max(1e-8);
+                let new_r = (p.entry_price - p.effective_initial_stop())
+                    .abs()
+                    .max(p.entry_price.abs() * 1e-12)
+                    .max(1e-18);
                 match p.side {
                     PositionSideLabel::Long if tp <= target_2r => {
                         let recal = (p.entry_price + prev_mult * new_r)
@@ -2109,10 +2123,12 @@ impl PaperPortfolio {
             }
             let tp_changed = match (prev_tp, p.take_profit_price) {
                 (None, None) => false,
-                (Some(a), Some(b)) => (a - b).abs() > 1e-9,
+                (Some(a), Some(b)) => (a - b).abs() > a.abs().max(b.abs()).min(1.0) * 1e-9,
                 _ => true,
             };
-            protection_adjusted = (p.stop_price - prev_stop).abs() > 1e-9 || tp_changed;
+            protection_adjusted =
+                (p.stop_price - prev_stop).abs() > p.stop_price.abs().max(prev_stop.abs()).min(1.0) * 1e-9
+                    || tp_changed;
             p.leverage = actual_leverage.max(1);
             let new_margin = (p.qty * p.entry_price) / (p.leverage as f64);
             let new_fee = p.entry_price * p.qty * TAKER_FEE_RATE;
@@ -4701,5 +4717,131 @@ mod tests {
             clamped_trade.pnl_usdt,
             -(expected_raw_loss + clamped_trade.fee_usdt)
         );
+    }
+
+    #[test]
+    fn test_issue_604_realtime_2r_capped_breakeven_does_not_self_trigger_same_tick() {
+        let mut paper = PaperPortfolio::new(1_000.0, 0);
+        let entry = 100.0;
+        let initial_stop = 99.95; // narrow SL so breakeven stop caps at target_2r (100.10)
+        paper.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: entry,
+            mark_price: entry,
+            initial_stop,
+            stop_price: initial_stop,
+            take_profit_price: Some(100.25),
+            liquidation_price: 50.0,
+            leverage: 10,
+            margin_used_usdt: 10.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 0.05,
+            opened_bar_open_time_ms: Some(0),
+            ..Default::default()
+        });
+        let cfg = StrategyConfig::default();
+        let spec = default_symbol_trade_spec("BTCUSDT");
+        let target_2r = compute_2r_target(PositionSideLabel::Long, entry, initial_stop); // 100.10
+
+        // Tick 1: live_price == target_2r -> triggers 2R partial close & moves stop to target_2r, must NOT close remainder
+        let msg1 = paper.check_realtime_risk_with_spec_opts(
+            "BTCUSDT",
+            target_2r,
+            &cfg,
+            Some(&spec),
+            true,
+            2_000,
+        );
+        assert!(msg1.is_some(), "expected 2R partial msg");
+        assert_eq!(
+            paper.open_positions.len(),
+            1,
+            "remaining position must stay open when live_price == target_2r == new_stop, msg={msg1:?}"
+        );
+        assert!(paper.open_positions[0].partial_taken);
+        assert!((paper.open_positions[0].stop_price - target_2r).abs() < 1e-12);
+
+        // Tick 2: subsequent tick crossing below new_stop closes remaining position cleanly
+        let msg2 = paper.check_realtime_risk_with_spec_opts(
+            "BTCUSDT",
+            target_2r - 0.01,
+            &cfg,
+            Some(&spec),
+            true,
+            3_000,
+        );
+        assert!(msg2.as_deref().is_some_and(|m| m.contains("实时触发硬止损")), "got {msg2:?}");
+        assert!(paper.open_positions.is_empty());
+
+        // Short side small-position (no partial split) capped at target_2r must also survive live_price == target_2r
+        let mut short_paper = PaperPortfolio::new(1_000.0, 0);
+        let s_stop = 100.05;
+        short_paper.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Short,
+            qty: spec.effective_market_min_qty(), // < 2 * min_qty -> no split branch
+            entry_price: entry,
+            mark_price: entry,
+            initial_stop: s_stop,
+            stop_price: s_stop,
+            take_profit_price: Some(99.75),
+            liquidation_price: 200.0,
+            leverage: 10,
+            margin_used_usdt: 1.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 0.005,
+            opened_bar_open_time_ms: Some(0),
+            ..Default::default()
+        });
+        let s_target_2r = compute_2r_target(PositionSideLabel::Short, entry, s_stop);
+        let s_msg = short_paper.check_realtime_risk_with_spec_opts(
+            "BTCUSDT",
+            s_target_2r,
+            &cfg,
+            Some(&spec),
+            true,
+            2_000,
+        );
+        assert!(s_msg.is_some());
+        assert_eq!(short_paper.open_positions.len(), 1, "Short small pos must stay open: {s_msg:?}");
+        assert!(short_paper.open_positions[0].partial_taken);
+        assert!((short_paper.open_positions[0].stop_price - s_target_2r).abs() < 1e-12);
+
+        // Micro-price Short apply_testnet_open_fill must recalibrate TP cleanly without clearing it to None
+        let mut micro_paper = PaperPortfolio::new(1_000.0, 0);
+        micro_paper.open_positions.push(AutoPosition {
+            symbol: "MICROUSDT".into(),
+            side: PositionSideLabel::Short,
+            qty: 1e11,
+            entry_price: 1.0e-9,
+            mark_price: 1.0e-9,
+            initial_stop: 1.05e-9,
+            stop_price: 1.05e-9,
+            take_profit_price: Some(0.89e-9),
+            liquidation_price: 2.0e-9,
+            leverage: 10,
+            margin_used_usdt: 10.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 0.05,
+            opened_bar_open_time_ms: Some(0),
+            ..Default::default()
+        });
+        let adjusted = micro_paper.apply_testnet_open_fill("MICROUSDT", 1e11, 0.99e-9, 10);
+        assert!(adjusted, "expected protection adjustment on micro-price slippage");
+        let m_pos = &micro_paper.open_positions[0];
+        let m_tp = m_pos.take_profit_price.expect("micro-price Short TP must NOT be cleared to None");
+        let m_t2r = compute_2r_target(PositionSideLabel::Short, m_pos.entry_price, m_pos.effective_initial_stop());
+        assert!(m_tp > 0.0 && m_tp < m_t2r, "recalibrated micro TP ({m_tp}) must stay positive and < 2R ({m_t2r})");
     }
 }
