@@ -4,11 +4,12 @@ pub mod cooldown;
 use bcm_binance::ProxyHttpClients;
 use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, ProxyMode, VoicePhoneProvider};
 use channels::{send_channel_payload, validate_channel_credentials};
+use chrono::Timelike;
 use cooldown::CooldownGuard;
 use futures_util::future::{join, join_all};
 use serde::{Deserialize, Serialize};
-use std::sync::{Once, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex as StdMutex, Once, RwLock as StdRwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
@@ -98,12 +99,124 @@ pub struct DispatchOutcome {
     pub errors: Vec<(ChannelKind, String)>,
 }
 
+#[derive(Default)]
+struct TextBurstLimiter {
+    window_start: Option<Instant>,
+    window_seq: u64,
+    sent_in_window: u32,
+    suppressed_count: usize,
+    suppressed_symbols: Vec<String>,
+    last_title: Option<String>,
+}
+
+impl TextBurstLimiter {
+    fn take_summary_note(&mut self) -> Option<String> {
+        if self.suppressed_count == 0 {
+            return None;
+        }
+        let count = self.suppressed_count;
+        self.suppressed_count = 0;
+        let syms = std::mem::take(&mut self.suppressed_symbols);
+        let latest = self.last_title.take();
+        let sym_part = if syms.is_empty() {
+            String::new()
+        } else {
+            format!(" · 涉及 {}", syms.join(", "))
+        };
+        let latest_part = latest
+            .map(|t| format!(" · 最新：{t}"))
+            .unwrap_or_default();
+        Some(format!(
+            "（高频聚合：前冷却窗共合并 {count} 条市场异动{sym_part}{latest_part}）"
+        ))
+    }
+
+    fn check_or_buffer(
+        &mut self,
+        event: &AlertEvent,
+        window_secs: u64,
+        now: Instant,
+    ) -> Result<Option<String>, ()> {
+        if event.category != AlertCategory::MarketAnomaly
+            || event.is_high_priority_user_alert()
+            || event.cooldown_key.starts_with("agg:")
+        {
+            return Ok(None);
+        }
+        if window_secs == 0 {
+            return Ok(self.take_summary_note());
+        }
+        let dur = Duration::from_secs(window_secs);
+        let expired = self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= dur);
+        if expired {
+            self.window_start = Some(now);
+            self.window_seq = self.window_seq.wrapping_add(1);
+            self.sent_in_window = 1;
+            return Ok(self.take_summary_note());
+        }
+        if self.sent_in_window < 2 {
+            self.sent_in_window += 1;
+            return Ok(self.take_summary_note());
+        }
+        self.suppressed_count += 1;
+        if let Some(sym) = event
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.suppressed_symbols.len() < 8 && !self.suppressed_symbols.iter().any(|s| s == sym)
+            {
+                self.suppressed_symbols.push(sym.to_string());
+            }
+        }
+        self.last_title = Some(event.title.clone());
+        Err(())
+    }
+
+    fn take_pending_summary_event(&mut self, now_ms: i64) -> Option<AlertEvent> {
+        if self.suppressed_count == 0 {
+            return None;
+        }
+        let count = self.suppressed_count;
+        self.suppressed_count = 0;
+        let syms = std::mem::take(&mut self.suppressed_symbols);
+        let latest = self.last_title.take();
+        let sym_text = if syms.is_empty() {
+            "多币种".to_string()
+        } else {
+            syms.join(", ")
+        };
+        let latest_part = latest
+            .map(|t| format!(" · 最新：{t}"))
+            .unwrap_or_default();
+        Some(AlertEvent {
+            id: format!("agg-text-{now_ms}-{count}"),
+            category: AlertCategory::MarketAnomaly,
+            severity: AlertSeverity::Important,
+            cooldown_key: format!("agg:text:{now_ms}"),
+            title: format!("[高频异动聚合] 极端行情已合并 {count} 条通知"),
+            summary: format!("涉及标的：{sym_text}{latest_part}"),
+            symbol: syms.into_iter().next(),
+            timestamp_ms: now_ms,
+        })
+    }
+}
+
+fn current_local_minute_of_day() -> u16 {
+    let now = chrono::Local::now();
+    u16::try_from(now.hour() * 60 + now.minute()).unwrap_or(0)
+}
+
 pub struct NotificationBus {
     http: StdRwLock<Result<ProxyHttpClients, String>>,
     // `None` = fixed client supplied by test constructor; `Some((mode, sig))` = managed dynamically via `sync_proxy`.
     dynamic_proxy_state: StdRwLock<Option<(ProxyMode, Option<String>)>>,
     endpoints: NotifyEndpointOverrides,
     phone_cooldown: CooldownGuard,
+    text_burst: StdMutex<TextBurstLimiter>,
 }
 
 fn build_notify_http_clients_with_explicit(
@@ -143,6 +256,7 @@ impl NotificationBus {
             dynamic_proxy_state: StdRwLock::new(None),
             endpoints,
             phone_cooldown: CooldownGuard::new(),
+            text_burst: StdMutex::new(TextBurstLimiter::default()),
         }
     }
 
@@ -166,6 +280,7 @@ impl NotificationBus {
             dynamic_proxy_state: StdRwLock::new(Some((proxy_mode, sig))),
             endpoints: NotifyEndpointOverrides::default(),
             phone_cooldown: CooldownGuard::new(),
+            text_burst: StdMutex::new(TextBurstLimiter::default()),
         }
     }
 
@@ -187,6 +302,7 @@ impl NotificationBus {
             dynamic_proxy_state: StdRwLock::new(None),
             endpoints,
             phone_cooldown: CooldownGuard::new(),
+            text_burst: StdMutex::new(TextBurstLimiter::default()),
         }
     }
 
@@ -268,11 +384,60 @@ impl NotificationBus {
             .map(|(mode, _)| mode.clone())
     }
 
+    pub fn has_pending_text_summary(&self) -> bool {
+        self.text_burst
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .suppressed_count
+            > 0
+    }
+
+    pub fn take_pending_text_summary_event(&self, now_ms: i64) -> Option<AlertEvent> {
+        self.text_burst
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_pending_summary_event(now_ms)
+    }
+
+    /// Returns `Ok(Some(summary))` once the active burst window's `cooldown_secs` has elapsed,
+    /// `Ok(None)` if nothing is buffered, or `Err(remaining)` if the current window is still active.
+    pub fn take_pending_text_summary_event_if_due(
+        &self,
+        now_ms: i64,
+        cooldown_secs: u64,
+    ) -> Result<Option<AlertEvent>, Duration> {
+        let mut guard = self.text_burst.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.suppressed_count == 0 {
+            return Ok(None);
+        }
+        if cooldown_secs > 0 {
+            if let Some(start) = guard.window_start {
+                let dur = Duration::from_secs(cooldown_secs);
+                let elapsed = Instant::now().saturating_duration_since(start);
+                if elapsed < dur {
+                    return Err(dur - elapsed);
+                }
+            }
+        }
+        Ok(guard.take_pending_summary_event(now_ms))
+    }
+
     pub async fn dispatch(
         &self,
         event: &AlertEvent,
         settings: &AppSettings,
         secrets: &ChannelSecrets,
+    ) -> DispatchOutcome {
+        self.dispatch_at(event, settings, secrets, current_local_minute_of_day())
+            .await
+    }
+
+    pub async fn dispatch_at(
+        &self,
+        event: &AlertEvent,
+        settings: &AppSettings,
+        secrets: &ChannelSecrets,
+        local_minute_of_day: u16,
     ) -> DispatchOutcome {
         let mut outcome = DispatchOutcome::default();
 
@@ -290,12 +455,67 @@ impl NotificationBus {
             msg_channels.push(ChannelKind::NtfyPush);
         }
 
+        let phone_kind_opt = if settings.voice_phone_enabled
+            && event.severity == AlertSeverity::CriticalPhone
+        {
+            Some(match settings.voice_phone_provider {
+                VoicePhoneProvider::PushPlusVoice => ChannelKind::VoicePhonePushPlus,
+                VoicePhoneProvider::Miaotixing => ChannelKind::VoicePhoneMiaotixing,
+            })
+        } else {
+            None
+        };
+
+        let dnd_muted = settings.is_in_dnd_at(local_minute_of_day)
+            && event.category != AlertCategory::SystemTest
+            && !(settings.is_dnd_allow_priority() && event.is_high_priority_user_alert());
+        if dnd_muted {
+            outcome.skipped_cooldown.extend(msg_channels);
+            if let Some(pk) = phone_kind_opt {
+                outcome.skipped_cooldown.push(pk);
+            }
+            return outcome;
+        }
+
+        let (text_suppressed, text_event) = if msg_channels.is_empty() {
+            (false, event.clone())
+        } else {
+            let text_cd_secs = settings.effective_text_cooldown_secs();
+            let gate = self
+                .text_burst
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .check_or_buffer(event, text_cd_secs, Instant::now());
+            match gate {
+                Ok(Some(note)) => {
+                    let mut enriched = event.clone();
+                    if enriched.summary.trim().is_empty() {
+                        enriched.summary = note;
+                    } else {
+                        enriched.summary = format!("{}\n{note}", enriched.summary);
+                    }
+                    (false, enriched)
+                }
+                Ok(None) => (false, event.clone()),
+                Err(()) => (true, event.clone()),
+            }
+        };
+        if text_suppressed {
+            outcome.skipped_cooldown.extend(msg_channels.iter().copied());
+        }
+
         let http_res = self.http_clients();
         let text_fut = async {
+            if text_suppressed || msg_channels.is_empty() {
+                return Vec::new();
+            }
             match &http_res {
                 Ok(http) => {
+                    let text_ev_ref = &text_event;
                     let futs = msg_channels.iter().map(|&kind| async move {
-                        let res = send_channel_payload(http, &self.endpoints, kind, event, secrets).await;
+                        let res =
+                            send_channel_payload(http, &self.endpoints, kind, text_ev_ref, secrets)
+                                .await;
                         (kind, res)
                     });
                     join_all(futs).await
@@ -308,13 +528,7 @@ impl NotificationBus {
         };
 
         let phone_fut = async {
-            if !(settings.voice_phone_enabled && event.severity == AlertSeverity::CriticalPhone) {
-                return None;
-            }
-            let phone_kind = match settings.voice_phone_provider {
-                VoicePhoneProvider::PushPlusVoice => ChannelKind::VoicePhonePushPlus,
-                VoicePhoneProvider::Miaotixing => ChannelKind::VoicePhoneMiaotixing,
-            };
+            let phone_kind = phone_kind_opt?;
 
             if let Err(err) = validate_channel_credentials(phone_kind, secrets) {
                 return Some((phone_kind, Err(err)));
@@ -335,6 +549,25 @@ impl NotificationBus {
 
             match self.phone_cooldown.try_acquire(&cooldown_key, cooldown_dur) {
                 Ok(()) => {
+                    let global_storm_key = if !event.is_high_priority_user_alert()
+                        && settings.effective_global_phone_cooldown_secs() > 0
+                    {
+                        let g_key = "global:phone:anomaly";
+                        let g_dur =
+                            Duration::from_secs(settings.effective_global_phone_cooldown_secs());
+                        if let Err(remaining) = self.phone_cooldown.try_acquire(g_key, g_dur) {
+                            self.phone_cooldown.release(&cooldown_key);
+                            return Some((
+                                phone_kind,
+                                Err(NotifyError::CooldownActive {
+                                    remaining_secs: remaining,
+                                }),
+                            ));
+                        }
+                        Some(g_key)
+                    } else {
+                        None
+                    };
                     match send_channel_payload(
                         http,
                         &self.endpoints,
@@ -347,13 +580,14 @@ impl NotificationBus {
                         Ok(()) => Some((phone_kind, Ok(()))),
                         Err(err) => {
                             self.phone_cooldown.release(&cooldown_key);
+                            if let Some(g_key) = global_storm_key {
+                                self.phone_cooldown.release(g_key);
+                            }
                             Some((phone_kind, Err(err)))
                         }
                     }
                 }
                 Err(_remaining) => {
-                    // Cooldown skipped marker represented by returning None after pushing directly below?
-                    // Use an enum or handle via outcome assembly.
                     Some((phone_kind, Err(NotifyError::CooldownActive { remaining_secs: _remaining })))
                 }
             }
@@ -1061,6 +1295,7 @@ mod tests {
             ))),
             endpoints: NotifyEndpointOverrides::default(),
             phone_cooldown: CooldownGuard::new(),
+            text_burst: StdMutex::new(TextBurstLimiter::default()),
         };
         let secrets = ChannelSecrets {
             feishu_webhook_url: Some(format!("{target_url}/hook").into()),
@@ -1220,5 +1455,169 @@ mod tests {
             0,
             "voice POST must NEVER retry via fallback after read timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_600_global_phone_storm_and_text_burst_coalescing() {
+        let (feishu_url, feishu_hits, feishu_bodies) =
+            spawn_capture_server("200 OK", r#"{"code":0,"msg":"ok"}"#, Duration::ZERO).await;
+        let (voice_url, voice_hits, _) =
+            spawn_capture_server("200 OK", r#"{"code":200,"msg":"ok"}"#, Duration::ZERO).await;
+
+        let bus = NotificationBus::new_with_endpoints(
+            test_no_proxy_client(),
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
+                pushplus_voice_url: format!("{voice_url}/voice"),
+                wxpusher_url: "http://127.0.0.1:9/unused".into(),
+                miaotixing_url: "http://127.0.0.1:9/unused".into(),
+            },
+        );
+
+        let settings = AppSettings {
+            feishu_enabled: true,
+            voice_phone_enabled: true,
+            voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
+            phone_cooldown_secs: 300,
+            global_phone_cooldown_secs: Some(60),
+            text_cooldown_secs: Some(30),
+            ..AppSettings::default()
+        };
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: Some(Zeroizing::new(format!("{feishu_url}/hook"))),
+            pushplus_token: Some(Zeroizing::new("pp_tok_storm".into())),
+            ..ChannelSecrets::default()
+        };
+
+        // 1) Multi-symbol MarketAnomaly flash crash: 5 distinct symbols trigger CriticalPhone
+        //    -> global phone storm lock must allow at most 1 voice dial;
+        //    -> text burst coalescing must deliver first 2 immediately and coalesce remaining 3.
+        for sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "DOGEUSDT"] {
+            let mut ev = sample_event(AlertSeverity::CriticalPhone, &format!("elf:{sym}:rapid_move"));
+            ev.symbol = Some(sym.into());
+            ev.title = format!("{sym} 1m 急速跳水 -4.5%");
+            let _ = bus.dispatch(&ev, &settings, &secrets).await;
+        }
+        assert_eq!(
+            voice_hits.load(Ordering::SeqCst),
+            1,
+            "5 concurrent MarketAnomaly symbols must trigger at most 1 global voice call"
+        );
+        assert_eq!(
+            feishu_hits.load(Ordering::SeqCst),
+            2,
+            "5 rapid MarketAnomaly text alerts must allow 2 immediate and coalesce the rest"
+        );
+
+        // 2) User-configured PriceTargetHit (prule:) & TraderAction must bypass MarketAnomaly storm locks
+        let price_rule_ev = AlertEvent {
+            id: "ev-prule-1".into(),
+            category: AlertCategory::MarketAnomaly,
+            severity: AlertSeverity::CriticalPhone,
+            cooldown_key: "prule:r1:1000".into(),
+            title: "[点位预警] BTCUSDT 跌破 80000".into(),
+            summary: "用户到价预警触发".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 1_700_000_000_500,
+        };
+        let prule_out = bus.dispatch(&price_rule_ev, &settings, &secrets).await;
+        assert!(
+            prule_out.delivered.contains(&ChannelKind::VoicePhonePushPlus),
+            "PriceTargetHit must not be muted by MarketAnomaly global storm lock"
+        );
+        assert!(
+            prule_out.delivered.contains(&ChannelKind::FeishuWebhook),
+            "PriceTargetHit text alert must not be muted by MarketAnomaly text burst lock"
+        );
+        assert_eq!(voice_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(feishu_hits.load(Ordering::SeqCst), 3);
+
+        // SquarePost & agg:* summaries must NOT be swallowed by MarketAnomaly TextBurstLimiter
+        let mut sq_ev = sample_event(AlertSeverity::Important, "sq:creator1:post1");
+        sq_ev.category = AlertCategory::SquarePost;
+        let sq_out = bus.dispatch(&sq_ev, &settings, &secrets).await;
+        assert!(
+            sq_out.delivered.contains(&ChannelKind::FeishuWebhook),
+            "SquarePost must not be throttled by MarketAnomaly TextBurstLimiter"
+        );
+        let agg_ev = AlertEvent {
+            id: "agg-overflow-test".into(),
+            category: AlertCategory::MarketAnomaly,
+            severity: AlertSeverity::Important,
+            cooldown_key: "agg:overflow:1000".into(),
+            title: "[告警队列拥堵聚合] 极端行情已合并 5 条异动通知".into(),
+            summary: "涉及标的：SOLUSDT".into(),
+            symbol: Some("SOLUSDT".into()),
+            timestamp_ms: 1_700_000_000_900,
+        };
+        let agg_out = bus.dispatch(&agg_ev, &settings, &secrets).await;
+        assert!(
+            agg_out.delivered.contains(&ChannelKind::FeishuWebhook),
+            "agg:overflow summary must bypass TextBurstLimiter instead of being swallowed"
+        );
+
+        // 3) While window is still active (< 30s), take_pending_text_summary_event_if_due returns Err(remaining)
+        assert!(bus.has_pending_text_summary());
+        assert!(
+            bus.take_pending_text_summary_event_if_due(1_700_000_001_000, 30)
+                .is_err(),
+            "active window must report remaining wait instead of flushing prematurely"
+        );
+        // Trailing text burst summary drains cleanly once due / flushed
+        let summary_ev = bus
+            .take_pending_text_summary_event(1_700_000_030_000)
+            .expect("coalesced summary event must be produced for 3 suppressed alerts");
+        assert!(summary_ev.title.contains("3 条"));
+        assert!(summary_ev.summary.contains("SOLUSDT"));
+        assert!(!bus.has_pending_text_summary());
+
+        // 4) DND quiet hours (23:00-07:00) suppress MarketAnomaly at 02:00, allow SystemTest, and allow priority only when configured
+        let dnd_settings = AppSettings {
+            dnd_enabled: Some(true),
+            dnd_start_minute: Some(23 * 60),
+            dnd_end_minute: Some(7 * 60),
+            dnd_allow_priority: Some(false),
+            text_cooldown_secs: Some(0),
+            ..settings.clone()
+        };
+        let night_anomaly = sample_event(AlertSeverity::CriticalPhone, "elf:XRPUSDT:rapid_move");
+        let night_out = bus
+            .dispatch_at(&night_anomaly, &dnd_settings, &secrets, 2 * 60)
+            .await;
+        assert!(night_out.delivered.is_empty());
+        assert!(night_out.skipped_cooldown.contains(&ChannelKind::FeishuWebhook));
+        assert!(night_out
+            .skipped_cooldown
+            .contains(&ChannelKind::VoicePhonePushPlus));
+
+        let mut sys_test = sample_event(AlertSeverity::Important, "manual-test");
+        sys_test.category = AlertCategory::SystemTest;
+        let sys_out = bus
+            .dispatch_at(&sys_test, &dnd_settings, &secrets, 2 * 60)
+            .await;
+        assert!(sys_out.delivered.contains(&ChannelKind::FeishuWebhook));
+
+        let dnd_priority_settings = AppSettings {
+            dnd_allow_priority: Some(true),
+            ..dnd_settings.clone()
+        };
+        let mut trader_ev = sample_event(AlertSeverity::Important, "trader:t1:open");
+        trader_ev.category = AlertCategory::TraderAction;
+        let trader_out = bus
+            .dispatch_at(&trader_ev, &dnd_priority_settings, &secrets, 2 * 60)
+            .await;
+        assert!(trader_out.delivered.contains(&ChannelKind::FeishuWebhook));
+
+        // Daytime (12:00) outside DND delivers normally
+        let day_out = bus
+            .dispatch_at(
+                &sample_event(AlertSeverity::Important, "elf:ADAUSDT:rapid_move"),
+                &dnd_settings,
+                &secrets,
+                12 * 60,
+            )
+            .await;
+        assert!(day_out.delivered.contains(&ChannelKind::FeishuWebhook));
+        let _ = feishu_bodies;
     }
 }

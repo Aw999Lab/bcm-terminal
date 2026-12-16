@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
 import type { BcmBridge } from '../../bridge/types';
 import '../../design-system/tokens.css';
-import { AutoStrategyView } from './AutoStrategyView';
+import { AutoStrategyView, formatShortDateTime } from './AutoStrategyView';
 
 describe('AutoStrategyView theme tokens (#156)', () => {
   it('uses CSS var(--color-Buy) / var(--color-Sell) on equity curve polyline instead of hardcoded #2EBD85', async () => {
@@ -847,5 +847,61 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
         }),
       );
     });
+  });
+
+  it('guards formatShortDateTime and backtest time span against >8.64e15 / Invalid Date timestamps (#633)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const baseReport = await defaultBridge.runStrategyBacktest('BTCUSDT', '1h', 'RegimeAdaptive');
+    const badReport = {
+      ...baseReport,
+      equity_curve: [
+        { ...baseReport.equity_curve[0], timestamp_ms: 9e15 },
+        { ...baseReport.equity_curve[baseReport.equity_curve.length - 1], timestamp_ms: 9e15 + 1000 },
+      ],
+      trades: [
+        {
+          id: 'tr-bad-1',
+          symbol: 'BTCUSDT',
+          side: 'Long' as const,
+          entry_price: 90000,
+          exit_price: 91000,
+          qty: 0.1,
+          leverage: 5,
+          pnl_usdt: 100,
+          pnl_pct: 1.1,
+          fee_usdt: 4.5,
+          close_reason: '止盈',
+          opened_at_ms: 9e15,
+          closed_at_ms: 9e15,
+        },
+      ],
+    };
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    const { container } = render(
+      <AutoStrategyView
+        bridge={bridge}
+        initialCache={{
+          state: null,
+          secretStatus: null,
+          reports: [badReport],
+          selectedReportPreset: 'RegimeAdaptive',
+          btSymbol: 'BTCUSDT',
+          btInterval: '1h',
+        }}
+      />,
+    );
+
+    expect(await screen.findByText(/资金曲线预览/)).toBeInTheDocument();
+    expect(screen.queryByText(/样本区间/)).not.toBeInTheDocument();
+    expect(container.textContent).not.toContain('NaN-NaN-NaN');
+    expect(formatShortDateTime(0)).toBe('--');
+    expect(formatShortDateTime(-1000)).toBe('--');
+    expect(formatShortDateTime(9e15)).toBe('--');
+    expect(formatShortDateTime(Number.NaN)).toBe('--');
   });
 });

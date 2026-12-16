@@ -431,11 +431,15 @@ interface FuturesWorkspaceProps {
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
 }
 
-function isValidKlineBar(bar: KlineBar | null | undefined): bar is KlineBar {
+const MAX_JS_DATE_MS = 8.64e15;
+
+export function isValidKlineBar(bar: KlineBar | null | undefined): bar is KlineBar {
   return (
     bar !== null &&
     bar !== undefined &&
     Number.isFinite(bar.open_time_ms) &&
+    bar.open_time_ms > 0 &&
+    bar.open_time_ms <= MAX_JS_DATE_MS &&
     Number.isFinite(bar.open) &&
     Number.isFinite(bar.high) &&
     Number.isFinite(bar.low) &&

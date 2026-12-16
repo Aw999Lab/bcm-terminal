@@ -142,7 +142,7 @@ impl AnomalyRuntimeCoordinator {
                 continue;
             }
             if item.timestamp_ms <= 0
-                || item.timestamp_ms > now_ms
+                || item.timestamp_ms > now_ms.saturating_add(12 * 3_600_000)
                 || now_ms.saturating_sub(item.timestamp_ms) >= bcm_anomaly::EXTREME_FUNDING_RECHECK_MS
             {
                 continue;
@@ -710,10 +710,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         continue;
                     }
 
-                    let fetched_at_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
+                    let fetched_at_ms = state_poll.futures_server_clock.server_now_ms();
                     let _ = deriv_tx
                         .send(PolledDerivativesBatch {
                             rates,
@@ -752,10 +749,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 let mut ws_rx = ws_rx_lock.lock().await;
                 let mut deriv_rx = deriv_rx_lock.lock().await;
                 let mut coord = AnomalyRuntimeCoordinator::new();
-                let startup_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
+                let startup_ms = state.futures_server_clock.server_now_ms();
                 let storage_for_seed = state.active_storage();
                 let seeded_liqs = tokio::task::spawn_blocking(move || {
                     let mut seed_coord = AnomalyRuntimeCoordinator::new();
@@ -848,17 +842,27 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                             }
                         }
                         Some(ws_ev) = ws_rx.recv() => {
-                            let now_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis() as i64)
-                                .unwrap_or(0);
+                            let ev_ts = match &ws_ev {
+                                AnomalyWsEvent::Liquidation(l) => l.timestamp_ms,
+                                AnomalyWsEvent::WhaleAggTrade(t) => t.timestamp_ms,
+                            };
+                            if ev_ts > 0 {
+                                state
+                                    .futures_server_clock
+                                    .seed_from_exchange_event_if_unsynced(ev_ts);
+                            }
+                            let server_now_ms = state.futures_server_clock.server_now_ms();
                             let (maybe_liq, effective_ev) = match ws_ev {
                                 AnomalyWsEvent::Liquidation(_) => {
                                     let mut liqs = state.recent_liquidations.write().await;
-                                    normalize_ws_event_and_record(Some(&mut liqs), ws_ev, now_ms)
+                                    normalize_ws_event_and_record(
+                                        Some(&mut liqs),
+                                        ws_ev,
+                                        server_now_ms,
+                                    )
                                 }
                                 AnomalyWsEvent::WhaleAggTrade(_) => {
-                                    normalize_ws_event_and_record(None, ws_ev, now_ms)
+                                    normalize_ws_event_and_record(None, ws_ev, server_now_ms)
                                 }
                             };
                             let cfg = state.get_anomaly_config_cached();

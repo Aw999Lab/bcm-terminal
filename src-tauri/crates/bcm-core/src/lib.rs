@@ -188,6 +188,17 @@ pub struct AlertEvent {
     pub timestamp_ms: i64,
 }
 
+impl AlertEvent {
+    /// Returns true for user-configured priority alerts (`TraderAction`, `PriceTargetHit`, `SystemTest`)
+    /// that must bypass market-wide anomaly storm queues and rate limits.
+    pub fn is_high_priority_user_alert(&self) -> bool {
+        matches!(
+            self.category,
+            AlertCategory::TraderAction | AlertCategory::SystemTest
+        ) || self.cooldown_key.starts_with("prule:")
+    }
+}
+
 impl Default for AlertEvent {
     fn default() -> Self {
         Self {
@@ -288,6 +299,24 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub android_bg_keepalive_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub global_phone_cooldown_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub text_cooldown_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub dnd_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub dnd_start_minute: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub dnd_end_minute: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub dnd_allow_priority: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -307,6 +336,55 @@ impl Default for AppSettings {
             ntfy_enabled: Some(false),
             alert_sound_mode: Some("chime_and_voice".into()),
             android_bg_keepalive_enabled: Some(false),
+            global_phone_cooldown_secs: Some(60),
+            text_cooldown_secs: Some(30),
+            dnd_enabled: Some(false),
+            dnd_start_minute: Some(23 * 60),
+            dnd_end_minute: Some(7 * 60),
+            dnd_allow_priority: Some(false),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn effective_global_phone_cooldown_secs(&self) -> u64 {
+        self.global_phone_cooldown_secs.unwrap_or(60).min(3_600)
+    }
+
+    pub fn effective_text_cooldown_secs(&self) -> u64 {
+        self.text_cooldown_secs.unwrap_or(30).min(3_600)
+    }
+
+    pub fn is_dnd_enabled(&self) -> bool {
+        self.dnd_enabled.unwrap_or(false)
+    }
+
+    pub fn effective_dnd_start_minute(&self) -> u16 {
+        self.dnd_start_minute.unwrap_or(23 * 60).min(1_439)
+    }
+
+    pub fn effective_dnd_end_minute(&self) -> u16 {
+        self.dnd_end_minute.unwrap_or(7 * 60).min(1_439)
+    }
+
+    pub fn is_dnd_allow_priority(&self) -> bool {
+        self.dnd_allow_priority.unwrap_or(false)
+    }
+
+    pub fn is_in_dnd_at(&self, minute_of_day: u16) -> bool {
+        if !self.is_dnd_enabled() {
+            return false;
+        }
+        let start = self.effective_dnd_start_minute();
+        let end = self.effective_dnd_end_minute();
+        if start == end {
+            return false;
+        }
+        let m = minute_of_day % 1_440;
+        if start < end {
+            m >= start && m < end
+        } else {
+            m >= start || m < end
         }
     }
 }
@@ -755,7 +833,32 @@ mod tests {
         assert_eq!(s.theme, ThemeMode::Dark);
         assert_eq!(s.proxy_mode, ProxyMode::DirectFirstAuto);
         assert_eq!(s.phone_cooldown_secs, 300);
+        assert_eq!(s.effective_global_phone_cooldown_secs(), 60);
+        assert_eq!(s.effective_text_cooldown_secs(), 30);
+        assert!(!s.is_dnd_enabled());
+        assert!(!s.is_in_dnd_at(2 * 60));
         assert!(!s.popup_enabled);
+
+        let dnd_overnight = AppSettings {
+            dnd_enabled: Some(true),
+            dnd_start_minute: Some(23 * 60),
+            dnd_end_minute: Some(7 * 60),
+            ..AppSettings::default()
+        };
+        assert!(dnd_overnight.is_in_dnd_at(23 * 60));
+        assert!(dnd_overnight.is_in_dnd_at(2 * 60));
+        assert!(!dnd_overnight.is_in_dnd_at(7 * 60));
+        assert!(!dnd_overnight.is_in_dnd_at(14 * 60));
+
+        let dnd_daytime = AppSettings {
+            dnd_enabled: Some(true),
+            dnd_start_minute: Some(13 * 60),
+            dnd_end_minute: Some(14 * 60),
+            ..AppSettings::default()
+        };
+        assert!(dnd_daytime.is_in_dnd_at(13 * 60 + 30));
+        assert!(!dnd_daytime.is_in_dnd_at(12 * 60));
+        assert!(!dnd_daytime.is_in_dnd_at(14 * 60));
     }
 
     #[test]

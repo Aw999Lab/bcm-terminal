@@ -1334,4 +1334,48 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     expect(css).toMatch(/\.ar-liq-band-range\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
     expect(container.querySelector('.ar-kpi-grid')).toBeTruthy();
   });
+
+  it('retains 1H live liquidations even when local browser Date.now() is +8h ahead of exchange UTC (#633)', async () => {
+    const serverNowMs = 1_796_450_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(serverNowMs + 8 * 3_600_000);
+    try {
+      const overview = makeOverview({
+        symbol: 'BTCUSDT',
+        liq_long_1h_usdt: 100_000,
+        liq_short_1h_usdt: 50_000,
+        fetched_at_ms: serverNowMs,
+      });
+      const liveLiqs = [
+        {
+          symbol: 'BTCUSDT',
+          side: 'SELL',
+          price: 90_000,
+          qty: 2,
+          notional_usdt: 180_000,
+          timestamp_ms: serverNowMs + 5_000, // fresh relative to exchange overview.fetched_at_ms, -8h vs local Date.now()
+        },
+      ];
+      const bridge = makeBridge(overview);
+      render(
+        <AnomalyRadarView
+          bridge={bridge}
+          activeSymbol="BTCUSDT"
+          elfItems={[]}
+          liveLiqs={liveLiqs}
+          rules={[]}
+          ruleConfig={DEFAULT_RULE_CONFIG}
+          voicePhoneEnabled={false}
+          onOpenSettingsDrawer={vi.fn()}
+          onRefreshRules={vi.fn()}
+          onRefreshConfig={vi.fn()}
+          initialBtcOverview={overview}
+        />,
+      );
+
+      // 100,000 + 180,000 = $280.0K (must not drop liveLiqs under +8h local Date.now() skew)
+      expect(await screen.findByText('$280.0K')).toBeInTheDocument();
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
 });

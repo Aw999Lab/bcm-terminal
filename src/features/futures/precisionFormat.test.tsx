@@ -8,7 +8,7 @@ import {
 } from '../../bridge/demoFixtures';
 import type { BcmBridge, TraderFullSnapshot } from '../../bridge/types';
 import { createTickerStore } from '../../stores/tickerStore';
-import { FuturesWorkspaceView } from './FuturesWorkspaceView';
+import { FuturesWorkspaceView, isValidKlineBar } from './FuturesWorkspaceView';
 
 const BASE_SETTINGS = {
   theme: 'Dark' as const,
@@ -377,5 +377,24 @@ describe('Futures precision, cumulative depth, and negative-zero formatting (#29
     expect(screen.getAllByText('0.0040').length).toBe(2);
     expect(screen.getByText('高危 (∞)')).toHaveStyle({ color: 'var(--color-Sell)' });
     expect(screen.queryByText(/0\.00x \(当前空仓，暂不开仓\)/)).toBeNull();
+  });
+
+  it('rejects kline bars with non-positive or >8.64e15 timestamps in isValidKlineBar (#633)', () => {
+    const validBar = {
+      open_time_ms: 1_796_450_000_000,
+      open: 90_000,
+      high: 91_000,
+      low: 89_500,
+      close: 90_500,
+      volume: 100,
+      close_time_ms: 1_796_450_900_000,
+      quote_volume: 9_050_000,
+      is_closed: true,
+    };
+    expect(isValidKlineBar(validBar)).toBe(true);
+    expect(isValidKlineBar({ ...validBar, open_time_ms: 0 })).toBe(false);
+    expect(isValidKlineBar({ ...validBar, open_time_ms: -100 })).toBe(false);
+    expect(isValidKlineBar({ ...validBar, open_time_ms: 9e15 })).toBe(false);
+    expect(isValidKlineBar({ ...validBar, open_time_ms: Number.NaN })).toBe(false);
   });
 });

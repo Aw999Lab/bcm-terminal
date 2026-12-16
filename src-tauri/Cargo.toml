@@ -36,6 +36,7 @@ bcm-notify = { path = "crates/bcm-notify" }
 bcm-storage = { path = "crates/bcm-storage" }
 bcm-strategy = { path = "crates/bcm-strategy" }
 tauri-plugin-bcm-android = { path = "crates/tauri-plugin-bcm-android" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "system-proxy", "socks", "gzip", "form"] }
 ring = "0.17"

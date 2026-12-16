@@ -89,6 +89,24 @@ export function sortEndpointsStable(list: EndpointHealth[]): EndpointHealth[] {
   });
 }
 
+function formatMinuteOfDay(mins: number | undefined, fallback: number): string {
+  const safe = Number.isFinite(mins) ? Math.min(1439, Math.max(0, Math.round(mins as number))) : fallback;
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function parseMinuteOfDay(raw: string, fallback: number): number {
+  const m = /^(\d{2}):(\d{2})$/.exec(raw.trim());
+  if (!m) return fallback;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return fallback;
+  }
+  return hh * 60 + mm;
+}
+
 function ProbeSpinnerSvg() {
   return (
     <svg
@@ -213,6 +231,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   );
   const [customProxyDraftSelected, setCustomProxyDraftSelected] = useState(false);
   const [cooldownText, setCooldownText] = useState(String(settings.phone_cooldown_secs));
+  const [globalPhoneCooldownText, setGlobalPhoneCooldownText] = useState(
+    String(settings.global_phone_cooldown_secs ?? 60),
+  );
+  const [textCooldownText, setTextCooldownText] = useState(
+    String(settings.text_cooldown_secs ?? 30),
+  );
   const [confirmingInstall, setConfirmingInstall] = useState(false);
   type ClearSecretTarget =
     | 'pushplus'
@@ -438,6 +462,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   useEffect(() => {
     setCooldownText(String(settings.phone_cooldown_secs));
   }, [settings.phone_cooldown_secs]);
+
+  useEffect(() => {
+    setGlobalPhoneCooldownText(String(settings.global_phone_cooldown_secs ?? 60));
+  }, [settings.global_phone_cooldown_secs]);
+
+  useEffect(() => {
+    setTextCooldownText(String(settings.text_cooldown_secs ?? 30));
+  }, [settings.text_cooldown_secs]);
 
   useEffect(() => {
     if (!open) return;
@@ -1995,6 +2027,57 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 最小 60 秒（默认 300 秒）：仅用于防止同一币种重复拨打语音电话，与「数据与异动」页面的“同币种异动提示冷却”相互独立。
               </div>
 
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span style={{ color: 'var(--color-SecondaryText)' }}>全市场电话防风暴冷却秒数</span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={4}
+                    aria-label="全市场电话防风暴冷却秒数"
+                    disabled={!settingsReady}
+                    value={globalPhoneCooldownText}
+                    onChange={(e) => setGlobalPhoneCooldownText(e.target.value)}
+                    onBlur={() => {
+                      const trimmed = globalPhoneCooldownText.trim();
+                      const parsed = parseDecimalOrScientificInput(globalPhoneCooldownText);
+                      const nextSecs =
+                        Number.isFinite(parsed) && trimmed !== ''
+                          ? Math.min(3600, Math.max(0, Math.round(parsed)))
+                          : 60;
+                      if (trimmed !== '' && (!Number.isFinite(parsed) || parsed < 0 || parsed > 3600)) {
+                        setFeedbackMsg('全市场电话防风暴冷却秒数已调整至安全区间 0–3600 秒');
+                      }
+                      setGlobalPhoneCooldownText(String(nextSecs));
+                      if (nextSecs !== (settings.global_phone_cooldown_secs ?? 60)) {
+                        void applySettingsSafely({ global_phone_cooldown_secs: nextSecs });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (isImeComposing(e) || hasModifierKey(e)) return;
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    className="num"
+                    style={{
+                      width: 88,
+                      height: 30,
+                      background: 'var(--color-Input)',
+                      color: 'var(--color-PrimaryText)',
+                      border: '1px solid var(--color-Line)',
+                      borderRadius: 4,
+                      padding: '0 8px',
+                      textAlign: 'right',
+                    }}
+                  />
+                  <span style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>秒</span>
+                </div>
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                默认 60 秒（0 为关闭）：极端行情多币种同时闪崩时限制全市场异动电话频次，避免连环来电轰炸；您主动设定的到价预警与跟单提醒不受此限。
+              </div>
+
               <div style={{ marginTop: 4 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span>
@@ -2462,6 +2545,161 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               )}
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
                 0 元配对方法：安卓安装开源 ntfy App → 订阅同名私密频道（建议随机长串如 bcm-你的暗号）→ 将频道铃声设为强提醒。
+              </div>
+
+              <div style={{ borderTop: '1px solid var(--color-Line)', paddingTop: 10, marginTop: 4, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontWeight: 700, fontSize: 12 }}>防刷屏聚合与夜间勿扰时段 (DND)</span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={!settingsReady}
+                    onClick={() => {
+                      setCooldownText('300');
+                      setGlobalPhoneCooldownText('60');
+                      setTextCooldownText('30');
+                      void applySettingsSafely(
+                        {
+                          phone_cooldown_secs: 300,
+                          global_phone_cooldown_secs: 60,
+                          text_cooldown_secs: 30,
+                          dnd_enabled: false,
+                          dnd_start_minute: 23 * 60,
+                          dnd_end_minute: 7 * 60,
+                          dnd_allow_priority: false,
+                        },
+                        '已恢复默认防骚扰与勿扰参数',
+                      );
+                    }}
+                  >
+                    恢复默认防骚扰参数
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <span style={{ color: 'var(--color-SecondaryText)' }}>文本通道高频聚合冷却秒数</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      aria-label="文本通道高频聚合冷却秒数"
+                      disabled={!settingsReady}
+                      value={textCooldownText}
+                      onChange={(e) => setTextCooldownText(e.target.value)}
+                      onBlur={() => {
+                        const trimmed = textCooldownText.trim();
+                        const parsed = parseDecimalOrScientificInput(textCooldownText);
+                        const nextSecs =
+                          Number.isFinite(parsed) && trimmed !== ''
+                            ? Math.min(3600, Math.max(0, Math.round(parsed)))
+                            : 30;
+                        if (trimmed !== '' && (!Number.isFinite(parsed) || parsed < 0 || parsed > 3600)) {
+                          setFeedbackMsg('文本通道高频聚合冷却秒数已调整至安全区间 0–3600 秒');
+                        }
+                        setTextCooldownText(String(nextSecs));
+                        if (nextSecs !== (settings.text_cooldown_secs ?? 30)) {
+                          void applySettingsSafely({ text_cooldown_secs: nextSecs });
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e) || hasModifierKey(e)) return;
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="num"
+                      style={{
+                        width: 88,
+                        height: 30,
+                        background: 'var(--color-Input)',
+                        color: 'var(--color-PrimaryText)',
+                        border: '1px solid var(--color-Line)',
+                        borderRadius: 4,
+                        padding: '0 8px',
+                        textAlign: 'right',
+                      }}
+                    />
+                    <span style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>秒</span>
+                  </div>
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  默认 30 秒（0 为关闭）：极端行情全市场并发异动时前 2 条立即送达，其余自动合并为摘要推送；跟单与到价预警始终实时直达。
+                </div>
+
+                <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span>启用夜间勿扰时段（静默市场异动推送与语音）</span>
+                  <input
+                    type="checkbox"
+                    aria-label="启用夜间勿扰时段"
+                    disabled={!settingsReady}
+                    checked={Boolean(settings.dnd_enabled)}
+                    onChange={(e) =>
+                      void applySettingsSafely({ dnd_enabled: e.target.checked })
+                    }
+                    style={{ accentColor: '#FCD535', flexShrink: 0 }}
+                  />
+                </label>
+
+                {Boolean(settings.dnd_enabled) && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingLeft: 4 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+                      <span style={{ color: 'var(--color-SecondaryText)' }}>勿扰区间</span>
+                      <input
+                        type="time"
+                        aria-label="勿扰开始时间"
+                        disabled={!settingsReady}
+                        value={formatMinuteOfDay(settings.dnd_start_minute, 23 * 60)}
+                        onChange={(e) => {
+                          const mins = parseMinuteOfDay(e.target.value, 23 * 60);
+                          void applySettingsSafely({ dnd_start_minute: mins });
+                        }}
+                        className="num"
+                        style={{
+                          height: 28,
+                          background: 'var(--color-Input)',
+                          color: 'var(--color-PrimaryText)',
+                          border: '1px solid var(--color-Line)',
+                          borderRadius: 4,
+                          padding: '0 6px',
+                        }}
+                      />
+                      <span style={{ color: 'var(--color-TertiaryText)' }}>至</span>
+                      <input
+                        type="time"
+                        aria-label="勿扰结束时间"
+                        disabled={!settingsReady}
+                        value={formatMinuteOfDay(settings.dnd_end_minute, 7 * 60)}
+                        onChange={(e) => {
+                          const mins = parseMinuteOfDay(e.target.value, 7 * 60);
+                          void applySettingsSafely({ dnd_end_minute: mins });
+                        }}
+                        className="num"
+                        style={{
+                          height: 28,
+                          background: 'var(--color-Input)',
+                          color: 'var(--color-PrimaryText)',
+                          border: '1px solid var(--color-Line)',
+                          borderRadius: 4,
+                          padding: '0 6px',
+                        }}
+                      />
+                    </div>
+                    <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                      <span style={{ color: 'var(--color-SecondaryText)' }}>勿扰期间仍允许关注带单员与到价预警穿透</span>
+                      <input
+                        type="checkbox"
+                        aria-label="勿扰期间允许高优预警穿透"
+                        disabled={!settingsReady}
+                        checked={Boolean(settings.dnd_allow_priority)}
+                        onChange={(e) =>
+                          void applySettingsSafely({ dnd_allow_priority: e.target.checked })
+                        }
+                        style={{ accentColor: '#FCD535', flexShrink: 0 }}
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
             </div>
 
