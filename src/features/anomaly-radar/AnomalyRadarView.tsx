@@ -1105,7 +1105,19 @@ const Liq1hSummaryCards = function Liq1hSummaryCards({
     let longSum = overview?.liq_long_1h_usdt ?? 0;
     let shortSum = overview?.liq_short_1h_usdt ?? 0;
     if (overview && !overview.coinglass_api_enhanced) {
-      const cutoffMs = Math.max(0, Date.now() - 3_600_000);
+      let refServerNowMs =
+        Number.isFinite(overview.fetched_at_ms) && overview.fetched_at_ms > 0
+          ? overview.fetched_at_ms
+          : 0;
+      for (const l of effectiveLiveLiqs) {
+        if (Number.isFinite(l.timestamp_ms) && l.timestamp_ms > refServerNowMs) {
+          refServerNowMs = l.timestamp_ms;
+        }
+      }
+      const cutoffMs =
+        refServerNowMs > 0
+          ? Math.max(0, refServerNowMs - 3_600_000)
+          : Math.max(0, Date.now() - 3_600_000);
       const baseKeys = new Set(
         (overview.recent_liquidations ?? []).map(liqDedupKey),
       );

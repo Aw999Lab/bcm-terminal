@@ -262,6 +262,7 @@ pub struct ShortTermElfEngine {
     cooldowns: HashMap<String, i64>,
     funding_states: HashMap<String, FundingAlertState>,
     integer_states: HashMap<String, HashMap<i64, IntegerLevelState>>,
+    last_market_ts_ms: i64,
     last_prune_ms: i64,
     seq: u64,
 }
@@ -660,6 +661,7 @@ impl ShortTermElfEngine {
         }
         let sym = tick.symbol.trim().to_ascii_uppercase();
         let ts = tick.event_time_ms;
+        self.last_market_ts_ms = self.last_market_ts_ms.max(ts);
         let price = tick.last_price;
         let cd_ms = cooldown_ms(config.symbol_cooldown_secs);
         let mut out = Vec::new();
@@ -910,7 +912,7 @@ impl ShortTermElfEngine {
             return out;
         }
         let Some(prev_p) = prev_price else {
-            self.maybe_prune(ts, config);
+            self.maybe_prune(self.last_market_ts_ms, config);
             return out;
         };
 
@@ -1213,7 +1215,7 @@ impl ShortTermElfEngine {
             }
         }
 
-        self.maybe_prune(ts, config);
+        self.maybe_prune(self.last_market_ts_ms, config);
         out
     }
 
@@ -1230,17 +1232,18 @@ impl ShortTermElfEngine {
         {
             return None;
         }
+        self.last_market_ts_ms = self.last_market_ts_ms.max(trade.timestamp_ms);
         let sym = trade.symbol.trim().to_ascii_uppercase();
         let notional = compute_futures_notional_usdt(&sym, trade.price, trade.qty);
         if !notional.is_finite() || notional < config.whale_trade_usdt {
-            self.maybe_prune(trade.timestamp_ms, config);
+            self.maybe_prune(self.last_market_ts_ms, config);
             return None;
         }
         // In Binance aggTrade, `is_buyer_maker == false` means Taker is BUYER (active market buy)
         let is_taker_buy = !trade.is_buyer_maker;
         let key = format!("elf:{sym}:whale:{is_taker_buy}");
         if !self.try_claim_cooldown(&key, trade.timestamp_ms, 30_000) {
-            self.maybe_prune(trade.timestamp_ms, config);
+            self.maybe_prune(self.last_market_ts_ms, config);
             return None;
         }
         let act = if is_taker_buy {
@@ -1269,7 +1272,7 @@ impl ShortTermElfEngine {
             trade.timestamp_ms,
             None,
         );
-        self.maybe_prune(trade.timestamp_ms, config);
+        self.maybe_prune(self.last_market_ts_ms, config);
         Some(em)
     }
 
@@ -1291,6 +1294,7 @@ impl ShortTermElfEngine {
         let is_long_liquidated = liq.side.trim().eq_ignore_ascii_case("SELL");
         let is_bullish = !is_long_liquidated;
         let ts = liq.timestamp_ms;
+        self.last_market_ts_ms = self.last_market_ts_ms.max(ts);
 
         let sum_60s = {
             let dq = self
@@ -1366,7 +1370,7 @@ impl ShortTermElfEngine {
             }
         }
 
-        self.maybe_prune(ts, config);
+        self.maybe_prune(self.last_market_ts_ms, config);
         emission
     }
 
@@ -1487,7 +1491,12 @@ impl ShortTermElfEngine {
             }
         }
 
-        self.maybe_prune(now_ms, config);
+        let prune_ts = if self.last_market_ts_ms > 0 {
+            self.last_market_ts_ms
+        } else {
+            now_ms
+        };
+        self.maybe_prune(prune_ts, config);
         out
     }
 }
@@ -3233,5 +3242,88 @@ mod tests {
             serde_json::from_str(r#""TouchBand""#).expect("unknown PriceCondition");
         assert_eq!(parsed, PriceCondition::CrossAbove);
         assert!(serde_json::from_str::<PriceCondition>("123").is_err());
+    }
+
+    #[test]
+    fn test_issue_600_host_clock_ahead_by_2h_does_not_wipe_windows_or_cooldowns() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+        let t0 = 1_700_000_000_000_i64;
+
+        // Seed 1m/5m price window & rapid move cooldown at exchange UTC t0
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("BTCUSDT", 50_000.0, 50_500.0, 49_500.0, 1e9, t0),
+                &cfg,
+                &mut rules
+            )
+            .is_empty());
+        let rapid = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 51_500.0, 51_600.0, 49_500.0, 1.05e9, t0 + 10_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            rapid.iter().any(|e| e.item.kind == AnomalyKind::RapidPump),
+            "initial rapid pump must fire and claim cooldown"
+        );
+
+        // Seed active liquidation cascade bucket at t0 + 10s
+        let _ = engine.ingest_liquidation(
+            &LiquidationOrderTick {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                price: 51_000.0,
+                qty: 5.0,
+                notional_usdt: 255_000.0,
+                timestamp_ms: t0 + 10_000,
+            },
+            &cfg,
+        );
+        assert_eq!(engine.windows_len(), 1);
+        assert_eq!(engine.liq_cascades_len(), 1);
+        assert!(engine.cooldowns_len() >= 1);
+
+        // Derivatives batch arrives using skewed local host clock (+2h ahead of exchange UTC)
+        let skewed_host_now_ms = t0 + 2 * 3_600_000;
+        let _ = engine.ingest_funding_and_oi(
+            "ETHUSDT",
+            3_000.0,
+            0.01,
+            8,
+            0.0,
+            0.0,
+            skewed_host_now_ms,
+            &cfg,
+        );
+
+        assert_eq!(
+            engine.windows_len(),
+            1,
+            "skewed local clock (+2h) in ingest_funding_and_oi must NOT wipe active market windows"
+        );
+        assert_eq!(
+            engine.liq_cascades_len(),
+            1,
+            "skewed local clock (+2h) must NOT wipe active liquidation cascades"
+        );
+        assert!(
+            engine.cooldowns_len() >= 1,
+            "skewed local clock (+2h) must NOT wipe active cooldowns"
+        );
+
+        // Another rapid move 20s later in exchange UTC must still respect cooldown
+        let repeat_rapid = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 53_500.0, 53_600.0, 49_500.0, 1.1e9, t0 + 30_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !repeat_rapid
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::RapidPump),
+            "rapid pump cooldown must survive skewed derivatives batch"
+        );
     }
 }

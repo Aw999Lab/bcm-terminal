@@ -735,6 +735,134 @@ fn should_run_periodic_prune(last_prune_ms: &AtomicI64, now_ms: i64, interval_ms
             .is_ok()
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct AlertOverflowState {
+    pub(crate) is_priority: bool,
+    pub(crate) count: usize,
+    pub(crate) symbols: Vec<String>,
+    pub(crate) latest_title: Option<String>,
+    pub(crate) latest_ts_ms: i64,
+    pub(crate) has_critical: bool,
+    pub(crate) flush_scheduled: bool,
+}
+
+impl AlertOverflowState {
+    pub(crate) fn new_priority() -> Self {
+        Self {
+            is_priority: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn record(&mut self, ev: &AlertEvent) -> bool {
+        self.count += 1;
+        if ev.severity == AlertSeverity::CriticalPhone {
+            self.has_critical = true;
+        }
+        if let Some(sym) = ev
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.symbols.len() < 8 && !self.symbols.iter().any(|x| x == sym) {
+                self.symbols.push(sym.to_string());
+            }
+        }
+        self.latest_title = Some(ev.title.clone());
+        if ev.timestamp_ms > self.latest_ts_ms {
+            self.latest_ts_ms = ev.timestamp_ms;
+        }
+        if self.flush_scheduled {
+            false
+        } else {
+            self.flush_scheduled = true;
+            true
+        }
+    }
+
+    pub(crate) fn take_summary_event(&mut self, fallback_now_ms: i64) -> Option<AlertEvent> {
+        self.flush_scheduled = false;
+        if self.count == 0 {
+            return None;
+        }
+        let count = self.count;
+        self.count = 0;
+        let has_critical = self.has_critical;
+        self.has_critical = false;
+        let syms = std::mem::take(&mut self.symbols);
+        let latest = self.latest_title.take();
+        let ts = if self.latest_ts_ms > 0 {
+            self.latest_ts_ms
+        } else {
+            fallback_now_ms
+        };
+        self.latest_ts_ms = 0;
+        let sym_part = if syms.is_empty() {
+            "多币种".to_string()
+        } else {
+            syms.join(", ")
+        };
+        let latest_part = latest
+            .map(|t| format!(" · 最新：{t}"))
+            .unwrap_or_default();
+        if self.is_priority {
+            Some(AlertEvent {
+                id: format!("agg-priority-overflow-{ts}-{count}"),
+                category: AlertCategory::TraderAction,
+                severity: if has_critical {
+                    AlertSeverity::CriticalPhone
+                } else {
+                    AlertSeverity::Important
+                },
+                cooldown_key: format!("agg:priority:{ts}"),
+                title: format!("[高优告警队列聚合] 并发高峰已合并 {count} 条跟单/到价提醒"),
+                summary: format!("涉及标的：{sym_part}{latest_part}"),
+                symbol: syms.into_iter().next(),
+                timestamp_ms: ts,
+            })
+        } else {
+            Some(AlertEvent {
+                id: format!("agg-overflow-{ts}-{count}"),
+                category: AlertCategory::MarketAnomaly,
+                severity: AlertSeverity::Important,
+                cooldown_key: format!("agg:overflow:{ts}"),
+                title: format!("[告警队列拥堵聚合] 极端行情已合并 {count} 条异动通知"),
+                summary: format!("涉及标的：{sym_part}{latest_part}"),
+                symbol: syms.into_iter().next(),
+                timestamp_ms: ts,
+            })
+        }
+    }
+}
+
+fn validate_settings_bounds(settings: &AppSettings) -> Result<(), String> {
+    if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
+        return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
+    }
+    if let Some(secs) = settings.global_phone_cooldown_secs {
+        if secs > 3_600 {
+            return Err("全市场电话防风暴冷却秒数须在 0 至 3600 秒之间".into());
+        }
+    }
+    if let Some(secs) = settings.text_cooldown_secs {
+        if secs > 3_600 {
+            return Err("文本通道高频聚合冷却秒数须在 0 至 3600 秒之间".into());
+        }
+    }
+    if let Some(min) = settings.dnd_start_minute {
+        if min >= 1_440 {
+            return Err("勿扰开始时间须在 00:00 至 23:59 之间".into());
+        }
+    }
+    if let Some(min) = settings.dnd_end_minute {
+        if min >= 1_440 {
+            return Err("勿扰结束时间须在 00:00 至 23:59 之间".into());
+        }
+    }
+    Ok(())
+}
+
 fn prune_ticks_maps(
     ticks: &mut HashMap<String, TickerTick>,
     recv: &mut HashMap<String, Instant>,
@@ -880,6 +1008,11 @@ pub struct AppCoreState {
     pub pending_price_rule_updates: Mutex<HashMap<String, (bool, i64)>>,
     pub alert_dispatch_queue_sem: Arc<tokio::sync::Semaphore>,
     pub alert_dispatch_sem: Arc<tokio::sync::Semaphore>,
+    pub alert_dispatch_priority_queue_sem: Arc<tokio::sync::Semaphore>,
+    pub alert_dispatch_priority_sem: Arc<tokio::sync::Semaphore>,
+    pub(crate) alert_overflow_state: Arc<Mutex<AlertOverflowState>>,
+    pub(crate) alert_priority_overflow_state: Arc<Mutex<AlertOverflowState>>,
+    pub(crate) text_burst_flush_scheduled: Arc<AtomicBool>,
     pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
     pub watched_traders_notify: Arc<Notify>,
     pub watched_traders_epoch: AtomicU64,
@@ -1766,7 +1899,9 @@ impl AppCoreState {
         let initial_price_rules = core.price_rules;
         let initial_watched_traders = core.watched_traders;
         let initial_sys_sig = bcm_binance::current_system_proxy_signature();
-        let initial_deriv_pool = DerivativesHttpPool::new(&settings.proxy_mode);
+        let futures_server_clock = Arc::new(FuturesServerClock::new());
+        let initial_deriv_pool =
+            DerivativesHttpPool::new(&settings.proxy_mode).with_shared_clock(futures_server_clock.clone());
         let egress_cooldowns = EgressCooldownRegistry::new();
         let (pool, bapi, pool_warn) =
             Self::build_startup_pools_with_fail_closed(&settings.proxy_mode, egress_cooldowns.clone())?;
@@ -1835,7 +1970,7 @@ impl AppCoreState {
             trader_snapshot_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
             futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
-            futures_server_clock: Arc::new(FuturesServerClock::new()),
+            futures_server_clock,
             futures_ws_cancel: Mutex::new(None),
             futures_app_handle: Mutex::new(None),
             active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
@@ -1892,6 +2027,11 @@ impl AppCoreState {
             pending_price_rule_updates: Mutex::new(HashMap::new()),
             alert_dispatch_queue_sem: Arc::new(tokio::sync::Semaphore::new(64)),
             alert_dispatch_sem: Arc::new(tokio::sync::Semaphore::new(8)),
+            alert_dispatch_priority_queue_sem: Arc::new(tokio::sync::Semaphore::new(64)),
+            alert_dispatch_priority_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+            alert_overflow_state: Arc::new(Mutex::new(AlertOverflowState::default())),
+            alert_priority_overflow_state: Arc::new(Mutex::new(AlertOverflowState::new_priority())),
+            text_burst_flush_scheduled: Arc::new(AtomicBool::new(false)),
             watched_traders_cache: StdRwLock::new(initial_watched_traders),
             watched_traders_notify: Arc::new(Notify::new()),
             watched_traders_epoch: AtomicU64::new(0),
@@ -2295,7 +2435,7 @@ impl AppCoreState {
         if matches!(proxy, ProxyMode::CustomProxy { .. }) {
             let guard = self.derivatives_http_pool.read().await;
             if guard.matches_proxy_mode_and_sig(&proxy, None) {
-                return guard.build_client(pool);
+                return guard.build_client_with_clock(pool, self.futures_server_clock.clone());
             }
         } else {
             let current_sig =
@@ -2305,7 +2445,7 @@ impl AppCoreState {
                     .flatten();
             let guard = self.derivatives_http_pool.read().await;
             if guard.matches_proxy_mode_and_sig(&proxy, current_sig.as_deref()) {
-                return guard.build_client(pool);
+                return guard.build_client_with_clock(pool, self.futures_server_clock.clone());
             }
         }
         let proxy_for_build = proxy.clone();
@@ -2316,7 +2456,7 @@ impl AppCoreState {
         .unwrap_or_else(|e| (None, Err(format!("初始化衍生品网络客户端任务异常: {e}"))));
         let mut w = self.derivatives_http_pool.write().await;
         w.apply_prepared_proxy(&proxy, cg_sig, cg_clients);
-        w.build_client(pool)
+        w.build_client_with_clock(pool, self.futures_server_clock.clone())
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 12_000;
@@ -2624,14 +2764,11 @@ impl AppCoreState {
         let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let clean_sym = bcm_binance::validate_symbol(symbol)?;
         let key = Self::normalize_derivatives_cache_key(&clean_sym, period);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let server_now_ms = client.server_now_ms();
         if max_age_ms > 0 {
             let guard = self.derivatives_cache.read().await;
             if let Some(cached) = guard.get(&key) {
-                if now_ms.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
+                if server_now_ms.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
                     return Ok(cached.clone());
                 }
             }
@@ -2641,13 +2778,10 @@ impl AppCoreState {
         let _permit = key_lock.lock().await;
 
         if max_age_ms > 0 {
-            let now_after = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let server_now_after = client.server_now_ms();
             let guard = self.derivatives_cache.read().await;
             if let Some(cached) = guard.get(&key) {
-                if now_after.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
+                if server_now_after.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
                     return Ok(cached.clone());
                 }
             }
@@ -2685,6 +2819,7 @@ impl AppCoreState {
         let allow_snapshot_price = !rates.is_empty()
             && funding_ts > 0
             && funding_now_ms.saturating_sub(funding_ts) <= Self::FUNDING_CACHE_TTL_MS;
+        let server_liq_now_ms = client.server_now_ms();
         let liqs: Vec<LiquidationOrderTick> = {
             let guard = self.recent_liquidations.read().await;
             let total_len = guard.len();
@@ -2694,7 +2829,7 @@ impl AppCoreState {
                 .filter(|(idx, l)| {
                     idx + 30 >= total_len
                         || (l.symbol.eq_ignore_ascii_case(&clean_sym)
-                            && funding_now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000)
+                            && server_liq_now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000)
                 })
                 .map(|(_, l)| l.clone())
                 .collect()
@@ -3556,18 +3691,25 @@ impl AppCoreState {
     /// Authoritative real-time `@markPrice@1s` stream snapshot only (never falls back to `last_price`
     /// from `!miniTicker@arr` or stale `derivatives_cache` snapshots).
     pub async fn snapshot_mark_prices(&self) -> HashMap<String, f64> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let server_now_ms = self.futures_server_clock.server_now_ms();
+        let max_age = Duration::from_secs(60);
         let mut out: HashMap<String, f64> = HashMap::new();
         let mguard = self.latest_mark_prices.read().await;
+        let mrecv = self.latest_mark_price_received_at.read().await;
         for (sym, &(mp, updated_ms)) in mguard.iter() {
-            if mp.is_finite() && mp > 0.0 && now_ms.saturating_sub(updated_ms) <= 60_000 {
-                let key = sym.trim().to_ascii_uppercase();
-                if !key.is_empty() {
-                    out.insert(key, mp);
-                }
+            if !mp.is_finite() || mp <= 0.0 {
+                continue;
+            }
+            let key = sym.trim().to_ascii_uppercase();
+            if key.is_empty() {
+                continue;
+            }
+            let is_fresh = match mrecv.get(&key).or_else(|| mrecv.get(sym)) {
+                Some(inst) => inst.elapsed() <= max_age,
+                None => updated_ms > 0 && server_now_ms.saturating_sub(updated_ms) <= 60_000,
+            };
+            if is_fresh {
+                out.insert(key, mp);
             }
         }
         out
@@ -3576,26 +3718,36 @@ impl AppCoreState {
     /// Best-available market reference prices for hidden-position penetration (`position_show = false`),
     /// layering `!miniTicker@arr` `last_price` < `derivatives_cache` < `@markPrice@1s`.
     pub async fn snapshot_reference_prices(&self) -> HashMap<String, f64> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let server_now_ms = self.futures_server_clock.server_now_ms();
+        let max_ws_age = Duration::from_secs(60);
         let mut out: HashMap<String, f64> = HashMap::new();
         {
             let guard = self.latest_ticks.read().await;
+            let trecv = self.latest_tick_received_at.read().await;
             for (sym, tick) in guard.iter() {
-                if tick.last_price.is_finite() && tick.last_price > 0.0 {
-                    let key = sym.trim().to_ascii_uppercase();
-                    if !key.is_empty() {
-                        out.insert(key, tick.last_price);
+                if !tick.last_price.is_finite() || tick.last_price <= 0.0 {
+                    continue;
+                }
+                let key = sym.trim().to_ascii_uppercase();
+                if key.is_empty() {
+                    continue;
+                }
+                let is_fresh = match trecv.get(&key).or_else(|| trecv.get(sym)) {
+                    Some(inst) => inst.elapsed() <= max_ws_age,
+                    None => {
+                        tick.event_time_ms > 0
+                            && server_now_ms.saturating_sub(tick.event_time_ms) <= 60_000
                     }
+                };
+                if is_fresh {
+                    out.insert(key, tick.last_price);
                 }
             }
         }
         {
             let dguard = self.derivatives_cache.read().await;
             for ov in dguard.values() {
-                if now_ms.saturating_sub(ov.fetched_at_ms) <= 120_000 {
+                if ov.fetched_at_ms > 0 && server_now_ms.saturating_sub(ov.fetched_at_ms) <= 120_000 {
                     if ov.mark_price.is_finite() && ov.mark_price > 0.0 {
                         let key = ov.symbol.trim().to_ascii_uppercase();
                         if !key.is_empty() {
@@ -3619,12 +3771,21 @@ impl AppCoreState {
         }
         {
             let mguard = self.latest_mark_prices.read().await;
+            let mrecv = self.latest_mark_price_received_at.read().await;
             for (sym, &(mp, updated_ms)) in mguard.iter() {
-                if mp.is_finite() && mp > 0.0 && now_ms.saturating_sub(updated_ms) <= 60_000 {
-                    let key = sym.trim().to_ascii_uppercase();
-                    if !key.is_empty() {
-                        out.insert(key, mp);
-                    }
+                if !mp.is_finite() || mp <= 0.0 {
+                    continue;
+                }
+                let key = sym.trim().to_ascii_uppercase();
+                if key.is_empty() {
+                    continue;
+                }
+                let is_fresh = match mrecv.get(&key).or_else(|| mrecv.get(sym)) {
+                    Some(inst) => inst.elapsed() <= max_ws_age,
+                    None => updated_ms > 0 && server_now_ms.saturating_sub(updated_ms) <= 60_000,
+                };
+                if is_fresh {
+                    out.insert(key, mp);
                 }
             }
         }
@@ -3741,6 +3902,7 @@ impl AppCoreState {
         ));
         let ticker_tx_fwd = self.ticker_tx.clone();
         let last_ws_ms = self.last_ws_mini_ticker_ms.clone();
+        let fwd_clock = self.futures_server_clock.clone();
         let fwd_cancel = child_cancel;
         tauri::async_runtime::spawn(async move {
             loop {
@@ -3749,6 +3911,14 @@ impl AppCoreState {
                     _ = fwd_cancel.cancelled() => break,
                     res = ws_only_rx.recv() => match res {
                         Ok(batch) if !batch.is_empty() => {
+                            if let Some(max_ev_ts) = batch
+                                .iter()
+                                .map(|t| t.event_time_ms)
+                                .filter(|&t| t > 0)
+                                .max()
+                            {
+                                fwd_clock.seed_from_exchange_event_if_unsynced(max_ev_ts);
+                            }
                             let now_ms = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .map(|d| d.as_millis() as i64)
@@ -3780,9 +3950,7 @@ impl AppCoreState {
 
     pub fn save_settings_sync(&self, settings: AppSettings) -> Result<(), String> {
         self.ensure_db_writable()?;
-        if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
-            return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
-        }
+        validate_settings_bounds(&settings)?;
         bcm_binance::validate_proxy_mode(&settings.proxy_mode).map_err(|e| e.to_string())?;
         if self.settings_persistence_locked.load(Ordering::SeqCst) {
             return Err("启动读取基础配置时发生数据库异常，已锁定磁盘写回以保护原配置".into());
@@ -4423,9 +4591,7 @@ impl AppCoreState {
         String,
     > {
         self.ensure_db_writable()?;
-        if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
-            return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
-        }
+        validate_settings_bounds(&settings)?;
         if !force_unlock_corrupt && self.settings_persistence_locked.load(Ordering::SeqCst) {
             return Err("启动读取基础配置时发生数据库异常，已锁定磁盘写回以保护原配置".into());
         }
@@ -4989,9 +5155,145 @@ impl AppCoreState {
         primary
     }
 
+    fn schedule_alert_overflow_flush(self: &Arc<Self>, priority: bool) {
+        let state_bg = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _ = state_bg.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            let summary_opt = {
+                let fallback_now = state_bg.futures_server_clock.server_now_ms();
+                let lock = if priority {
+                    &state_bg.alert_priority_overflow_state
+                } else {
+                    &state_bg.alert_overflow_state
+                };
+                let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                guard.take_summary_event(fallback_now)
+            };
+            if let Some(summary_ev) = summary_opt {
+                let sem = if priority {
+                    &state_bg.alert_dispatch_priority_sem
+                } else {
+                    &state_bg.alert_dispatch_sem
+                };
+                let Ok(_exec_permit) = sem.acquire().await else {
+                    return;
+                };
+                if let Err(err) = state_bg.dispatch_and_record_alert(&summary_ev).await {
+                    eprintln!("[bcm-app] overflow summary dispatch failed: {err}");
+                }
+            }
+        });
+    }
+
+    fn schedule_text_burst_flush(self: &Arc<Self>, delay_secs: u64) {
+        if self.is_sandbox()
+            || self
+                .text_burst_flush_scheduled
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return;
+        }
+        let state_bg = Arc::clone(self);
+        let mut wait = Duration::from_secs(delay_secs.saturating_add(1).min(3_605));
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = state_bg.shutdown.cancelled() => {
+                        state_bg.text_burst_flush_scheduled.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                let cooldown_secs = state_bg
+                    .get_settings_sync()
+                    .map(|s| s.effective_text_cooldown_secs())
+                    .unwrap_or(30);
+                let now_ms = state_bg.futures_server_clock.server_now_ms();
+                match state_bg
+                    .notify_bus
+                    .take_pending_text_summary_event_if_due(now_ms, cooldown_secs)
+                {
+                    Err(remaining) => {
+                        wait = remaining
+                            .saturating_add(Duration::from_millis(50))
+                            .min(Duration::from_secs(3_605));
+                    }
+                    Ok(Some(summary_ev)) => {
+                        state_bg
+                            .text_burst_flush_scheduled
+                            .store(false, Ordering::SeqCst);
+                        if let Ok(_exec_permit) = state_bg.alert_dispatch_sem.acquire().await {
+                            if let Err(err) = state_bg.dispatch_and_record_alert(&summary_ev).await
+                            {
+                                eprintln!(
+                                    "[bcm-app] text burst trailing summary dispatch failed: {err}"
+                                );
+                            }
+                        }
+                        if state_bg.notify_bus.has_pending_text_summary() && cooldown_secs > 0 {
+                            state_bg.schedule_text_burst_flush(cooldown_secs);
+                        }
+                        break;
+                    }
+                    Ok(None) => {
+                        state_bg
+                            .text_burst_flush_scheduled
+                            .store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     pub fn spawn_alert_dispatch(self: &Arc<Self>, event: AlertEvent) {
+        if event.is_high_priority_user_alert() {
+            let Ok(queue_permit) = self
+                .alert_dispatch_priority_queue_sem
+                .clone()
+                .try_acquire_owned()
+            else {
+                eprintln!("[bcm-app] priority alert dispatch queue saturated (>64), coalescing overflow");
+                let should_spawn = self
+                    .alert_priority_overflow_state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record(&event);
+                if should_spawn {
+                    self.schedule_alert_overflow_flush(true);
+                }
+                return;
+            };
+            let state_bg = Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                let _queue_guard = queue_permit;
+                let Ok(_exec_permit) = state_bg.alert_dispatch_priority_sem.acquire().await else {
+                    return;
+                };
+                if let Err(err) = state_bg.dispatch_and_record_alert(&event).await {
+                    eprintln!(
+                        "[bcm-app] priority dispatch_and_record_alert failed (id={}, category={:?}): {err}",
+                        event.id, event.category
+                    );
+                }
+            });
+            return;
+        }
+
         let Ok(queue_permit) = self.alert_dispatch_queue_sem.clone().try_acquire_owned() else {
-            eprintln!("[bcm-app] alert dispatch queue saturated (>64), skipping queued task");
+            eprintln!("[bcm-app] alert dispatch queue saturated (>64), coalescing into overflow summary");
+            let should_spawn = self
+                .alert_overflow_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record(&event);
+            if should_spawn {
+                self.schedule_alert_overflow_flush(false);
+            }
             return;
         };
         let state_bg = Arc::clone(self);
@@ -5005,6 +5307,15 @@ impl AppCoreState {
                     "[bcm-app] dispatch_and_record_alert failed (id={}, category={:?}): {err}",
                     event.id, event.category
                 );
+            }
+            if state_bg.notify_bus.has_pending_text_summary() {
+                let delay = state_bg
+                    .get_settings_sync()
+                    .map(|s| s.effective_text_cooldown_secs())
+                    .unwrap_or(30);
+                if delay > 0 {
+                    state_bg.schedule_text_burst_flush(delay);
+                }
             }
         });
     }
@@ -15502,5 +15813,264 @@ mod tests {
         assert_eq!(current.interval, "15m");
         assert!(current.reconnecting);
         assert!(current.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_issue_633_snapshot_mark_and_reference_prices_use_monotonic_instant() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        {
+            let mut marks = state.latest_mark_prices.write().await;
+            let mut mark_recv = state.latest_mark_price_received_at.write().await;
+            // Fresh monotonic receive Instant, but wall-clock updated_ms shifted -120s (NTP forward jump)
+            marks.insert("BTCUSDT".into(), (95_000.0, now_ms - 120_000));
+            mark_recv.insert("BTCUSDT".into(), Instant::now());
+            // Stale monotonic receive Instant (-120s), but wall-clock updated_ms shifted +300s (clock rollback)
+            marks.insert("ETHUSDT".into(), (3_000.0, now_ms + 300_000));
+            mark_recv.insert(
+                "ETHUSDT".into(),
+                Instant::now() - Duration::from_secs(120),
+            );
+        }
+        {
+            let mut ticks = state.latest_ticks.write().await;
+            let mut tick_recv = state.latest_tick_received_at.write().await;
+            ticks.insert(
+                "SOLUSDT".into(),
+                TickerTick {
+                    symbol: "SOLUSDT".into(),
+                    last_price: 180.0,
+                    open_price: 175.0,
+                    high_price: 185.0,
+                    low_price: 170.0,
+                    quote_volume: 1_000_000.0,
+                    event_time_ms: now_ms + 300_000,
+                },
+            );
+            tick_recv.insert(
+                "SOLUSDT".into(),
+                Instant::now() - Duration::from_secs(120),
+            );
+            ticks.insert(
+                "DOGEUSDT".into(),
+                TickerTick {
+                    symbol: "DOGEUSDT".into(),
+                    last_price: 0.35,
+                    open_price: 0.32,
+                    high_price: 0.36,
+                    low_price: 0.31,
+                    quote_volume: 500_000.0,
+                    event_time_ms: now_ms - 120_000,
+                },
+            );
+            tick_recv.insert("DOGEUSDT".into(), Instant::now());
+        }
+
+        let mark_snap = state.snapshot_mark_prices().await;
+        assert_eq!(
+            mark_snap.get("BTCUSDT"),
+            Some(&95_000.0),
+            "fresh monotonic Instant mark price must survive wall-clock forward jump"
+        );
+        assert!(
+            !mark_snap.contains_key("ETHUSDT"),
+            "stale monotonic Instant mark price must be excluded even under wall-clock rollback"
+        );
+
+        let ref_snap = state.snapshot_reference_prices().await;
+        assert_eq!(ref_snap.get("BTCUSDT"), Some(&95_000.0));
+        assert!(!ref_snap.contains_key("ETHUSDT"));
+        assert_eq!(ref_snap.get("DOGEUSDT"), Some(&0.35));
+        assert!(
+            !ref_snap.contains_key("SOLUSDT"),
+            "stale latest_ticks entry must be excluded from snapshot_reference_prices"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_600_priority_alerts_bypass_saturated_market_anomaly_queue_and_overflow_coalesces() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hook");
+        let addr = listener.local_addr().expect("addr");
+        let delivered_titles = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delivered_c = delivered_titles.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let d_titles = delivered_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body_part = raw.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+                    let is_priority = body_part.contains("PRIORITY_TRADER_600")
+                        || body_part.contains("PRIORITY_PRULE_600");
+                    if !is_priority {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    d_titles.lock().unwrap().push(body_part.to_string());
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"code\":0,\"msg\":\"ok\"}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory state"));
+        state
+            .save_secret_sync("feishu_webhook", &format!("http://{addr}/hook"))
+            .expect("save webhook");
+        let mut settings = state.get_settings_sync().expect("settings");
+        settings.feishu_enabled = true;
+        settings.text_cooldown_secs = Some(0);
+        state.save_settings_sync(settings).expect("save settings");
+
+        // Saturate all 64 normal queue slots + 8 execution slots with slow MarketAnomaly alerts
+        for i in 0..70 {
+            state.spawn_alert_dispatch(AlertEvent {
+                id: format!("flood-{i}"),
+                category: AlertCategory::MarketAnomaly,
+                severity: AlertSeverity::Important,
+                cooldown_key: format!("elf:COIN{i}USDT:rapid_move"),
+                title: format!("FLOOD_{i}"),
+                summary: "flood".into(),
+                symbol: Some(format!("COIN{i}USDT")),
+                timestamp_ms: 1_700_000_000_000 + i,
+            });
+        }
+
+        // Dispatch high-priority TraderAction & PriceTargetHit while normal queue is 100% saturated
+        let started = Instant::now();
+        state.spawn_alert_dispatch(AlertEvent {
+            id: "trader-pri-1".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::Important,
+            cooldown_key: "trader:abc:open".into(),
+            title: "PRIORITY_TRADER_600".into(),
+            summary: "关注带单员开多 BTCUSDT".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 1_700_000_001_000,
+        });
+        state.spawn_alert_dispatch(AlertEvent {
+            id: "prule-pri-1".into(),
+            category: AlertCategory::MarketAnomaly,
+            severity: AlertSeverity::Important,
+            cooldown_key: "prule:r600:1000".into(),
+            title: "PRIORITY_PRULE_600".into(),
+            summary: "到价预警触发".into(),
+            symbol: Some("ETHUSDT".into()),
+            timestamp_ms: 1_700_000_001_001,
+        });
+
+        // Both priority alerts must deliver promptly (< 220ms, before slow MarketAnomaly wave finishes)
+        let mut got_both = false;
+        while started.elapsed() < Duration::from_millis(220) {
+            {
+                let titles = delivered_titles.lock().unwrap();
+                let has_trader = titles.iter().any(|b| b.contains("PRIORITY_TRADER_600"));
+                let has_prule = titles.iter().any(|b| b.contains("PRIORITY_PRULE_600"));
+                if has_trader && has_prule {
+                    got_both = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            got_both,
+            "TraderAction & PriceTargetHit must NOT be dropped or blocked behind saturated MarketAnomaly queue"
+        );
+
+        // Overflowed MarketAnomaly events (>64) must emit an aggregated overflow summary instead of silent loss
+        let wait_deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_overflow_summary = false;
+        while Instant::now() < wait_deadline {
+            {
+                let titles = delivered_titles.lock().unwrap();
+                if titles.iter().any(|b| b.contains("告警队列拥堵聚合")) {
+                    saw_overflow_summary = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_overflow_summary,
+            "overflowed MarketAnomaly alerts must coalesce into an overflow summary alert instead of silent drop"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_600_overflow_summary_delivered_even_with_default_text_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hook");
+        let addr = listener.local_addr().expect("addr");
+        let delivered_titles = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delivered_c = delivered_titles.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let d_titles = delivered_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body_part = raw.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+                    if !body_part.contains("告警队列拥堵聚合") {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    d_titles.lock().unwrap().push(body_part.to_string());
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"code\":0,\"msg\":\"ok\"}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory state"));
+        state
+            .save_secret_sync("feishu_webhook", &format!("http://{addr}/hook"))
+            .expect("save webhook");
+        let mut settings = state.get_settings_sync().expect("settings");
+        settings.feishu_enabled = true;
+        // Keep default text_cooldown_secs = Some(30)!
+        assert_eq!(settings.effective_text_cooldown_secs(), 30);
+        state.save_settings_sync(settings).expect("save settings");
+
+        for i in 0..70 {
+            state.spawn_alert_dispatch(AlertEvent {
+                id: format!("def-flood-{i}"),
+                category: AlertCategory::MarketAnomaly,
+                severity: AlertSeverity::Important,
+                cooldown_key: format!("elf:DEF{i}USDT:rapid_move"),
+                title: format!("DEF_FLOOD_{i}"),
+                summary: "flood".into(),
+                symbol: Some(format!("DEF{i}USDT")),
+                timestamp_ms: 1_700_000_000_000 + i,
+            });
+        }
+
+        let wait_deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_overflow_summary = false;
+        while Instant::now() < wait_deadline {
+            {
+                let titles = delivered_titles.lock().unwrap();
+                if titles.iter().any(|b| b.contains("告警队列拥堵聚合")) {
+                    saw_overflow_summary = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_overflow_summary,
+            "overflow summary must NOT be swallowed by TextBurstLimiter under default text_cooldown_secs=30"
+        );
+        srv.abort();
     }
 }

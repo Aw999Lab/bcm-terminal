@@ -208,9 +208,12 @@ function buildRiskDrafts(risk: StrategyConfig['risk']): Record<RiskNumericField,
   };
 }
 
-function formatShortDateTime(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '--';
+const MAX_JS_DATE_MS = 8.64e15;
+
+export function formatShortDateTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_JS_DATE_MS) return '--';
   const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '--';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
@@ -219,11 +222,13 @@ function formatBacktestTimeSpan(report: BacktestReport | null): string | null {
   if (!report || report.equity_curve.length === 0) return null;
   const firstTs = report.equity_curve[0].timestamp_ms;
   const lastTs = report.equity_curve[report.equity_curve.length - 1].timestamp_ms;
-  if (!Number.isFinite(firstTs) || !Number.isFinite(lastTs) || firstTs <= 0 || lastTs <= 0) {
+  const firstStr = formatShortDateTime(firstTs);
+  const lastStr = formatShortDateTime(lastTs);
+  if (firstStr === '--' || lastStr === '--') {
     return null;
   }
   const effectiveBars = Math.max(0, report.bar_count - 52);
-  return `${formatShortDateTime(firstTs)} ~ ${formatShortDateTime(lastTs)}（共 ${report.bar_count} 根 · 指标预热 52 根 · 有效评估 ${effectiveBars} 根）`;
+  return `${firstStr} ~ ${lastStr}（共 ${report.bar_count} 根 · 指标预热 52 根 · 有效评估 ${effectiveBars} 根）`;
 }
 
 function formatStrategyLogTag(symbol: string): string {

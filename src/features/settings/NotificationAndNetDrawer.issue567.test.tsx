@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
@@ -267,4 +267,44 @@ describe('Issue #567 NotificationAndNetDrawer UX & voice provider sync', () => {
       }
     }
   });
+
+  it('persists global phone storm cooldown, text burst cooldown, DND hours, and resets via default button (#600)', async () => {
+    const user = userEvent.setup();
+    const { bridge } = makeHarnessBridge();
+    render(<DrawerHarness bridge={bridge} />);
+
+    const globalPhoneInput = (await screen.findByLabelText('全市场电话防风暴冷却秒数')) as HTMLInputElement;
+    const textCooldownInput = screen.getByLabelText('文本通道高频聚合冷却秒数') as HTMLInputElement;
+    expect(globalPhoneInput.value).toBe('60');
+    expect(textCooldownInput.value).toBe('30');
+
+    await user.clear(globalPhoneInput);
+    await user.type(globalPhoneInput, '120');
+    fireEvent.blur(globalPhoneInput);
+    expect(globalPhoneInput.value).toBe('120');
+
+    await user.clear(textCooldownInput);
+    await user.type(textCooldownInput, '45');
+    fireEvent.blur(textCooldownInput);
+    expect(textCooldownInput.value).toBe('45');
+
+    const dndToggle = screen.getByLabelText('启用夜间勿扰时段') as HTMLInputElement;
+    expect(dndToggle.checked).toBe(false);
+    await user.click(dndToggle);
+    expect(dndToggle.checked).toBe(true);
+
+    const startTimeInput = screen.getByLabelText('勿扰开始时间') as HTMLInputElement;
+    const endTimeInput = screen.getByLabelText('勿扰结束时间') as HTMLInputElement;
+    fireEvent.change(startTimeInput, { target: { value: '22:30' } });
+    fireEvent.change(endTimeInput, { target: { value: '06:45' } });
+    expect(startTimeInput.value).toBe('22:30');
+    expect(endTimeInput.value).toBe('06:45');
+
+    await user.click(screen.getByRole('button', { name: '恢复默认防骚扰参数' }));
+    await waitFor(() => {
+      expect(globalPhoneInput.value).toBe('60');
+      expect(textCooldownInput.value).toBe('30');
+      expect(dndToggle.checked).toBe(false);
+    });
+  }, 15000);
 });

@@ -1,4 +1,5 @@
 use crate::endpoints::{ProxyHttpClients, SystemProxyDetector, CLIENT_USER_AGENT};
+use crate::futures_api::{sync_futures_server_clock, FuturesServerClock};
 use crate::{ensure_rustls_provider, BinanceNetError, EndpointPool};
 use bcm_anomaly::{
     compute_annualized_funding_pct, estimate_liquidation_bands, rank_funding_extremes,
@@ -90,6 +91,7 @@ pub struct DerivativesHttpPool {
     cg_clients: Result<ProxyHttpClients, String>,
     cg_cache: CoinGlassCache,
     funding_info_cache: FundingInfoCache,
+    clock: Arc<FuturesServerClock>,
 }
 
 impl DerivativesHttpPool {
@@ -112,7 +114,13 @@ impl DerivativesHttpPool {
             cg_clients,
             cg_cache: new_cg_cache(),
             funding_info_cache: Arc::new(RwLock::new(None)),
+            clock: Arc::new(FuturesServerClock::new()),
         }
+    }
+
+    pub fn with_shared_clock(mut self, clock: Arc<FuturesServerClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     #[cfg(test)]
@@ -175,11 +183,12 @@ impl DerivativesHttpPool {
         proxy_mode: &ProxyMode,
     ) -> DerivativesClient {
         self.update_proxy(proxy_mode);
-        DerivativesClient::with_shared(
+        DerivativesClient::with_shared_and_clock(
             pool,
             self.cg_clients.clone(),
             self.cg_cache.clone(),
             self.funding_info_cache.clone(),
+            self.clock.clone(),
         )
     }
 
@@ -213,11 +222,26 @@ impl DerivativesHttpPool {
     }
 
     pub fn build_client(&self, pool: Arc<EndpointPool>) -> DerivativesClient {
-        DerivativesClient::with_shared(
+        DerivativesClient::with_shared_and_clock(
             pool,
             self.cg_clients.clone(),
             self.cg_cache.clone(),
             self.funding_info_cache.clone(),
+            self.clock.clone(),
+        )
+    }
+
+    pub fn build_client_with_clock(
+        &self,
+        pool: Arc<EndpointPool>,
+        clock: Arc<FuturesServerClock>,
+    ) -> DerivativesClient {
+        DerivativesClient::with_shared_and_clock(
+            pool,
+            self.cg_clients.clone(),
+            self.cg_cache.clone(),
+            self.funding_info_cache.clone(),
+            clock,
         )
     }
 
@@ -258,6 +282,7 @@ pub struct DerivativesClient {
     cg_clients: Result<ProxyHttpClients, String>,
     cg_cache: CoinGlassCache,
     funding_info_cache: FundingInfoCache,
+    clock: Arc<FuturesServerClock>,
 }
 
 impl DerivativesClient {
@@ -277,12 +302,44 @@ impl DerivativesClient {
         cg_cache: CoinGlassCache,
         funding_info_cache: FundingInfoCache,
     ) -> Self {
+        Self::with_shared_and_clock(
+            pool,
+            cg_clients,
+            cg_cache,
+            funding_info_cache,
+            Arc::new(FuturesServerClock::new()),
+        )
+    }
+
+    pub fn with_shared_and_clock(
+        pool: Arc<EndpointPool>,
+        cg_clients: Result<ProxyHttpClients, String>,
+        cg_cache: CoinGlassCache,
+        funding_info_cache: FundingInfoCache,
+        clock: Arc<FuturesServerClock>,
+    ) -> Self {
         Self {
             pool,
             cg_clients,
             cg_cache,
             funding_info_cache,
+            clock,
         }
+    }
+
+    pub fn server_now_ms(&self) -> i64 {
+        self.clock.server_now_ms()
+    }
+
+    pub fn clock(&self) -> &Arc<FuturesServerClock> {
+        &self.clock
+    }
+
+    async fn ensure_server_clock_synced(&self) -> i64 {
+        if self.clock.needs_refresh(300_000, 30_000) {
+            let _ = sync_futures_server_clock(&self.pool, &self.clock).await;
+        }
+        self.clock.server_now_ms()
     }
 
     pub fn pool(&self) -> Arc<EndpointPool> {
@@ -392,13 +449,11 @@ impl DerivativesClient {
     pub async fn fetch_perpetual_funding_rates(
         &self,
     ) -> Result<Vec<FundingRateRankItem>, BinanceNetError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let (root_res, intervals) = tokio::join!(
+        let local_now_ms = FuturesServerClock::local_now_ms();
+        let (_, root_res, intervals) = tokio::join!(
+            self.ensure_server_clock_synced(),
             self.pool.get_json("/fapi/v1/premiumIndex"),
-            self.get_or_fetch_funding_intervals(now_ms)
+            self.get_or_fetch_funding_intervals(local_now_ms)
         );
         let root = root_res?;
         let Some(arr) = root.as_array() else {
@@ -407,6 +462,16 @@ impl DerivativesClient {
             ));
         };
 
+        let max_row_time_ms = arr
+            .iter()
+            .filter_map(|row| crate::futures_api::parse_i64_val(row.get("time")))
+            .max()
+            .unwrap_or(0);
+        if max_row_time_ms > 0 {
+            self.clock.seed_from_exchange_event_if_unsynced(max_row_time_ms);
+        }
+        let server_now_ms = self.clock.server_now_ms();
+
         let mut items = Vec::with_capacity(arr.len());
         for row in arr {
             let Some(sym) = row.get("symbol").and_then(|v| v.as_str()).map(str::trim) else {
@@ -414,7 +479,7 @@ impl DerivativesClient {
             };
             let next_funding_time_ms = parse_i64(row.get("nextFundingTime"));
             // Exclude quarterly delivery contracts (`_270326`, `nextFundingTime == 0`) AND delisted/settled contracts in the past
-            if next_funding_time_ms <= now_ms.saturating_sub(300_000)
+            if next_funding_time_ms <= server_now_ms.saturating_sub(300_000)
                 || sym.contains('_')
                 || (!sym.ends_with("USDT") && !sym.ends_with("USDC"))
             {
@@ -639,10 +704,7 @@ impl DerivativesClient {
     ) -> Result<DerivativesOverview, BinanceNetError> {
         let sym = validate_symbol(symbol)?;
         let per = normalize_period(period);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let local_now_ms = FuturesServerClock::local_now_ms();
 
         let prem_path = format!("/fapi/v1/premiumIndex?symbol={sym}");
         let rt_oi_path = format!("/fapi/v1/openInterest?symbol={sym}");
@@ -655,7 +717,7 @@ impl DerivativesClient {
 
         let cg_fut = async {
             match coinglass_api_key.filter(|k| !k.trim().is_empty()) {
-                Some(k) => Some(self.try_fetch_coinglass_1h_liq(&sym, k, now_ms).await),
+                Some(k) => Some(self.try_fetch_coinglass_1h_liq(&sym, k, local_now_ms).await),
                 None => None,
             }
         };
@@ -667,7 +729,8 @@ impl DerivativesClient {
             }
         };
 
-        let interval_fut = self.resolve_overview_funding_interval_hours(&sym, funding_snapshot, now_ms);
+        let interval_fut =
+            self.resolve_overview_funding_interval_hours(&sym, funding_snapshot, local_now_ms);
         let cached_prem = if allow_snapshot_price {
             funding_snapshot
                 .iter()
@@ -684,6 +747,7 @@ impl DerivativesClient {
         };
 
         let (
+            server_now_ms,
             prem_res,
             rt_oi_res,
             oi_res,
@@ -693,6 +757,7 @@ impl DerivativesClient {
             cg_res,
             (funding_interval_hours, funding_info_warning),
         ) = tokio::join!(
+            self.ensure_server_clock_synced(),
             prem_raw_fut,
             self.pool.get_json(&rt_oi_path),
             self.pool.get_json(&oi_path),
@@ -838,7 +903,7 @@ impl DerivativesClient {
                 .iter()
                 .filter(|l| {
                     l.symbol.eq_ignore_ascii_case(&sym)
-                        && now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
+                        && server_now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
                         && l.side.eq_ignore_ascii_case("SELL")
                         && l.notional_usdt.is_finite()
                 })
@@ -850,7 +915,7 @@ impl DerivativesClient {
                 .iter()
                 .filter(|l| {
                     l.symbol.eq_ignore_ascii_case(&sym)
-                        && now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
+                        && server_now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
                         && l.side.eq_ignore_ascii_case("BUY")
                         && l.notional_usdt.is_finite()
                 })
@@ -924,7 +989,7 @@ impl DerivativesClient {
             coinglass_api_enhanced,
             coinglass_error,
             funding_info_warning,
-            fetched_at_ms: now_ms,
+            fetched_at_ms: server_now_ms,
         })
     }
 }
@@ -2102,6 +2167,116 @@ mod tests {
             ov.funding_info_warning.as_deref().is_some_and(|w| w.contains("fundingInfo")),
             "expected funding_info_warning, got {:?}",
             ov.funding_info_warning
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_633_funding_rates_and_1h_liq_immune_to_host_clock_skew() {
+        let local_now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        // Simulate host wall clock running +10 hours ahead of Binance UTC server time
+        let server_now_ms = local_now_ms - 10 * 3_600_000;
+        let fut_next = server_now_ms + 3_600_000; // +1h in server UTC, -9h vs local wall clock
+        let dead_next = server_now_ms - 600_000;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/fapi/v1/time") {
+                        format!(r#"{{"serverTime":{server_now_ms}}}"#)
+                    } else if first.contains("/fapi/v1/fundingInfo") {
+                        r#"[{"symbol":"BTCUSDT","fundingIntervalHours":8}]"#.to_string()
+                    } else if first.contains("/fapi/v1/premiumIndex") {
+                        format!(
+                            r#"[{{"symbol":"BTCUSDT","markPrice":"90000.0","indexPrice":"90000.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next},"time":{server_now_ms}}},{{"symbol":"DEADUSDT","markPrice":"1.0","indexPrice":"1.0","lastFundingRate":"0.001","nextFundingTime":{dead_next},"time":{server_now_ms}}}]"#
+                        )
+                    } else if first.contains("/fapi/v1/openInterest") {
+                        r#"{"symbol":"BTCUSDT","openInterest":"1000.0"}"#.to_string()
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        format!(
+                            r#"[{{"symbol":"BTCUSDT","sumOpenInterest":"1000.0","sumOpenInterestValue":"90000000.0","timestamp":{server_now_ms}}}]"#
+                        )
+                    } else if first.contains("/futures/data/topLongShortPositionRatio") {
+                        format!(
+                            r#"[{{"symbol":"BTCUSDT","longAccount":"0.55","shortAccount":"0.45","longShortRatio":"1.22","timestamp":{server_now_ms}}}]"#
+                        )
+                    } else if first.contains("/futures/data/takerlongshortRatio") {
+                        format!(
+                            r#"[{{"buySellRatio":"1.1","buyVol":"100.0","sellVol":"90.0","timestamp":{server_now_ms}}}]"#
+                        )
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+        let rates = client
+            .fetch_perpetual_funding_rates()
+            .await
+            .expect("funding rates must succeed under +10h host clock skew");
+        assert_eq!(
+            rates.len(),
+            1,
+            "BTCUSDT must NOT be filtered out when host clock is +10h ahead of server UTC (got {:?})",
+            rates.iter().map(|r| &r.symbol).collect::<Vec<_>>()
+        );
+        assert_eq!(rates[0].symbol, "BTCUSDT");
+
+        let recent_liqs = vec![
+            LiquidationOrderTick {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                price: 90_000.0,
+                qty: 2.0,
+                notional_usdt: 180_000.0,
+                timestamp_ms: server_now_ms - 1_800_000, // 30m ago in server UTC
+            },
+            LiquidationOrderTick {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                price: 90_000.0,
+                qty: 5.0,
+                notional_usdt: 450_000.0,
+                timestamp_ms: server_now_ms - 4_000_000, // >1h ago in server UTC
+            },
+        ];
+        let ov = client
+            .fetch_derivatives_overview("BTCUSDT", "5m", &rates, &recent_liqs, None)
+            .await
+            .expect("overview must succeed");
+        assert!(
+            (ov.liq_long_1h_usdt - 180_000.0).abs() < 1e-6,
+            "1H liquidation aggregation must use server UTC window (expected 180000, got {})",
+            ov.liq_long_1h_usdt
+        );
+        assert!(
+            (ov.fetched_at_ms - server_now_ms).abs() < 10_000,
+            "overview.fetched_at_ms must align with server UTC ({server_now_ms}), got {}",
+            ov.fetched_at_ms
         );
         srv.abort();
     }

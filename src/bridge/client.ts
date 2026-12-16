@@ -92,6 +92,12 @@ const FALLBACK_SETTINGS: AppSettings = {
   ntfy_enabled: false,
   alert_sound_mode: 'chime_and_voice',
   android_bg_keepalive_enabled: false,
+  global_phone_cooldown_secs: 60,
+  text_cooldown_secs: 30,
+  dnd_enabled: false,
+  dnd_start_minute: 23 * 60,
+  dnd_end_minute: 7 * 60,
+  dnd_allow_priority: false,
 };
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };

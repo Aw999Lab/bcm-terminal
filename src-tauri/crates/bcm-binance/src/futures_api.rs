@@ -228,6 +228,7 @@ pub struct FuturesServerClock {
     offset_ms: AtomicI64,
     last_synced_local_ms: AtomicI64,
     last_failed_local_ms: AtomicI64,
+    last_ws_seed_local_ms: AtomicI64,
 }
 
 impl FuturesServerClock {
@@ -288,6 +289,23 @@ impl FuturesServerClock {
     pub fn record_failure(&self) {
         self.last_failed_local_ms
             .store(Self::local_now_ms().max(1), Ordering::Relaxed);
+    }
+
+    /// Seeds an approximate server clock offset from a fresh exchange WS/REST event timestamp
+    /// when `/fapi/v1/time` has not yet succeeded, without suppressing subsequent REST calibration.
+    pub fn seed_from_exchange_event_if_unsynced(&self, exchange_ts_ms: i64) {
+        if exchange_ts_ms <= 0 || self.synced_within(600_000) {
+            return;
+        }
+        let local_now = Self::local_now_ms();
+        let prev_seed = self.last_ws_seed_local_ms.load(Ordering::Relaxed);
+        if prev_seed > 0 && local_now.saturating_sub(prev_seed) < 30_000 {
+            return;
+        }
+        let offset = exchange_ts_ms.saturating_sub(local_now);
+        self.offset_ms.store(offset, Ordering::Relaxed);
+        self.last_ws_seed_local_ms
+            .store(local_now.max(1), Ordering::Relaxed);
     }
 }
 
