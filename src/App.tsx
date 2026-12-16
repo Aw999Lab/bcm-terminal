@@ -2697,6 +2697,46 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     };
   }, []);
 
+  const handleBackupRestored = useCallback(() => {
+    strategyCacheRef.current = {
+      ...strategyCacheRef.current,
+      state: null,
+      reports: [],
+    };
+    void loadSettingsFromBridge({ forceDiskRefresh: true });
+    void loadStartupPersistedLists(undefined, {
+      preferDiskAuthority: true,
+      includeCold: true,
+    });
+    void bridge
+      .getSecretStatus()
+      .then((next) => {
+        if (isMountedRef.current) {
+          handleSecretStatusChange(next);
+        }
+      })
+      .catch((err) => {
+        console.warn('[bcm] refresh secretStatus after backup import failed:', err);
+      });
+    void bridge
+      .getRuntimeProfile()
+      .then((prof) => {
+        if (!isMountedRef.current) return;
+        runtimeProfileRef.current = prof;
+        setRuntimeProfile(prof);
+      })
+      .catch((err) => {
+        console.warn('[bcm] refresh runtimeProfile after backup import failed:', err);
+      });
+    handleProxyReapplied();
+  }, [
+    bridge,
+    handleProxyReapplied,
+    handleSecretStatusChange,
+    loadSettingsFromBridge,
+    loadStartupPersistedLists,
+  ]);
+
   const handlePersonalReadonlySecretsMutated = useCallback(() => {
     setPersonalApiEpoch((n) => n + 1);
   }, []);
@@ -3903,6 +3943,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onSecretStatusChange={handleSecretStatusChange}
               onPersonalReadonlySecretsMutated={handlePersonalReadonlySecretsMutated}
               onTriggerDemo={handleTriggerDemo}
+              onBackupRestored={handleBackupRestored}
             />
           </Suspense>
         </ErrorBoundary>

@@ -13,6 +13,7 @@ import type { TakerVolumePoint } from '../../src-tauri/crates/bcm-anomaly/bindin
 import type { AndroidNotificationStatusEvent } from '../../src-tauri/crates/bcm-app/bindings/AndroidNotificationStatusEvent';
 import type { AppUpdateInfo } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateInfo';
 import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateProgress';
+import type { DiagnosticReport } from '../../src-tauri/crates/bcm-app/bindings/DiagnosticReport';
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
 import type { FuturesMarkPriceUpdate } from '../../src-tauri/crates/bcm-core/bindings/FuturesMarkPriceUpdate';
 import type { MemeRadarDashboardState } from '../../src-tauri/crates/bcm-app/bindings/MemeRadarDashboardState';
@@ -94,6 +95,13 @@ import type { VoicePhoneProvider } from '../../src-tauri/crates/bcm-core/binding
 import type { WatchTier } from '../../src-tauri/crates/bcm-core/bindings/WatchTier';
 import type { ChannelKind } from '../../src-tauri/crates/bcm-notify/bindings/ChannelKind';
 import type { DispatchOutcome } from '../../src-tauri/crates/bcm-notify/bindings/DispatchOutcome';
+import type { BackupExportOptions } from '../../src-tauri/crates/bcm-storage/bindings/BackupExportOptions';
+import type { BackupExportResult } from '../../src-tauri/crates/bcm-storage/bindings/BackupExportResult';
+import type { BackupImportMode } from '../../src-tauri/crates/bcm-storage/bindings/BackupImportMode';
+import type { BackupImportResult } from '../../src-tauri/crates/bcm-storage/bindings/BackupImportResult';
+import type { BackupLocalPrefs } from '../../src-tauri/crates/bcm-storage/bindings/BackupLocalPrefs';
+import type { BackupPreviewResult } from '../../src-tauri/crates/bcm-storage/bindings/BackupPreviewResult';
+import type { BackupSummary } from '../../src-tauri/crates/bcm-storage/bindings/BackupSummary';
 import type { StoredAlertRecord } from '../../src-tauri/crates/bcm-storage/bindings/StoredAlertRecord';
 import type { WatchedSquareCreatorRecord } from '../../src-tauri/crates/bcm-storage/bindings/WatchedSquareCreatorRecord';
 import type { WatchedTraderRecord } from '../../src-tauri/crates/bcm-storage/bindings/WatchedTraderRecord';
@@ -113,12 +121,20 @@ export type {
   AppUpdateProgress,
   AutoPosition,
   BacktestReport,
+  BackupExportOptions,
+  BackupExportResult,
+  BackupImportMode,
+  BackupImportResult,
+  BackupLocalPrefs,
+  BackupPreviewResult,
+  BackupSummary,
   ChannelKind,
   CoinPreferenceItem,
   CopySizingInput,
   CopySizingResult,
   DerivativesOverview,
   DeviationStatus,
+  DiagnosticReport,
   ClosedMemeTrade,
   DispatchOutcome,
   ElfAnomalyItem,
@@ -350,4 +366,16 @@ export interface BcmBridge {
   openMobileNotificationSettings?(): Promise<MobileMonitoringStatus>;
   onMobileMonitoringStatus?(cb: (status: MobileMonitoringStatus) => void): Promise<() => void>;
   onAndroidNotificationStatus?(cb: (status: AndroidNotificationStatusEvent) => void): Promise<() => void>;
+
+  exportConfigBackup?(options: BackupExportOptions): Promise<BackupExportResult>;
+  previewConfigBackup?(
+    backupContent: string,
+    passphrase?: string | null,
+  ): Promise<BackupPreviewResult>;
+  importConfigBackup?(
+    backupContent: string,
+    passphrase: string | null | undefined,
+    mode: BackupImportMode,
+  ): Promise<BackupImportResult>;
+  exportDiagnosticReport?(): Promise<DiagnosticReport>;
 }

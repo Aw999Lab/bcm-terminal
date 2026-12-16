@@ -154,6 +154,11 @@ where
                     eprintln!(
                         "[bcm-app] supervised worker '{worker_name}' panicked (#{panic_count}): {reason}"
                     );
+                    bcm_storage::log_event(
+                        bcm_storage::LogLevel::Error,
+                        worker_name,
+                        &format!("supervised worker panicked (#{panic_count}): {reason}"),
+                    );
                     state.record_worker_panic(worker_name, panic_count, &reason, app.as_ref());
                     if state.shutdown.is_cancelled() {
                         break;
@@ -907,6 +912,7 @@ where
     let state = match &resolution.base_dir {
         Some(base_data_dir) => {
             let data_dir = profile_data_dir(base_data_dir, profile.as_deref());
+            let _ = bcm_storage::init_rolling_logger(&data_dir.join("logs"));
             let (lock_path, profile_lock) = if profile.is_some() {
                 let path = data_dir.join("bcm-profile.lock");
                 let file = match preacquired_profile_lock {
@@ -927,8 +933,17 @@ where
             let db_path = data_dir.join("bcm_v2.sqlite3");
             let state = match AppCoreState::open_at(&db_path) {
                 Ok(s) => {
+                    bcm_storage::log_event(
+                        bcm_storage::LogLevel::Info,
+                        "startup",
+                        &format!(
+                            "initialized AppCoreState (sandbox={})",
+                            profile.is_some()
+                        ),
+                    );
                     if let Some(warn) = &resolution.warning {
                         eprintln!("[bcm-app] {warn}");
+                        bcm_storage::log_event(bcm_storage::LogLevel::Warn, "startup", warn);
                         s.record_startup_warning(warn.clone());
                     }
                     s
@@ -937,6 +952,13 @@ where
                     let safe_err = bcm_core::sanitize_error_for_ui(&err);
                     eprintln!(
                         "[bcm-app] failed to initialize persistent SQLite database ({safe_err}); entering read-only degraded in-memory mode"
+                    );
+                    bcm_storage::log_event(
+                        bcm_storage::LogLevel::Error,
+                        "startup",
+                        &format!(
+                            "failed to initialize persistent SQLite database ({safe_err}); entering read-only degraded in-memory mode"
+                        ),
                     );
                     let fallback = AppCoreState::new_in_memory().map_err(|mem_err| {
                         format!(
@@ -1149,6 +1171,7 @@ fn stop_android_foreground_service_on_exit(app_handle: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    bcm_storage::install_panic_hook();
     #[cfg(desktop)]
     wait_for_relaunch_handoff_if_needed();
 
@@ -1751,6 +1774,10 @@ pub fn run() {
             commands::set_mobile_background_service,
             commands::open_mobile_battery_optimization_settings,
             commands::open_mobile_notification_settings,
+            commands::export_config_backup,
+            commands::preview_config_backup,
+            commands::import_config_backup,
+            commands::export_diagnostic_report,
         ]))
         .build(tauri::generate_context!());
 

@@ -79,6 +79,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(releaseYml).not.toContain('generate_release_notes: true');
     expect(releaseYml).toContain('scripts/generate-release-notes.mjs');
     expect(releaseYml).toMatch(/scripts\/generate-release-notes\.mjs[^\n]*--strict-zh/);
+    expect(releaseYml).toContain('--title-out release-title.txt');
     expect(releaseYml).toContain('scripts/collect-release-issues.mjs');
     expect(releaseYml).toContain('--summary-out');
     expect(releaseYml).toContain('--notes-file');
@@ -86,6 +87,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     const genManifestIdx = releaseYml.indexOf('scripts/generate-updater-manifest.mjs');
     expect(genNotesIdx).toBeGreaterThan(-1);
     expect(genManifestIdx).toBeGreaterThan(genNotesIdx);
+    expect(releaseYml).toContain('--title-file release-title.txt');
     expect(releaseYml).toContain('--notes-file release-notes.md');
     expect(releaseYml).toContain('fetch-depth: 0');
     expect(releaseYml).toContain('node scripts/publish-release.mjs');
@@ -125,12 +127,13 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(ciYml).toContain("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}");
     expect(ciYml).toContain('scripts/ci-path-filter.mjs');
     const verifyPrivacyBlock = ciYml.match(/verify-privacy:[\s\S]*?(?=\n\s{2}verify-frontend:)/)?.[0] || '';
+    expect(verifyPrivacyBlock).toContain('fetch-depth: 0');
+    expect(verifyPrivacyBlock).toContain('scripts/generate-release-notes.mjs --check-zh');
     expect(verifyPrivacyBlock).toContain('node scripts/check-invariants.mjs');
     expect(verifyPrivacyBlock).toContain('node scripts/dogfood/lib/redact.test.mjs');
     const verifyFeBlock = ciYml.match(/verify-frontend:[\s\S]*?(?=\n\s{2}verify-windows)/)?.[0] || '';
     expect(verifyFeBlock).not.toContain('node scripts/check-invariants.mjs');
     expect(verifyFeBlock).not.toContain('node scripts/dogfood/lib/redact.test.mjs');
-    expect(verifyFeBlock).toContain('scripts/generate-release-notes.mjs --check-zh');
     expect(ciYml).toContain('verify-windows-scripts:');
     expect(ciYml).toContain("needs.detect-changes.outputs.run_windows_scripts == 'true'");
     expect(ciYml).toContain("needs.detect-changes.outputs.run_rust == 'true'");
@@ -308,6 +311,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     }
 
     expect(tauriConf.productName).toBe('BCM Terminal');
+    expect(tauriConf.bundle?.copyright).toBe('Copyright (c) 2026 BCM Terminal Contributors');
     expect(tauriConf.app?.windows?.[0]?.title).toBe('BCM Terminal');
     expect(tauriConf.identifier).toBe('com.bcm.terminal');
     expect(indexHtml).toContain('<title>BCM Terminal</title>');

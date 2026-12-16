@@ -9,11 +9,12 @@ import { classifyChangedFiles } from './ci-path-filter.mjs';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('ci-path-filter', () => {
-  it('marks pure non-screenshot docs and markdown changes as docsOnly without triggering Rust or frontend builds', () => {
+  it('marks pure non-tested docs and meta changes as docsOnly without triggering Rust or frontend builds', () => {
     const res = classifyChangedFiles([
-      'docs/code-standards.md',
-      '.github/ISSUE_TEMPLATE/bug_report.yml',
-      '.github/pull_request_template.md',
+      'AGENTS.md',
+      'docs/ai-user-journeys.md',
+      'LICENSE',
+      '.gitignore',
     ]);
 
     expect(res).toEqual({
@@ -24,6 +25,32 @@ describe('ci-path-filter', () => {
       runWindowsScripts: false,
       reason: 'docs-only',
     });
+  });
+
+  it('triggers frontend checks when any readmeSync.test.ts doc, spec, prototype, or template dependency changes (#624)', () => {
+    for (const file of [
+      'CHANGELOG.md',
+      'LESSONS.md',
+      'docs/code-standards.md',
+      'docs/contributors.md',
+      'docs/dogfood.md',
+      'docs/ui-spec/binance-extracted-tokens.md',
+      'docs/superpowers/specs/2026-12-03-binance-fusion-terminal-design.md',
+      'docs/superpowers/plans/2026-12-04-m1-foundation-network-notify.md',
+      'docs/prototypes/visual-terminal-prototype.html',
+      '.github/ISSUE_TEMPLATE/bug_report.yml',
+      '.github/pull_request_template.md',
+    ]) {
+      const res = classifyChangedFiles([file]);
+      expect(res, file).toEqual({
+        docsOnly: false,
+        runFrontend: true,
+        runRust: false,
+        runAndroid: false,
+        runWindowsScripts: false,
+        reason: 'frontend-only',
+      });
+    }
   });
 
   it('triggers frontend checks (for check-invariants.mjs) when docs/subsystems/README.md changes (#373)', () => {

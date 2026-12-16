@@ -499,6 +499,11 @@ pub(crate) fn persist_square_seen_updates_with_fallback(
                 "[bcm-app] square_poller failed to batch-persist {} seen state(s): {err}",
                 updates.len()
             );
+            bcm_storage::log_event(
+                bcm_storage::LogLevel::Error,
+                "square_poller",
+                &format!("failed to batch-persist {} seen state(s): {err}", updates.len()),
+            );
             for (author_id, post_id, post_ts) in updates {
                 seen_fallback.insert(author_id.clone(), (post_id.clone(), *post_ts));
             }
@@ -794,6 +799,11 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     let safe_err_msg = status_payload.error.as_deref().unwrap_or("");
                     if !last_poll_failed {
                         eprintln!("[bcm-app] square_poller feed fetch failed: {safe_err_msg}");
+                        bcm_storage::log_event(
+                            bcm_storage::LogLevel::Warn,
+                            "square_poller",
+                            &format!("feed fetch failed: {safe_err_msg}"),
+                        );
                     }
                     last_poll_failed = true;
                     let _ = app.emit("poller-sync-status", status_payload);

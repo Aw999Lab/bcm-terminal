@@ -1,57 +1,57 @@
-# Community PRs & Safety Gates
+# 社区 PR 协作与安全门禁规范
 
-`BinanceCopyMonitor-v2` reviews and merges changes through agents. Two rules protect users: any change that could harm a user or leak credentials stops immediately for maintainer review, and accounts repeatedly submitting low-quality or deceptive PRs are blocked.
+`BinanceCopyMonitor-v2`（BCM Terminal）采用 Agent 辅助审查与合入机制。两条核心红线保护所有用户：任何可能伤害用户或泄露凭据的改动会立即中止并等待维护者人工确认；反复提交低质量或欺骗性 PR 的账号将被拉黑屏蔽。
 
 ---
 
-## 0. 语言与提交流程规范 / Language & Submission Rules (Mandatory)
+## 0. 语言与提交流程规范（强制）
 
-- **全中文 GitHub 交互红线（Simplified Chinese Only）**：为保持社区协作一致，**所有提交至 GitHub 的 Issue 标题与正文、PR 标题与正文、评论均须使用简洁自然的简体中文**（`AGENTS.md §5.5` 与 `README.md`；专有技术名词如 `WebView2`、`SQLite`、`BTCUSDT` 除外）。使用英文提交的 Issue/PR 或评论将被要求改写或关闭。
+- **全中文 GitHub 交互红线（简体中文）**：为保持社区协作一致，**所有提交至 GitHub 的 Issue 标题与正文、PR 标题与正文、评论均须使用简洁自然的简体中文**（`AGENTS.md §5.5` 与 `README.md`；专有技术名词如 `WebView2`、`SQLite`、`BTCUSDT` 除外）。使用英文提交的 Issue/PR 或评论将被要求改写或关闭。
 - **质量门禁与双轨合入**：提交前请先阅读 [AGENTS.md](../AGENTS.md) 与 [docs/code-standards.md](code-standards.md)，并确认本地通过 `./scripts/check.ps1`（涉及 `src/**` 界面改动需运行 `node scripts/ui-parity/run.mjs --pages <affected>`）；纯前端/文档/样式改动在维护者闭环下支持走主干快车道，涉及 `src-tauri/**`、`.github/**` 或发版/安全脚本的改动一律走 PR + 三端云端 CI。
 - **隐私红线**：严禁在 Issue、PR、评论或截图中包含本机绝对路径、系统用户名、主机名、PID、IP 或密钥令牌。
 
 ---
 
-## 1. Look for Harm First (Mandatory Maintainer Gate)
+## 1. 优先排查潜在危害（强制维护者人工审批）
 
-Before running or merging any external PR, inspect the full diff. **Stop immediately and wait for maintainer (`@Aw999Lab`) approval** if the diff touches any of the following:
+在运行或合并任何外部 PR 前，必须先审阅完整 diff。若改动触及以下任一范围，**立即停止执行并等待维护者（`@Aw999Lab`）审批**：
 
-- `.github/` workflows, release/signing scripts, `scripts/release.ps1`, or `tauri.conf.json` CSP/capabilities.
-- New outbound network domains, telemetry, analytics, or sending any local state/secret/token to an address not already approved.
-- Credential encryption or SQLite secret storage (`bcm-storage/src/dpapi.rs`, `secrets` table).
-- Adding new Cargo or npm dependencies, `build.rs` scripts, npm `install`/`postinstall` scripts, precompiled binaries, or obfuscated/encoded blobs.
-- Adding third-party referral codes, exchange rebate links, relay advertisements, or paid promotion entries.
+- `.github/` 工作流、签名/发版脚本、`scripts/release.ps1` 或 `tauri.conf.json` 的 CSP/权限配置；
+- 新增外发网络域名、遥测埋点、统计上报，或向未经批准的地址发送任何本地状态/密钥/令牌；
+- 凭据加密或 SQLite 密钥存储逻辑（`bcm-storage/src/dpapi.rs`、`secrets` 表或备份加密逻辑）；
+- 新增 Cargo 或 npm 依赖、`build.rs` 构建脚本、npm `install`/`postinstall` 钩子、预编译二进制或混淆/编码载荷；
+- 植入第三方邀请码、交易所返佣链接、中继广告或付费推广入口。
 
-Never execute untrusted PR code on a machine holding live credentials until cleared.
-
----
-
-## 2. Close Without Full Review
-
-Close immediately with a brief polite explanation when a PR:
-
-- Reverses a deliberate product decision documented in [AGENTS.md](../AGENTS.md) (e.g., adding rough emojis, re-introducing Spot/Earn/C2C/NFT tabs, or adding Square post/comment inputs).
-- Resubmits an already-rejected idea with no new technical evidence.
-- Arrives as part of an automated burst of untested AI-generated filler PRs.
+在完成人工安全确认前，严禁在持有真实凭据的机器上执行不受信任的外部 PR 代码。
 
 ---
 
-## 3. Credit Reporters & Preserve User Wording
+## 2. 直接礼貌关闭不予完整审查的情形
 
-- When fixing an issue reported by a user, preserve the reporter's concise original wording in parentheses in the commit subject when applicable, e.g. `fix(pack): bundle custom-protocol frontend assets (用不了呀)`, and reference `#<issue>` in the commit body.
-- When incorporating a contributor's reproduction fixture, root-cause trace, or patch, include `Co-authored-by: <login> <<id>+<login>@users.noreply.github.com>`.
+遇到以下情况时，附简短中文说明后直接关闭 PR：
+
+- 推翻 [AGENTS.md](../AGENTS.md) 已明确固化的产品决策（例如重新引入粗糙 Emoji、Spot/Earn/C2C/NFT 标签页，或添加广场发帖/评论输入框）；
+- 在无新证据的情况下重复提交已被拒绝的设计方案；
+- 属于批量生成的未经测试的 AI 灌水 PR。
 
 ---
 
-## 4. Author Blocklist Policy
+## 3. 致谢贡献者与保留用户原话
 
-Propose an account for the blocklist (with PR/Issue numbers and dates as evidence for maintainer confirmation) if they:
+- 修复用户反馈的问题时，若适用可在提交标题括号内保留用户简洁原话，例如 `fix(pack): 打包 custom-protocol 前端资源（用不了呀）`，并在提交正文关联 `#<issue>`；
+- 采纳贡献者的复现用例、根因定位或补丁时，必须附上 `Co-authored-by: <login> <<id>+<login>@users.noreply.github.com>`。
 
-1. Have 3 or more PRs closed as untested/broken filler with `< 30%` merge rate;
-2. Resubmit a rejected change twice;
-3. Hide unrelated or harmful changes inside a benign-sounding PR; or
-4. Repeatedly submit promotional/referral spam.
+---
 
-### Blocked Accounts
+## 4. 恶意/低质贡献者拉黑策略
 
-- *(None yet)*
+若某账号满足以下任一条件，提交关联 PR/Issue 编号与日期作为证据，提请维护者确认后加入黑名单：
+
+1. 累计 3 次及以上提交未测/失效的灌水 PR 且合并率低于 `30%`；
+2. 连续两次重复提交已被拒绝的改动；
+3. 在看似正常的 PR 中夹带无关或有害改动；
+4. 反复提交推广/返佣垃圾内容。
+
+### 已屏蔽账号列表
+
+- *（暂无）*

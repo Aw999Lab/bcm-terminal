@@ -419,6 +419,11 @@ fn persist_anomaly_outcomes(storage: &Storage, emissions: &[AnomalyEmission]) {
     let items: Vec<ElfAnomalyItem> = emissions.iter().map(|em| em.item.clone()).collect();
     if let Err(err) = storage.append_elf_anomalies_batch(&items) {
         eprintln!("[bcm-app] failed to append elf_anomalies batch: {err}");
+        bcm_storage::log_event(
+            bcm_storage::LogLevel::Error,
+            "anomaly_worker",
+            &format!("failed to append elf_anomalies batch: {err}"),
+        );
     }
 }
 
@@ -464,6 +469,11 @@ pub(crate) async fn run_anomaly_persist_writer_mut(
             if !items.is_empty() {
                 if let Err(err) = st.active_storage().append_elf_anomalies_batch(&items) {
                     eprintln!("[bcm-app] failed to persist elf_anomalies batch: {err}");
+                    bcm_storage::log_event(
+                        bcm_storage::LogLevel::Error,
+                        "anomaly_worker",
+                        &format!("failed to persist elf_anomalies batch: {err}"),
+                    );
                 }
             }
             if !triggered_updates.is_empty() {
@@ -471,6 +481,11 @@ pub(crate) async fn run_anomaly_persist_writer_mut(
                 {
                     eprintln!(
                         "[bcm-app] anomaly_worker failed to persist triggered price alert rules: {err}"
+                    );
+                    bcm_storage::log_event(
+                        bcm_storage::LogLevel::Error,
+                        "anomaly_worker",
+                        &format!("failed to persist triggered price alert rules: {err}"),
                     );
                 }
             }

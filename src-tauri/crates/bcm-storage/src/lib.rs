@@ -1,10 +1,20 @@
+pub mod backup;
 pub mod dpapi;
+pub mod logger;
 
+pub use backup::{
+    BackupExportOptions, BackupExportResult, BackupImportMode, BackupImportResult,
+    BackupLocalPrefs, BackupPreviewResult, BackupSummary,
+};
 pub use dpapi::{
     platform_cipher_for_db, platform_cipher_for_db_with_status, platform_cipher_in_memory,
     register_android_keystore_bridge, secret_storage_backend_name, AndroidKeystoreBridge,
     DpapiCipher, LocalKeyAeadCipher, LocalKeyAeadInit, MasterKeyStatus,
     DEGRADED_KEYFILE_BACKEND_NAME,
+};
+pub use logger::{
+    global_logger, init_rolling_logger, install_panic_hook, log_event, read_recent_app_logs,
+    redact_log_message, LogLevel, RollingFileLogger, MAX_LOG_FILES, MAX_LOG_FILE_BYTES,
 };
 
 use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
@@ -345,6 +355,19 @@ fn quarantine_corrupt_db_files_at(db_path: &Path, ts_ms: u128) -> Result<(), Sto
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DbDiagnosticSummary {
+    pub read_ops: u64,
+    pub write_ops: u64,
+    pub newer_schema_version: Option<i64>,
+    pub recovered_from_corrupt_db: bool,
+    pub watched_traders_count: u32,
+    pub price_alert_rules_count: u32,
+    pub watched_square_creators_count: u32,
+    pub square_bookmarks_count: u32,
+    pub secrets_count: u32,
 }
 
 impl Storage {
@@ -804,6 +827,27 @@ impl Storage {
 
     pub fn write_ops_count(&self) -> u64 {
         self.db_write_ops.load(Ordering::Relaxed)
+    }
+
+    pub fn diagnostic_db_summary(&self) -> Result<DbDiagnosticSummary, StorageError> {
+        let conn = self.lock_conn()?;
+        let count = |sql: &str| -> Result<u32, StorageError> {
+            let n: i64 = conn
+                .query_row(sql, [], |r| r.get(0))
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            Ok(u32::try_from(n.max(0)).unwrap_or(u32::MAX))
+        };
+        Ok(DbDiagnosticSummary {
+            read_ops: self.db_read_ops.load(Ordering::Relaxed),
+            write_ops: self.db_write_ops.load(Ordering::Relaxed),
+            newer_schema_version: self.newer_schema_version,
+            recovered_from_corrupt_db: self.recovered_from_corrupt_db,
+            watched_traders_count: count("SELECT COUNT(*) FROM watched_traders")?,
+            price_alert_rules_count: count("SELECT COUNT(*) FROM price_alert_rules")?,
+            watched_square_creators_count: count("SELECT COUNT(*) FROM watched_square_creators")?,
+            square_bookmarks_count: count("SELECT COUNT(*) FROM square_bookmarks")?,
+            secrets_count: count("SELECT COUNT(*) FROM secrets")?,
+        })
     }
 
     fn lock_conn_mutex(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
