@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { defaultBridge } from '../../bridge/client';
-import type { AlertEvent, BcmBridge } from '../../bridge/types';
+import type { AlertEvent, BcmBridge, FeishuAlarmStatus } from '../../bridge/types';
 import '../../design-system/base-tokens.css';
 import { SignalToast } from './SignalToast';
 
@@ -39,6 +39,7 @@ function normalizeOverlayQueue(alerts: AlertEvent[]): AlertEvent[] {
 export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [queue, setQueue] = useState<AlertEvent[]>([]);
   const [hydrated, setHydrated] = useState(() => typeof bridge.getOverlayPendingAlerts !== 'function');
+  const [alarmStatus, setAlarmStatus] = useState<FeishuAlarmStatus | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -48,6 +49,7 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
     let unlistenAlerts: (() => void) | undefined;
     let unlistenSilentAlerts: (() => void) | undefined;
     let unlistenSettingsUpdated: (() => void) | undefined;
+    let unlistenAlarmState: (() => void) | undefined;
 
     const loadTheme = bridge.getOverlayTheme
       ? bridge.getOverlayTheme()
@@ -174,16 +176,60 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
         });
     }
 
+    if (typeof bridge.getFeishuAlarmStatus === 'function') {
+      void bridge
+        .getFeishuAlarmStatus()
+        .then((status) => {
+          if (mounted) setAlarmStatus(status);
+        })
+        .catch((err) => {
+          console.warn('[bcm] alert-overlay getFeishuAlarmStatus failed:', err);
+        });
+    }
+
+    if (typeof bridge.onFeishuAlarmState === 'function') {
+      void bridge
+        .onFeishuAlarmState((status) => {
+          if (mounted) setAlarmStatus(status);
+        })
+        .then(
+          (fn) => {
+            if (!mounted) {
+              fn();
+            } else {
+              unlistenAlarmState = fn;
+            }
+          },
+          (err) => {
+            console.warn('[bcm] alert-overlay onFeishuAlarmState subscribe failed:', err);
+          },
+        );
+    }
+
     return () => {
       mounted = false;
       unlistenSettingsUpdated?.();
       unlistenOverlaySync?.();
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
+      unlistenAlarmState?.();
     };
   }, [bridge]);
 
-  const activeToast = queue[0] ?? null;
+  const activeToast =
+    queue[0] ??
+    (alarmStatus?.active
+      ? {
+          id: alarmStatus.alarm_id || 'feishu-alarm-active',
+          category: 'TraderAction' as const,
+          severity: 'CriticalPhone' as const,
+          cooldown_key: 'feishu-alarm',
+          title: alarmStatus.title || '飞书强提醒闹钟连响中',
+          summary: alarmStatus.summary || '请点击停止闹钟结束循环强提醒。',
+          symbol: alarmStatus.symbol,
+          timestamp_ms: alarmStatus.started_at_ms || Date.now(),
+        }
+      : null);
 
   if (!activeToast && !hydrated) {
     return (
@@ -214,6 +260,20 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
       event={fallbackAlert}
       standalone
       pendingQueueCount={queue.length > 1 ? queue.length - 1 : 0}
+      alarmStatus={alarmStatus}
+      onStopAlarm={() => {
+        setQueue([]);
+        setAlarmStatus((prev) => (prev ? { ...prev, active: false } : prev));
+        if (bridge.stopFeishuAlarm) {
+          void bridge.stopFeishuAlarm().catch((err) => {
+            console.warn('[bcm] alert-overlay stopFeishuAlarm failed:', err);
+          });
+        } else {
+          void bridge.dismissOverlay().catch((err) => {
+            console.warn('[bcm] alert-overlay stop fallback dismissOverlay failed:', err);
+          });
+        }
+      }}
       onJumpToSymbol={
         fallbackAlert.symbol
           ? (sym) => {
@@ -230,6 +290,14 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
           : undefined
       }
       onDismiss={() => {
+        if (alarmStatus?.active && bridge.stopFeishuAlarm) {
+          setQueue([]);
+          setAlarmStatus((prev) => (prev ? { ...prev, active: false } : prev));
+          void bridge.stopFeishuAlarm().catch((err) => {
+            console.warn('[bcm] alert-overlay onDismiss stopFeishuAlarm failed:', err);
+          });
+          return;
+        }
         if (queue.length > 1 && activeToast) {
           const dismissedId = activeToast.id;
           setQueue((prev) => prev.filter((item) => item.id !== dismissedId));

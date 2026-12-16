@@ -14,6 +14,7 @@ import type { AndroidNotificationStatusEvent } from '../../src-tauri/crates/bcm-
 import type { AppUpdateInfo } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateInfo';
 import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateProgress';
 import type { DiagnosticReport } from '../../src-tauri/crates/bcm-app/bindings/DiagnosticReport';
+import type { FeishuAlarmStatus } from '../../src-tauri/crates/bcm-app/bindings/FeishuAlarmStatus';
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
 import type { FuturesMarkPriceUpdate } from '../../src-tauri/crates/bcm-core/bindings/FuturesMarkPriceUpdate';
 import type { MemeRadarDashboardState } from '../../src-tauri/crates/bcm-app/bindings/MemeRadarDashboardState';
@@ -151,6 +152,7 @@ export type {
   EventCatalystBias,
   EventCatalystConfig,
   ExecutionMode,
+  FeishuAlarmStatus,
   FundingRateRankItem,
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
@@ -276,6 +278,10 @@ export interface BcmBridge {
   triggerDemoAlert(): Promise<DispatchOutcome>;
   dismissOverlay(alertId?: string, jumpSymbol?: string): Promise<void>;
   onOverlayJumpSymbol?(cb: (symbol: string) => void): Promise<() => void>;
+  getFeishuAlarmStatus?(): Promise<FeishuAlarmStatus>;
+  stopFeishuAlarm?(): Promise<FeishuAlarmStatus>;
+  testFeishuAlarm?(): Promise<FeishuAlarmStatus>;
+  onFeishuAlarmState?(cb: (status: FeishuAlarmStatus) => void): Promise<() => void>;
   getInitialTicks(): Promise<TickerTick[]>;
   onTickerBatch(cb: (ticks: TickerTick[]) => void): Promise<() => void>;
   onAlertEvent(cb: (ev: AlertEvent) => void): Promise<() => void>;

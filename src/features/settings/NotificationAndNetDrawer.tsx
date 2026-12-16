@@ -46,6 +46,7 @@ import type {
   ChannelKind,
   DiagnosticReport,
   EndpointHealth,
+  FeishuAlarmStatus,
   MobileMonitoringStatus,
   ProxyMode,
   SecretKey,
@@ -265,6 +266,8 @@ interface DrawerProps {
   onPersonalReadonlySecretsMutated?: () => void;
   onTriggerDemo?: () => Promise<void> | void;
   onBackupRestored?: () => void;
+  feishuAlarmStatus?: FeishuAlarmStatus | null;
+  onStopFeishuAlarm?: () => Promise<void> | void;
 }
 
 function formatBytesMb(bytes: number): string {
@@ -311,9 +314,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   onPersonalReadonlySecretsMutated,
   onTriggerDemo,
   onBackupRestored,
+  feishuAlarmStatus = null,
+  onStopFeishuAlarm,
 }: DrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTabKind>(initialTab);
   const feishuToggleId = useId();
+  const feishuAlarmToggleId = useId();
   const wxpusherToggleId = useId();
   const ntfyToggleId = useId();
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(() => initialSecretStatus);
@@ -341,6 +347,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   );
   const [textCooldownText, setTextCooldownText] = useState(
     String(settings.text_cooldown_secs ?? 30),
+  );
+  const [feishuAlarmIntervalText, setFeishuAlarmIntervalText] = useState(
+    String(settings.feishu_alarm_interval_secs ?? 15),
   );
   const [confirmingInstall, setConfirmingInstall] = useState(false);
   type ClearSecretTarget =
@@ -649,6 +658,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   }, [settings.text_cooldown_secs]);
 
   useEffect(() => {
+    setFeishuAlarmIntervalText(String(settings.feishu_alarm_interval_secs ?? 15));
+  }, [settings.feishu_alarm_interval_secs]);
+
+  useEffect(() => {
     if (!open) return;
     setActiveTab(initialTab);
   }, [open, initialTab]);
@@ -696,6 +709,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     setCooldownText(String(latestSettingsRef.current.phone_cooldown_secs));
     setGlobalPhoneCooldownText(String(latestSettingsRef.current.global_phone_cooldown_secs ?? 60));
     setTextCooldownText(String(latestSettingsRef.current.text_cooldown_secs ?? 30));
+    setFeishuAlarmIntervalText(String(latestSettingsRef.current.feishu_alarm_interval_secs ?? 15));
   }, [open]);
 
   useEffect(() => {
@@ -2557,7 +2571,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     ariaLabel: '清除飞书 Webhook',
                     onConfirm: () => {
                       void clearSecrets(['feishu_webhook'], '已清除飞书 Webhook', () =>
-                        latestSettingsRef.current.feishu_enabled ? { feishu_enabled: false } : null,
+                        latestSettingsRef.current.feishu_enabled ||
+                        latestSettingsRef.current.feishu_continuous_alarm_enabled
+                          ? {
+                              feishu_enabled: false,
+                              feishu_continuous_alarm_enabled: false,
+                            }
+                          : null,
                       );
                     },
                   })}
@@ -2570,6 +2590,152 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 >
                   发送飞书测试
                 </button>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={!feishuConfigured || !bridge.testFeishuAlarm}
+                  title={!feishuConfigured ? '请先保存飞书 Webhook 地址' : undefined}
+                  onClick={() => {
+                    if (!bridge.testFeishuAlarm) return;
+                    setFeedbackMsg('正在触发飞书持续连响闹钟演示...');
+                    void bridge
+                      .testFeishuAlarm()
+                      .then((st) => {
+                        setFeedbackMsg(
+                          `已启动飞书持续闹钟演示（每 ${st.interval_secs} 秒发送一次红色 @所有人 卡片，请点击卡片按钮、悬浮窗或顶部横幅手动停止）`,
+                        );
+                      })
+                      .catch((err) => {
+                        setFeedbackMsg(
+                          `触发飞书闹钟演示失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode, source: 'notify' })}`,
+                        );
+                      });
+                  }}
+                >
+                  测试飞书连响闹钟
+                </button>
+                {feishuAlarmStatus?.active && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    style={{
+                      background: 'var(--color-Sell)',
+                      borderColor: 'var(--color-Sell)',
+                      color: '#FFFFFF',
+                      fontWeight: 700,
+                    }}
+                    onClick={() => {
+                      void (async () => {
+                        try {
+                          if (onStopFeishuAlarm) {
+                            await onStopFeishuAlarm();
+                          } else if (bridge.stopFeishuAlarm) {
+                            await bridge.stopFeishuAlarm();
+                          }
+                          setFeedbackMsg('已手动停止飞书持续闹钟');
+                        } catch (err) {
+                          setFeedbackMsg(
+                            `停止飞书闹钟失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode, source: 'notify' })}`,
+                          );
+                        }
+                      })();
+                    }}
+                  >
+                    停止当前闹钟
+                  </button>
+                )}
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--color-SecondaryBg)',
+                  border: '1px solid var(--color-LineSubtle)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <label htmlFor={feishuAlarmToggleId} style={{ fontWeight: 600 }}>
+                      飞书持续连响闹钟（带单操作 / 持仓异动 @所有人 循环强提醒）
+                    </label>
+                    <HelpTip
+                      label="飞书持续连响闹钟"
+                      text="开启后，监控带单员发生任意操作（开仓/加仓/减仓/平仓/反手/调杠杆/充提保证金）或当前持仓任意币种触发短线精灵异动时，将按设定间隔持续发送红色 @所有人 闹钟卡片，直到您从飞书卡片按钮、桌面悬浮窗或主界面顶部横幅手动停止。"
+                    />
+                  </span>
+                  <input
+                    id={feishuAlarmToggleId}
+                    type="checkbox"
+                    disabled={!settingsReady}
+                    checked={Boolean(settings.feishu_continuous_alarm_enabled)}
+                    onChange={(e) => {
+                      const nextEnabled = e.target.checked;
+                      void applySettingsSafely({
+                        feishu_continuous_alarm_enabled: nextEnabled,
+                      });
+                    }}
+                    style={{ accentColor: '#FCD535', flexShrink: 0 }}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                    飞书连响间隔秒数（手动停止前循环发送）
+                  </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={3}
+                      aria-label="飞书连响间隔秒数"
+                      disabled={!settingsReady}
+                      value={feishuAlarmIntervalText}
+                      onChange={(e) => setFeishuAlarmIntervalText(e.target.value)}
+                      onBlur={() => {
+                        const trimmed = feishuAlarmIntervalText.trim();
+                        const parsed = parseDecimalOrScientificInput(feishuAlarmIntervalText);
+                        const nextSecs =
+                          Number.isFinite(parsed) && trimmed !== ''
+                            ? Math.min(300, Math.max(5, Math.round(parsed)))
+                            : 15;
+                        if (trimmed !== '' && (!Number.isFinite(parsed) || parsed < 5 || parsed > 300)) {
+                          setFeedbackMsg('飞书连响间隔已调整至安全区间 5–300 秒');
+                        }
+                        setFeishuAlarmIntervalText(String(nextSecs));
+                        if (nextSecs !== (settings.feishu_alarm_interval_secs ?? 15)) {
+                          void applySettingsSafely({ feishu_alarm_interval_secs: nextSecs });
+                        }
+                      }}
+                      className="num"
+                      style={{
+                        width: 68,
+                        height: 28,
+                        background: 'var(--color-Input)',
+                        border: '1px solid var(--color-InputLine)',
+                        borderRadius: 4,
+                        color: 'var(--color-PrimaryText)',
+                        padding: '0 8px',
+                        textAlign: 'right',
+                      }}
+                    />
+                    <span style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>秒</span>
+                  </div>
+                </div>
+                {Boolean(settings.feishu_continuous_alarm_enabled) && !settings.feishu_enabled && (
+                  <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <span>持续连响已勾选，但上方「飞书机器人富文本卡片」主开关尚未开启。</span>
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      disabled={!settingsReady}
+                      onClick={() => void applySettingsSafely({ feishu_enabled: true }, '已开启飞书推送')}
+                    >
+                      同时开启飞书
+                    </button>
+                  </div>
+                )}
               </div>
               {!feishuConfigured && (
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
@@ -2775,6 +2941,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       setCooldownText('300');
                       setGlobalPhoneCooldownText('60');
                       setTextCooldownText('30');
+                      setFeishuAlarmIntervalText('15');
                       void applySettingsSafely(
                         {
                           phone_cooldown_secs: 300,
@@ -2784,6 +2951,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                           dnd_start_minute: 23 * 60,
                           dnd_end_minute: 7 * 60,
                           dnd_allow_priority: false,
+                          feishu_continuous_alarm_enabled: false,
+                          feishu_alarm_interval_secs: 15,
                         },
                         '已恢复默认防骚扰与勿扰参数',
                       );

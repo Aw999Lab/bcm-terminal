@@ -196,6 +196,7 @@ impl AlertEvent {
             self.category,
             AlertCategory::TraderAction | AlertCategory::SystemTest
         ) || self.cooldown_key.starts_with("prule:")
+            || self.cooldown_key.starts_with("trader-pos:")
     }
 }
 
@@ -317,6 +318,12 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub dnd_allow_priority: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub feishu_continuous_alarm_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub feishu_alarm_interval_secs: Option<u64>,
 }
 
 impl Default for AppSettings {
@@ -342,6 +349,8 @@ impl Default for AppSettings {
             dnd_start_minute: Some(23 * 60),
             dnd_end_minute: Some(7 * 60),
             dnd_allow_priority: Some(false),
+            feishu_continuous_alarm_enabled: Some(false),
+            feishu_alarm_interval_secs: Some(15),
         }
     }
 }
@@ -369,6 +378,14 @@ impl AppSettings {
 
     pub fn is_dnd_allow_priority(&self) -> bool {
         self.dnd_allow_priority.unwrap_or(false)
+    }
+
+    pub fn is_feishu_continuous_alarm_enabled(&self) -> bool {
+        self.feishu_continuous_alarm_enabled.unwrap_or(false)
+    }
+
+    pub fn effective_feishu_alarm_interval_secs(&self) -> u64 {
+        self.feishu_alarm_interval_secs.unwrap_or(15).clamp(5, 300)
     }
 
     pub fn is_in_dnd_at(&self, minute_of_day: u16) -> bool {
@@ -897,6 +914,18 @@ mod tests {
         assert!(!s.is_dnd_enabled());
         assert!(!s.is_in_dnd_at(2 * 60));
         assert!(!s.popup_enabled);
+        assert!(!s.is_feishu_continuous_alarm_enabled());
+        assert_eq!(s.effective_feishu_alarm_interval_secs(), 15);
+        let clamped_low = AppSettings {
+            feishu_alarm_interval_secs: Some(1),
+            ..AppSettings::default()
+        };
+        assert_eq!(clamped_low.effective_feishu_alarm_interval_secs(), 5);
+        let clamped_high = AppSettings {
+            feishu_alarm_interval_secs: Some(999),
+            ..AppSettings::default()
+        };
+        assert_eq!(clamped_high.effective_feishu_alarm_interval_secs(), 300);
 
         let dnd_overnight = AppSettings {
             dnd_enabled: Some(true),

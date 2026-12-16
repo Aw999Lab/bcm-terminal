@@ -19,9 +19,9 @@ use bcm_core::{
     compare_personal_vs_trader, redact_secret, sanitize_error_for_ui,
     validate_optional_square_web_link, validate_optional_trusted_https_url, AlertCategory,
     AlertEvent, AlertSeverity, AppSettings, EndpointHealth, KlineBar, OrderBookSnapshot,
-    PersonalAccountSnapshot, PositionComparisonReport, ProxyMode, PublicTradeTick,
-    SymbolTradeSpec, ThemeMode, TickerTick, TraderComparisonInput,
-    TRUSTED_BINANCE_MEDIA_DOMAINS, TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+    PersonalAccountSnapshot, PortfolioStatus, PositionComparisonReport, PositionSideLabel,
+    ProxyMode, PublicTradeTick, SymbolTradeSpec, ThemeMode, TickerTick, TraderComparisonInput,
+    TraderPosition, TRUSTED_BINANCE_MEDIA_DOMAINS, TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
@@ -985,6 +985,11 @@ fn validate_settings_bounds(settings: &AppSettings) -> Result<(), String> {
             return Err("文本通道高频聚合冷却秒数须在 0 至 3600 秒之间".into());
         }
     }
+    if let Some(secs) = settings.feishu_alarm_interval_secs {
+        if !(5..=300).contains(&secs) {
+            return Err("飞书持续闹钟连响间隔须在 5 至 300 秒之间".into());
+        }
+    }
     if let Some(min) = settings.dnd_start_minute {
         if min >= 1_440 {
             return Err("勿扰开始时间须在 00:00 至 23:59 之间".into());
@@ -1063,6 +1068,20 @@ pub(crate) enum CachedCoinglassSecret {
     Unset,
     Present(zeroize::Zeroizing<String>),
     DecryptError(String),
+}
+
+type WatchedTraderPositionsCache = HashMap<String, (String, PortfolioStatus, Vec<TraderPosition>)>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraderPositionContext {
+    pub portfolio_id: String,
+    pub nickname: String,
+    pub side: PositionSideLabel,
+    pub qty: f64,
+    pub entry_price: f64,
+    pub unrealized_pnl: f64,
+    pub roe_pct: f64,
+    pub leverage: Option<u32>,
 }
 
 pub struct AppCoreState {
@@ -1171,6 +1190,8 @@ pub struct AppCoreState {
     pub watched_traders_op_lock: Mutex<()>,
     pub watched_traders_notify: Arc<Notify>,
     pub watched_traders_epoch: AtomicU64,
+    pub watched_trader_positions_cache: StdRwLock<WatchedTraderPositionsCache>,
+    pub watched_trader_symbol_contexts: StdRwLock<Arc<HashMap<String, Vec<TraderPositionContext>>>>,
     pub watched_square_creators_lock: Mutex<()>,
     pub latest_trader_snapshots: RwLock<HashMap<String, Option<TraderFullSnapshot>>>,
     pub latest_trader_snapshot_epochs: RwLock<HashMap<String, u64>>,
@@ -1196,6 +1217,9 @@ pub struct AppCoreState {
     pub(crate) last_ws_restart_ms: AtomicI64,
     pub worker_panic_count: AtomicU64,
     pub sandbox_bridge: Arc<crate::sandbox_bridge::SandboxBridgeState>,
+    pub feishu_alarm: Arc<crate::feishu_alarm::FeishuAlarmController>,
+    pub feishu_webhook_configured_cache: AtomicBool,
+    pub main_app_handle: Mutex<Option<AppHandle>>,
 }
 
 pub(crate) fn sanitize_db_error_summary(raw_err: &str) -> String {
@@ -1235,7 +1259,7 @@ fn read_secret_checked_from_storage(
     }
 }
 
-fn load_channel_secrets_with_errors_from_storage(
+pub(crate) fn load_channel_secrets_with_errors_from_storage(
     storage: &Storage,
 ) -> Result<(ChannelSecrets, Vec<(String, String)>), String> {
     let mut errors = Vec::new();
@@ -2115,6 +2139,7 @@ impl AppCoreState {
         }
         let meme_persistence_locked = meme_locked || newer_schema_locked;
 
+        let feishu_configured = crate::feishu_alarm::feishu_webhook_configured(&storage);
         let backend_name = key_status.backend_name;
         let (alert_persist_tx, alert_persist_rx) = tokio::sync::mpsc::channel(512);
         Ok(Self {
@@ -2226,6 +2251,8 @@ impl AppCoreState {
             watched_traders_op_lock: Mutex::new(()),
             watched_traders_notify: Arc::new(Notify::new()),
             watched_traders_epoch: AtomicU64::new(0),
+            watched_trader_positions_cache: StdRwLock::new(HashMap::new()),
+            watched_trader_symbol_contexts: StdRwLock::new(Arc::new(HashMap::new())),
             watched_square_creators_lock: Mutex::new(()),
             latest_trader_snapshots: RwLock::new(HashMap::new()),
             latest_trader_snapshot_epochs: RwLock::new(HashMap::new()),
@@ -2251,6 +2278,9 @@ impl AppCoreState {
             last_ws_restart_ms: AtomicI64::new(now_ms),
             worker_panic_count: AtomicU64::new(0),
             sandbox_bridge: Arc::new(crate::sandbox_bridge::SandboxBridgeState::new()),
+            feishu_alarm: Arc::new(crate::feishu_alarm::FeishuAlarmController::new()),
+            feishu_webhook_configured_cache: AtomicBool::new(feishu_configured),
+            main_app_handle: Mutex::new(None),
         })
     }
 
@@ -2439,6 +2469,11 @@ impl AppCoreState {
             let mut wt = self.watched_traders_cache.write().unwrap_or_else(|p| p.into_inner());
             *wt = watched_traders;
         }
+        self.watched_trader_positions_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.refresh_feishu_webhook_configured_cache();
 
         {
             self.bump_strategy_epoch();
@@ -2519,7 +2554,136 @@ impl AppCoreState {
         next
     }
 
+    pub fn set_main_app_handle(&self, handle: AppHandle) {
+        if let Ok(mut guard) = self.main_app_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    pub fn main_app_handle_clone(&self) -> Option<AppHandle> {
+        self.main_app_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn get_watched_trader_symbol_contexts_arc(
+        &self,
+    ) -> Arc<HashMap<String, Vec<TraderPositionContext>>> {
+        self.watched_trader_symbol_contexts
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn rebuild_watched_trader_symbol_contexts(&self) {
+        let watched = self.list_watched_traders_cached();
+        let pos_map = self
+            .watched_trader_positions_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut by_symbol: HashMap<String, Vec<TraderPositionContext>> = HashMap::new();
+        for w in watched {
+            if !w.alerts_enabled {
+                continue;
+            }
+            let Some((nick, status, positions)) = pos_map.get(&w.portfolio_id) else {
+                continue;
+            };
+            if *status != PortfolioStatus::Active {
+                continue;
+            }
+            let display_nick = if nick.trim().is_empty() {
+                w.nickname.clone()
+            } else {
+                nick.clone()
+            };
+            for pos in positions {
+                let sym = pos.symbol.trim().to_ascii_uppercase();
+                if sym.is_empty() {
+                    continue;
+                }
+                by_symbol.entry(sym).or_default().push(TraderPositionContext {
+                    portfolio_id: w.portfolio_id.clone(),
+                    nickname: display_nick.clone(),
+                    side: pos.side,
+                    qty: pos.qty,
+                    entry_price: pos.entry_price,
+                    unrealized_pnl: pos.unrealized_pnl,
+                    roe_pct: pos.roe_pct,
+                    leverage: pos.leverage,
+                });
+            }
+        }
+        drop(pos_map);
+        let mut ctx_guard = self
+            .watched_trader_symbol_contexts
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *ctx_guard = Arc::new(by_symbol);
+    }
+
+    pub fn refresh_feishu_webhook_configured_cache(&self) {
+        let configured = crate::feishu_alarm::feishu_webhook_configured(&self.active_storage());
+        self.feishu_webhook_configured_cache
+            .store(configured, Ordering::Release);
+    }
+
+    pub fn will_trigger_feishu_alarm(&self, ev: &AlertEvent) -> bool {
+        if !self.feishu_webhook_configured_cache.load(Ordering::Acquire) {
+            return false;
+        }
+        if !crate::feishu_alarm::FeishuAlarmController::is_qualifying_event(ev) {
+            return false;
+        }
+        let Ok(settings) = self.get_settings_sync() else {
+            return false;
+        };
+        settings.feishu_enabled
+            && settings.is_feishu_continuous_alarm_enabled()
+            && !self.notify_bus.is_event_muted_by_dnd(ev, &settings)
+    }
+
+    pub fn stop_feishu_alarm_inner(
+        &self,
+        app_opt: Option<&AppHandle>,
+    ) -> crate::feishu_alarm::FeishuAlarmStatus {
+        let status = self.feishu_alarm.stop(app_opt);
+        let _ = self.clear_overlay_alerts_and_bump();
+        if let Some(app) = app_opt {
+            let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
+            #[cfg(desktop)]
+            if let Some(overlay) = app.get_webview_window("alert-overlay") {
+                let _ = overlay.hide();
+            }
+        }
+        status
+    }
+
+    pub fn stop_feishu_alarm_with_error(
+        &self,
+        app_opt: Option<&AppHandle>,
+        err: String,
+    ) -> crate::feishu_alarm::FeishuAlarmStatus {
+        let status = self.feishu_alarm.stop_with_error(app_opt, err);
+        let _ = self.clear_overlay_alerts_and_bump();
+        if let Some(app) = app_opt {
+            let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
+            #[cfg(desktop)]
+            if let Some(overlay) = app.get_webview_window("alert-overlay") {
+                let _ = overlay.hide();
+            }
+        }
+        status
+    }
+
+    pub fn stop_feishu_alarm_from_external(&self) -> crate::feishu_alarm::FeishuAlarmStatus {
+        let app_handle = self.main_app_handle_clone();
+        self.stop_feishu_alarm_inner(app_handle.as_ref())
+    }
+
     pub fn signal_watched_traders_changed(&self) {
+        self.rebuild_watched_trader_symbol_contexts();
         self.watched_traders_epoch.fetch_add(1, Ordering::AcqRel);
         self.watched_traders_notify.notify_waiters();
     }
@@ -2529,14 +2693,16 @@ impl AppCoreState {
             .get_settings_sync()
             .map(|s| s.popup_enabled)
             .unwrap_or(false);
-        if !popup_enabled {
+        let alarm_wake = self.feishu_alarm.is_active() || self.will_trigger_feishu_alarm(ev);
+        if !popup_enabled && !alarm_wake {
             return false;
         }
         let mut guard = self
             .last_popup_at_ms
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if matches!(ev.category, AlertCategory::SystemTest)
+        if alarm_wake
+            || matches!(ev.category, AlertCategory::SystemTest)
             || matches!(ev.severity, AlertSeverity::CriticalPhone)
         {
             *guard = now_ms;
@@ -2703,6 +2869,11 @@ impl AppCoreState {
         self.trader_snapshot_cache.write().await.clear();
         self.latest_trader_snapshots.write().await.clear();
         self.latest_trader_snapshot_epochs.write().await.clear();
+        self.watched_trader_positions_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.rebuild_watched_trader_symbol_contexts();
     }
 
     pub async fn bump_network_epoch_and_clear_caches(&self) {
@@ -3485,6 +3656,22 @@ impl AppCoreState {
         let mut ep_w = self.latest_trader_snapshot_epochs.write().await;
         ep_w.retain(|k, _| w.contains_key(k));
         ep_w.insert(snap.portfolio_id.clone(), current_epoch);
+        {
+            let mut pos_cache = self
+                .watched_trader_positions_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            pos_cache.retain(|k, _| w.contains_key(k));
+            pos_cache.insert(
+                snap.portfolio_id.clone(),
+                (
+                    snap.nickname.clone(),
+                    snap.status,
+                    snap.positions.clone(),
+                ),
+            );
+        }
+        self.rebuild_watched_trader_symbol_contexts();
     }
 
     pub async fn save_trader_snapshot_if_not_stale(&self, snap: &TraderFullSnapshot) {
@@ -4804,6 +4991,11 @@ impl AppCoreState {
             .write()
             .await
             .retain(|(pid, _), _| pid != trimmed);
+        self.watched_trader_positions_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(trimmed);
+        self.rebuild_watched_trader_symbol_contexts();
     }
 
     pub fn upsert_watched_trader_sync(
@@ -4972,6 +5164,10 @@ impl AppCoreState {
             if let Ok(mut w) = self.trader_snapshot_cache.try_write() {
                 w.retain(|(pid, _), _| pid != &valid_pid);
             }
+            self.watched_trader_positions_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&valid_pid);
             cache.clone()
         };
         self.signal_watched_traders_changed();
@@ -5069,7 +5265,14 @@ impl AppCoreState {
             self.apply_and_save_settings_locked(settings).await?;
         spawn_settings_probe_task(maybe_probe);
         let _ = app.emit("settings-updated", &settings_for_emit);
-        if !popup_enabled {
+        if self.feishu_alarm.is_active()
+            && !self.feishu_alarm.is_manual_test()
+            && (!settings_for_emit.feishu_enabled
+                || !settings_for_emit.is_feishu_continuous_alarm_enabled())
+        {
+            let _ = self.stop_feishu_alarm_inner(Some(app));
+        }
+        if !popup_enabled && !self.feishu_alarm.is_active() {
             let _ = self.clear_overlay_alerts_and_bump();
             let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
             #[cfg(desktop)]
@@ -5253,6 +5456,9 @@ impl AppCoreState {
         if res.is_ok() && key == "coinglass_api_key" {
             self.invalidate_coinglass_api_key_cache();
         }
+        if res.is_ok() && key == "feishu_webhook" {
+            self.refresh_feishu_webhook_configured_cache();
+        }
         res
     }
 
@@ -5267,6 +5473,7 @@ impl AppCoreState {
             validated.push((key.as_str(), trimmed));
         }
         let has_cg = validated.iter().any(|(k, _)| *k == "coinglass_api_key");
+        let has_feishu = validated.iter().any(|(k, _)| *k == "feishu_webhook");
         let pairs: Vec<(&str, &str)> = validated
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
@@ -5277,6 +5484,9 @@ impl AppCoreState {
             .map_err(|e| e.to_string());
         if res.is_ok() && has_cg {
             self.invalidate_coinglass_api_key_cache();
+        }
+        if res.is_ok() && has_feishu {
+            self.refresh_feishu_webhook_configured_cache();
         }
         res
     }
@@ -5755,7 +5965,7 @@ impl AppCoreState {
                 let Ok(_exec_permit) = sem.acquire().await else {
                     return;
                 };
-                if let Err(err) = state_bg.dispatch_and_record_alert(&summary_ev).await {
+                if let Err(err) = state_bg.dispatch_and_record_alert_with_alarm(&summary_ev).await {
                     eprintln!("[bcm-app] overflow summary dispatch failed: {err}");
                 }
             }
@@ -5942,7 +6152,7 @@ impl AppCoreState {
                 let Ok(_exec_permit) = state_bg.alert_dispatch_priority_sem.acquire().await else {
                     return;
                 };
-                if let Err(err) = state_bg.dispatch_and_record_alert(&event).await {
+                if let Err(err) = state_bg.dispatch_and_record_alert_with_alarm(&event).await {
                     eprintln!(
                         "[bcm-app] priority dispatch_and_record_alert failed (id={}, category={:?}): {err}",
                         event.id, event.category
@@ -5975,7 +6185,7 @@ impl AppCoreState {
             let Ok(_exec_permit) = state_bg.alert_dispatch_sem.acquire().await else {
                 return;
             };
-            if let Err(err) = state_bg.dispatch_and_record_alert(&event).await {
+            if let Err(err) = state_bg.dispatch_and_record_alert_with_alarm(&event).await {
                 eprintln!(
                     "[bcm-app] dispatch_and_record_alert failed (id={}, category={:?}): {err}",
                     event.id, event.category
@@ -5993,9 +6203,55 @@ impl AppCoreState {
         });
     }
 
+    pub async fn dispatch_and_record_alert_with_alarm(
+        self: &Arc<Self>,
+        event: &AlertEvent,
+    ) -> Result<DispatchOutcome, String> {
+        let mut started_feishu_alarm = false;
+        if !self.is_sandbox() && self.will_trigger_feishu_alarm(event) {
+            let interval_secs = self
+                .get_settings_sync()
+                .map(|s| s.effective_feishu_alarm_interval_secs())
+                .unwrap_or(15);
+            match self
+                .feishu_alarm
+                .start_or_update(self, event.clone(), interval_secs, false)
+                .await
+            {
+                Ok(_) => {
+                    started_feishu_alarm = true;
+                }
+                Err(err) => {
+                    eprintln!("[bcm-app] failed to start feishu continuous alarm: {err}");
+                    self.refresh_feishu_webhook_configured_cache();
+                    let popup_enabled = self
+                        .get_settings_sync()
+                        .map(|s| s.popup_enabled)
+                        .unwrap_or(false);
+                    if !popup_enabled && !self.feishu_alarm.is_active() {
+                        let _ = self.stop_feishu_alarm_with_error(
+                            self.main_app_handle_clone().as_ref(),
+                            sanitize_error_for_ui(&err),
+                        );
+                    }
+                }
+            }
+        }
+        self.dispatch_and_record_alert_inner(event, started_feishu_alarm)
+            .await
+    }
+
     pub async fn dispatch_and_record_alert(
         &self,
         event: &AlertEvent,
+    ) -> Result<DispatchOutcome, String> {
+        self.dispatch_and_record_alert_inner(event, false).await
+    }
+
+    async fn dispatch_and_record_alert_inner(
+        &self,
+        event: &AlertEvent,
+        handled_by_feishu_alarm: bool,
     ) -> Result<DispatchOutcome, String> {
         let pre_storage = self.active_storage();
         let pre_event = event.clone();
@@ -6010,9 +6266,17 @@ impl AppCoreState {
             DispatchOutcome::default()
         } else {
             let settings = self.get_settings_sync()?;
+            let dispatch_settings = if handled_by_feishu_alarm {
+                AppSettings {
+                    feishu_enabled: false,
+                    ..settings.clone()
+                }
+            } else {
+                settings.clone()
+            };
             let notify_bus = self.notify_bus.clone();
             let storage = self.active_storage();
-            let proxy_for_sync = settings.proxy_mode.clone();
+            let proxy_for_sync = dispatch_settings.proxy_mode.clone();
             let (secrets, decrypt_errors) = tokio::task::spawn_blocking(move || {
                 let sig = if matches!(proxy_for_sync, ProxyMode::CustomProxy { .. }) {
                     None
@@ -6024,7 +6288,10 @@ impl AppCoreState {
             })
             .await
             .map_err(|e| format!("读取告警通道密钥任务异常: {e}"))??;
-            let mut res = self.notify_bus.dispatch(event, &settings, &secrets).await;
+            let mut res = self
+                .notify_bus
+                .dispatch(event, &dispatch_settings, &secrets)
+                .await;
             for (failed_key, _err) in decrypt_errors {
                 let key_label = secret_key_label_zh(&failed_key);
                 let kind = match failed_key.as_str() {
@@ -6074,11 +6341,14 @@ impl AppCoreState {
             }
             res
         };
-        let delivered_names: Vec<String> = outcome
+        let mut delivered_names: Vec<String> = outcome
             .delivered
             .iter()
             .map(|c| c.label_zh().to_string())
             .collect();
+        if handled_by_feishu_alarm {
+            delivered_names.push("飞书持续闹钟".to_string());
+        }
         if !delivered_names.is_empty() {
             let storage = self.active_storage();
             let event_owned = event.clone();
@@ -6466,12 +6736,16 @@ pub fn present_alert_on_host(
             }
         }
         let _ = overlay.show();
-        schedule_overlay_auto_hide(
-            app.clone(),
-            state.overlay_gen.clone(),
-            state.overlay_pending_alerts.clone(),
-            gen_id,
-        );
+        let keep_overlay_for_alarm =
+            state.feishu_alarm.is_active() || (!state.is_sandbox() && state.will_trigger_feishu_alarm(ev));
+        if !keep_overlay_for_alarm {
+            schedule_overlay_auto_hide(
+                app.clone(),
+                state.overlay_gen.clone(),
+                state.overlay_pending_alerts.clone(),
+                gen_id,
+            );
+        }
     }
 }
 
@@ -6906,6 +7180,11 @@ impl AppCoreState {
             self.meme_epoch.fetch_add(1, Ordering::SeqCst);
         }
 
+        self.watched_trader_positions_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.refresh_feishu_webhook_configured_cache();
         let newer_locked = self.newer_schema_locked.load(Ordering::SeqCst);
         self.settings_persistence_locked
             .store(core.settings_persistence_locked || newer_locked, Ordering::SeqCst);
@@ -7470,6 +7749,8 @@ pub async fn dismiss_alert_overlay(
         #[cfg(desktop)]
         crate::restore_desktop_main_window(&app);
         let _ = app.emit_to("main", "overlay-jump-symbol", clean_sym);
+    } else if state.feishu_alarm.is_active() {
+        let _ = state.feishu_alarm.stop(Some(&app));
     }
     if let Some(id) = alert_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let (gen_id, snapshot) = state.remove_overlay_alert_and_bump(id);
@@ -7481,7 +7762,7 @@ pub async fn dismiss_alert_overlay(
             if let Some(overlay) = app.get_webview_window("alert-overlay") {
                 let _ = overlay.hide();
             }
-        } else {
+        } else if !state.feishu_alarm.is_active() {
             schedule_overlay_auto_hide(
                 app,
                 state.overlay_gen.clone(),
@@ -7501,6 +7782,64 @@ pub async fn dismiss_alert_overlay(
         let _ = overlay.hide();
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_feishu_alarm_status(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<crate::feishu_alarm::FeishuAlarmStatus, String> {
+    Ok(state.feishu_alarm.status())
+}
+
+#[tauri::command]
+pub async fn stop_feishu_alarm(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<crate::feishu_alarm::FeishuAlarmStatus, String> {
+    Ok(state.stop_feishu_alarm_inner(Some(&app)))
+}
+
+#[tauri::command]
+pub async fn test_feishu_alarm(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<crate::feishu_alarm::FeishuAlarmStatus, String> {
+    if state.is_sandbox() {
+        return Err("试用分身已屏蔽飞书外发通道".into());
+    }
+    let settings = sanitize_ui_result(state.get_settings_sync())?;
+    let storage = state.active_storage();
+    let has_webhook = tokio::task::spawn_blocking(move || {
+        crate::feishu_alarm::feishu_webhook_configured(&storage)
+    })
+    .await
+    .map_err(|e| format!("读取飞书配置任务异常: {e}"))?;
+    if !has_webhook {
+        return Err("请先填写并保存飞书 Webhook 地址".into());
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ev = AlertEvent {
+        id: format!("feishu-alarm-demo-{now_ms}"),
+        category: AlertCategory::TraderAction,
+        severity: AlertSeverity::CriticalPhone,
+        cooldown_key: format!("trader:demo:alarm:{now_ms}"),
+        title: "[测试信号] BTCUSDT 带单员操作 / 持仓异动连响闹钟演示".into(),
+        summary: "请通过飞书卡片按钮、桌面悬浮窗或主窗口顶部横幅测试一键手动停止。".into(),
+        symbol: Some("BTCUSDT".into()),
+        timestamp_ms: now_ms,
+    };
+    let interval_secs = settings.effective_feishu_alarm_interval_secs();
+    let status = sanitize_ui_result(
+        state
+            .feishu_alarm
+            .start_or_update_with_mode(&state, ev.clone(), interval_secs, false, true)
+            .await,
+    )?;
+    present_alert_on_host(&app, &state, &ev, true);
+    Ok(status)
 }
 
 #[tauri::command]

@@ -14,6 +14,7 @@ import type {
   DerivativesOverview,
   ElfAnomalyItem,
   EndpointHealth,
+  FeishuAlarmStatus,
   LobbyPage,
   PriceAlertRule,
   RuntimeProfileInfo,
@@ -33,6 +34,7 @@ import {
   trapFocusKeyDown,
 } from './design-system/a11y';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
+import { PhoneWaveIcon } from './design-system/PhoneWaveIcon';
 import { clearFrontendMediaProxyCache, MediaProxyProvider } from './utils/mediaProxy';
 import { lazyWithRetry } from './design-system/lazyWithRetry';
 import { HelpTip } from './design-system/HelpTip';
@@ -163,6 +165,8 @@ const INITIAL_SETTINGS: AppSettings = {
   dnd_start_minute: 23 * 60,
   dnd_end_minute: 7 * 60,
   dnd_allow_priority: false,
+  feishu_continuous_alarm_enabled: false,
+  feishu_alarm_interval_secs: 15,
 };
 
 const TAPE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'SUIUSDT'];
@@ -607,6 +611,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     explicitDemo: boolean;
     overlayFallback?: boolean;
   } | null>(null);
+  const [feishuAlarmStatus, setFeishuAlarmStatus] = useState<FeishuAlarmStatus | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
   const [proxySwitching, setProxySwitching] = useState(false);
@@ -1217,6 +1222,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     let unlistenUpdateProgress: (() => void) | undefined;
     let unlistenMobileStatus: (() => void) | undefined;
     let unlistenAndroidNotifStatus: (() => void) | undefined;
+    let unlistenFeishuAlarmState: (() => void) | undefined;
     let endpointRefreshTimer: number | undefined;
     let endpointPeriodicTimer: number | undefined;
     let cancelColdIdle: (() => void) | undefined;
@@ -1646,6 +1652,29 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         },
       );
 
+    void bridge
+      .getFeishuAlarmStatus?.()
+      .then((status) => {
+        if (mounted) setFeishuAlarmStatus(status);
+      })
+      .catch((err) => {
+        console.warn('[bcm] startup getFeishuAlarmStatus failed:', err);
+      });
+
+    void bridge
+      .onFeishuAlarmState?.((status) => {
+        if (mounted) setFeishuAlarmStatus(status);
+      })
+      ?.then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenFeishuAlarmState = fn;
+        },
+        (err) => {
+          console.warn('[bcm] onFeishuAlarmState subscribe failed:', err);
+        },
+      );
+
     endpointPeriodicTimer = window.setInterval(() => {
       if (!mounted || proxySwitchingRef.current || endpointPeriodicInFlightRef.current) return;
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -1840,8 +1869,21 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       unlistenUpdateProgress?.();
       unlistenMobileStatus?.();
       unlistenAndroidNotifStatus?.();
+      unlistenFeishuAlarmState?.();
     };
   }, [bridge, loadColdTabPersistedLists, loadSettingsFromBridge, loadStartupPersistedLists, tickerStore]);
+
+  const handleStopFeishuAlarm = useCallback(async () => {
+    setFeishuAlarmStatus((prev) => (prev ? { ...prev, active: false } : prev));
+    try {
+      if (bridge.stopFeishuAlarm) {
+        const next = await bridge.stopFeishuAlarm();
+        setFeishuAlarmStatus(next);
+      }
+    } catch (err) {
+      console.warn('[bcm] stopFeishuAlarm failed:', err);
+    }
+  }, [bridge]);
 
   const invalidateCrossTabCaches = useCallback(() => {
     invalidateCoalescedBridge(bridge);
@@ -3289,6 +3331,79 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       </header>
 
       <div ref={topBannersRef}>
+      {feishuAlarmStatus?.active && (
+        <div
+          role="alert"
+          data-testid="feishu-alarm-banner"
+          style={{
+            padding: '8px 16px',
+            background: 'var(--color-DepthSellBg)',
+            borderBottom: '1px solid var(--color-Sell)',
+            color: 'var(--color-PrimaryText)',
+            fontSize: 12,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+            <span style={{ color: 'var(--color-Sell)', display: 'inline-flex', flexShrink: 0 }}>
+              <PhoneWaveIcon size={15} />
+            </span>
+            <span
+              className="micro-badge num"
+              style={{
+                color: 'var(--color-Sell)',
+                borderColor: 'var(--color-Sell)',
+                fontWeight: 700,
+              }}
+            >
+              飞书强提醒闹钟连响中（第 {Math.max(1, feishuAlarmStatus.ring_count)} 次 · 每 {feishuAlarmStatus.interval_secs}s）
+            </span>
+            <strong style={{ color: 'var(--color-PrimaryText)' }}>
+              {feishuAlarmStatus.title}
+            </strong>
+            {feishuAlarmStatus.summary && (
+              <span style={{ color: 'var(--color-SecondaryText)' }}>
+                {feishuAlarmStatus.summary}
+              </span>
+            )}
+            {feishuAlarmStatus.last_error && (
+              <span style={{ color: 'var(--color-PrimaryYellow)' }}>
+                （发送重试中：{feishuAlarmStatus.last_error}）
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            {feishuAlarmStatus.symbol && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                style={{ color: 'var(--color-PrimaryYellow)', borderColor: 'var(--color-PrimaryYellow)' }}
+                onClick={() => handleJumpToFuturesChart(feishuAlarmStatus.symbol!)}
+              >
+                查看 {feishuAlarmStatus.symbol} K线
+              </button>
+            )}
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              data-testid="top-banner-stop-alarm-btn"
+              style={{
+                background: 'var(--color-Sell)',
+                borderColor: 'var(--color-Sell)',
+                color: '#FFFFFF',
+                fontWeight: 700,
+              }}
+              onClick={() => void handleStopFeishuAlarm()}
+            >
+              停止飞书闹钟
+            </button>
+          </div>
+        </div>
+      )}
       {(runtimeProfile.db_degraded ||
         partialLoadWarnings.length > 0 ||
         (!dismissedStartupBanner &&
@@ -4149,6 +4264,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <SignalToast
                 event={activeToast.event}
                 onDismiss={handleDismissToast}
+                alarmStatus={feishuAlarmStatus}
+                onStopAlarm={() => void handleStopFeishuAlarm()}
                 onJumpToSymbol={(sym) => {
                   setActiveToast(null);
                   setDrawerOpen(false);
@@ -4222,6 +4339,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onPersonalReadonlySecretsMutated={handlePersonalReadonlySecretsMutated}
               onTriggerDemo={handleTriggerDemo}
               onBackupRestored={handleBackupRestored}
+              feishuAlarmStatus={feishuAlarmStatus}
+              onStopFeishuAlarm={handleStopFeishuAlarm}
             />
           </Suspense>
         </ErrorBoundary>

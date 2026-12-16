@@ -4,9 +4,9 @@ use bcm_binance::{
     CopyTradeClient, TraderFullSnapshot, FAST_RETAINED_ORDERS,
 };
 use bcm_core::{
-    build_operation_timeline, compute_three_tier_leverage, diff_positions_for_alerts,
-    reconstruct_hidden_positions, AlertEvent, PortfolioStatus, ThreeTierLeverage, TraderPosition,
-    WatchTier,
+    build_operation_timeline, compute_three_tier_leverage, diff_margin_transfer_for_alert,
+    diff_positions_for_alerts, reconstruct_hidden_positions, AlertEvent, PortfolioStatus,
+    ThreeTierLeverage, TraderPosition, WatchTier,
 };
 use bcm_storage::{Storage, WatchedTraderRecord};
 use futures_util::future::join_all;
@@ -79,8 +79,17 @@ impl FragmentCoalescer {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TraderAlertBaseline {
+    positions: Vec<TraderPosition>,
+    status: PortfolioStatus,
+    margin_balance_usdt: f64,
+    static_wallet_usdt: f64,
+    total_notional_usdt: f64,
+}
+
 pub struct PollerAlertTracker {
-    live_baselines: HashMap<String, Vec<TraderPosition>>,
+    live_baselines: HashMap<String, TraderAlertBaseline>,
     coalescer: FragmentCoalescer,
 }
 
@@ -99,7 +108,29 @@ impl PollerAlertTracker {
     pub fn seed_baseline_if_absent(&mut self, portfolio_id: &str, positions: &[TraderPosition]) {
         self.live_baselines
             .entry(portfolio_id.to_string())
-            .or_insert_with(|| positions.to_vec());
+            .or_insert_with(|| TraderAlertBaseline {
+                positions: positions.to_vec(),
+                status: PortfolioStatus::Active,
+                margin_balance_usdt: 0.0,
+                static_wallet_usdt: 0.0,
+                total_notional_usdt: 0.0,
+            });
+    }
+
+    pub fn seed_baseline_snapshot_if_absent(
+        &mut self,
+        portfolio_id: &str,
+        snap: &TraderFullSnapshot,
+    ) {
+        self.live_baselines
+            .entry(portfolio_id.to_string())
+            .or_insert_with(|| TraderAlertBaseline {
+                positions: snap.positions.clone(),
+                status: snap.status,
+                margin_balance_usdt: snap.margin_balance_usdt,
+                static_wallet_usdt: snap.leverage_summary.static_wallet_usdt,
+                total_notional_usdt: snap.leverage_summary.total_notional_usdt,
+            });
     }
 
     pub fn ingest_poll(
@@ -107,9 +138,16 @@ impl PollerAlertTracker {
         trader: &WatchedTraderRecord,
         snap: &TraderFullSnapshot,
     ) -> Vec<(AlertEvent, bool)> {
-        let Some(prev_positions) = self
+        let next_baseline = TraderAlertBaseline {
+            positions: snap.positions.clone(),
+            status: snap.status,
+            margin_balance_usdt: snap.margin_balance_usdt,
+            static_wallet_usdt: snap.leverage_summary.static_wallet_usdt,
+            total_notional_usdt: snap.leverage_summary.total_notional_usdt,
+        };
+        let Some(prev) = self
             .live_baselines
-            .insert(trader.portfolio_id.clone(), snap.positions.clone())
+            .insert(trader.portfolio_id.clone(), next_baseline)
         else {
             // Initial hydration in this process: record baseline silently without firing stale alerts
             return Vec::new();
@@ -119,14 +157,39 @@ impl PollerAlertTracker {
             return Vec::new();
         }
 
-        let alerts = diff_positions_for_alerts(
+        let now_ms = snap.effective_positions_fetched_at_ms();
+        let mut alerts = diff_positions_for_alerts(
             &trader.portfolio_id,
             &snap.nickname,
-            &prev_positions,
+            &prev.positions,
             &snap.positions,
             trader.phone_call_enabled,
-            snap.effective_positions_fetched_at_ms(),
+            now_ms,
         );
+        let has_pos_qty_change = alerts.iter().any(|ev| {
+            ev.cooldown_key.ends_with(":entry")
+                || ev.cooldown_key.ends_with(":exit")
+                || ev.cooldown_key.ends_with(":flip")
+        });
+        if let Some(margin_ev) = diff_margin_transfer_for_alert(
+            &trader.portfolio_id,
+            &snap.nickname,
+            prev.status,
+            snap.status,
+            prev.margin_balance_usdt,
+            snap.margin_balance_usdt,
+            prev.static_wallet_usdt,
+            snap.leverage_summary.static_wallet_usdt,
+            prev.total_notional_usdt,
+            snap.leverage_summary.total_notional_usdt,
+            !prev.positions.is_empty(),
+            !snap.positions.is_empty(),
+            has_pos_qty_change,
+            trader.phone_call_enabled,
+            now_ms,
+        ) {
+            alerts.push(margin_ev);
+        }
 
         alerts
             .into_iter()
@@ -317,7 +380,7 @@ pub fn try_seed_from_fresh_cache(
     {
         return false;
     }
-    alert_tracker.seed_baseline_if_absent(&trader.portfolio_id, &snap.positions);
+    alert_tracker.seed_baseline_snapshot_if_absent(&trader.portfolio_id, snap);
     if !window.allow_last_polled_seed {
         return false;
     }
@@ -2839,5 +2902,97 @@ mod tests {
             "network_epoch change must clear last_full_hydration and force full hydration (got perf_hits={})",
             perf_hits.load(AtomicOrdering::SeqCst)
         );
+    }
+
+    #[test]
+    fn test_issue_660_poller_alert_tracker_detects_margin_deposit_withdraw_and_guards() {
+        use bcm_core::{PortfolioStatus, PositionSideLabel, ThreeTierLeverage};
+
+        let mut tracker = PollerAlertTracker::new(15_000);
+        let trader = WatchedTraderRecord {
+            portfolio_id: "p_margin".into(),
+            nickname: "保证金测试".into(),
+            avatar_url: None,
+            tier: WatchTier::VipSubSecond,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: 1_000,
+        };
+        let make_snap = |ts: i64, margin: f64, wallet: f64, positions: Vec<TraderPosition>| TraderFullSnapshot {
+            portfolio_id: "p_margin".into(),
+            nickname: "保证金测试".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: true,
+            time_range: "30D".into(),
+            current_copy_count: 10,
+            max_copy_count: 100,
+            total_copy_count: 10,
+            close_lead_count: 0,
+            aum_usdt: margin,
+            copy_aum_usdt: margin,
+            margin_balance_usdt: margin,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 100.0,
+            roi_30d: 0.0,
+            pnl_30d: 0.0,
+            mdd_30d: 0.0,
+            win_rate_30d: 0.0,
+            sharp_ratio: None,
+            win_orders: 0,
+            total_orders: 0,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage {
+                static_wallet_usdt: wallet,
+                dynamic_equity_usdt: margin,
+                total_notional_usdt: positions.iter().map(|p| p.qty * p.mark_price).sum(),
+                total_unrealized_pnl_usdt: margin - wallet,
+                nominal_leverage: Some(1.0),
+                effective_leverage: Some(1.0),
+            },
+            positions,
+            timeline: vec![],
+            recent_orders: vec![],
+            position_history: vec![],
+            fetched_at_ms: ts,
+            positions_fetched_at_ms: Some(ts),
+        };
+
+        // Baseline hydration: silent
+        assert!(tracker
+            .ingest_poll(&trader, &make_snap(10_000, 10_000.0, 10_000.0, vec![]))
+            .is_empty());
+
+        // Deposit +2000 USDT while flat
+        let dep = tracker.ingest_poll(&trader, &make_snap(20_000, 12_000.0, 12_000.0, vec![]));
+        assert_eq!(dep.len(), 1);
+        assert!(dep[0].0.title.contains("追加保证金"));
+        assert!(dep[0].0.title.contains("+2000.00"));
+
+        // Open BTC long position
+        let pos = TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        let open_ev = tracker.ingest_poll(&trader, &make_snap(30_000, 12_000.0, 12_000.0, vec![pos.clone()]));
+        assert_eq!(open_ev.len(), 1);
+        assert!(open_ev[0].0.title.contains("新开多"));
+
+        // Withdraw -3000 USDT while position qty unchanged
+        let wd = tracker.ingest_poll(&trader, &make_snap(40_000, 9_000.0, 9_000.0, vec![pos]));
+        assert_eq!(wd.len(), 1);
+        assert!(wd[0].0.title.contains("划出保证金"));
+        assert!(wd[0].0.title.contains("-3000.00"));
     }
 }

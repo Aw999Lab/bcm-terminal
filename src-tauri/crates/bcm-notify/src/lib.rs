@@ -3,7 +3,8 @@ pub mod cooldown;
 
 use bcm_binance::ProxyHttpClients;
 use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, ProxyMode, VoicePhoneProvider};
-use channels::{send_channel_payload, validate_channel_credentials};
+use channels::{send_channel_payload, send_feishu_alarm_payload, validate_channel_credentials};
+pub use channels::{build_feishu_alarm_card_payload, FeishuAlarmCardContext};
 use chrono::Timelike;
 use cooldown::CooldownGuard;
 use futures_util::future::{join, join_all};
@@ -422,6 +423,12 @@ impl NotificationBus {
         Ok(guard.take_pending_summary_event(now_ms))
     }
 
+    pub fn is_event_muted_by_dnd(&self, event: &AlertEvent, settings: &AppSettings) -> bool {
+        settings.is_in_dnd_at(current_local_minute_of_day())
+            && event.category != AlertCategory::SystemTest
+            && !(settings.is_dnd_allow_priority() && event.is_high_priority_user_alert())
+    }
+
     pub async fn dispatch(
         &self,
         event: &AlertEvent,
@@ -633,6 +640,18 @@ impl NotificationBus {
             timestamp_ms: now_ms,
         };
         send_channel_payload(&http, &self.endpoints, kind, &test_event, secrets).await
+    }
+
+    /// Sends a single ring of the Feishu continuous alarm card directly, bypassing
+    /// `TextBurstLimiter` so repeating 15s alarm rings are never suppressed until manually stopped.
+    pub async fn send_feishu_alarm_card(
+        &self,
+        event: &AlertEvent,
+        ctx: &FeishuAlarmCardContext,
+        secrets: &ChannelSecrets,
+    ) -> Result<(), NotifyError> {
+        let http = self.http_clients()?;
+        send_feishu_alarm_payload(&http, event, ctx, secrets).await
     }
 }
 
@@ -1619,5 +1638,36 @@ mod tests {
             .await;
         assert!(day_out.delivered.contains(&ChannelKind::FeishuWebhook));
         let _ = feishu_bodies;
+    }
+
+    #[tokio::test]
+    async fn test_issue_660_send_feishu_alarm_card_bypasses_text_burst_limiter() {
+        let (feishu_url, feishu_hits, feishu_bodies) =
+            spawn_capture_server("200 OK", r#"{"code":0,"msg":"success"}"#, Duration::ZERO).await;
+        let bus = NotificationBus::new_with_endpoints_no_proxy(NotifyEndpointOverrides::default());
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: Some(Zeroizing::new(format!(
+                "{feishu_url}/open-apis/bot/v2/hook/test"
+            ))),
+            ..ChannelSecrets::default()
+        };
+        let ev = sample_event(AlertSeverity::Important, "trader:p1:BTCUSDT:Long:entry");
+        for ring in 1..=4 {
+            let ctx = FeishuAlarmCardContext {
+                ring_count: ring,
+                interval_secs: 15,
+                desktop_stop_url: "http://127.0.0.1:9999/stop?token=abc".into(),
+                lan_stop_url: None,
+                merged_count: 1,
+            };
+            bus.send_feishu_alarm_card(&ev, &ctx, &secrets)
+                .await
+                .expect("alarm card ring must succeed without throttling");
+        }
+        assert_eq!(feishu_hits.load(Ordering::SeqCst), 4);
+        let bodies = feishu_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[3].contains("<at id=all></at>"));
+        assert!(bodies[3].contains("第 4 次"));
     }
 }

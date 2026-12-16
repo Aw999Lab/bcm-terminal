@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import type { AlertEvent } from '../../bridge/types';
+import type { AlertEvent, FeishuAlarmStatus } from '../../bridge/types';
 import { isImeComposing, isKeyboardEventInsideSelector } from '../../design-system/a11y';
 import { CloseIcon } from '../../design-system/CloseIcon';
 import { PhoneWaveIcon } from '../../design-system/PhoneWaveIcon';
@@ -13,6 +13,8 @@ interface SignalToastProps {
   hint?: string;
   onOpenSettings?: () => void;
   onJumpToSymbol?: (symbol: string) => void;
+  alarmStatus?: FeishuAlarmStatus | null;
+  onStopAlarm?: () => void;
 }
 
 export function SignalToast({
@@ -23,9 +25,12 @@ export function SignalToast({
   hint,
   onOpenSettings,
   onJumpToSymbol,
+  alarmStatus,
+  onStopAlarm,
 }: SignalToastProps) {
+  const isAlarmActive = Boolean(alarmStatus?.active);
   const accentColor =
-    event.severity === 'CriticalPhone'
+    isAlarmActive || event.severity === 'CriticalPhone'
       ? 'var(--color-Sell)'
       : event.severity === 'Important'
         ? 'var(--color-PrimaryYellow)'
@@ -124,6 +129,19 @@ export function SignalToast({
               还有 {pendingQueueCount} 条
             </span>
           )}
+          {isAlarmActive && alarmStatus && (
+            <span
+              className="micro-badge num"
+              style={{
+                color: 'var(--color-Sell)',
+                borderColor: 'var(--color-Sell)',
+                background: 'var(--color-DepthSellBg)',
+                fontWeight: 700,
+              }}
+            >
+              飞书连响第 {Math.max(1, alarmStatus.ring_count)} 次 · 每 {alarmStatus.interval_secs}s
+            </span>
+          )}
         </div>
         {onDismiss && (
           <button
@@ -176,16 +194,34 @@ export function SignalToast({
       >
         {event.summary}
       </div>
-      {event.symbol && onJumpToSymbol && (
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
-          <button
-            type="button"
-            className="bn-tiny-btn"
-            style={{ color: 'var(--color-PrimaryYellow)', borderColor: 'var(--color-PrimaryYellow)' }}
-            onClick={() => onJumpToSymbol(event.symbol!)}
-          >
-            查看 {event.symbol} K线 →
-          </button>
+      {((event.symbol && onJumpToSymbol) || (isAlarmActive && onStopAlarm)) && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+          {isAlarmActive && onStopAlarm && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              data-testid="overlay-stop-alarm-btn"
+              style={{
+                background: 'var(--color-Sell)',
+                borderColor: 'var(--color-Sell)',
+                color: '#FFFFFF',
+                fontWeight: 700,
+              }}
+              onClick={onStopAlarm}
+            >
+              停止飞书闹钟
+            </button>
+          )}
+          {event.symbol && onJumpToSymbol && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              style={{ color: 'var(--color-PrimaryYellow)', borderColor: 'var(--color-PrimaryYellow)' }}
+              onClick={() => onJumpToSymbol(event.symbol!)}
+            >
+              查看 {event.symbol} K线 →
+            </button>
+          )}
         </div>
       )}
       {hint && !standalone && (

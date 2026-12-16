@@ -1237,6 +1237,8 @@ pub fn diff_positions_for_alerts(
     phone_urgent: bool,
     now_ms: i64,
 ) -> Vec<AlertEvent> {
+    use std::collections::HashSet;
+
     let mut prev_map: HashMap<(String, PositionSideLabel), &TraderPosition> = HashMap::new();
     for p in prev {
         prev_map.insert((p.symbol.clone(), p.side), p);
@@ -1254,8 +1256,57 @@ pub fn diff_positions_for_alerts(
     };
 
     let mut events = Vec::new();
+    let mut flipped_symbols: HashSet<String> = HashSet::new();
+
+    // Detect single-symbol direction flips (Long -> Short or Short -> Long) before open/close diffing.
+    let mut all_symbols: HashSet<&str> = HashSet::new();
+    for (sym, _) in prev_map.keys() {
+        all_symbols.insert(sym.as_str());
+    }
+    for (sym, _) in curr_map.keys() {
+        all_symbols.insert(sym.as_str());
+    }
+    for symbol in all_symbols {
+        let p_long = prev_map.get(&(symbol.to_string(), PositionSideLabel::Long)).copied();
+        let p_short = prev_map.get(&(symbol.to_string(), PositionSideLabel::Short)).copied();
+        let c_long = curr_map.get(&(symbol.to_string(), PositionSideLabel::Long)).copied();
+        let c_short = curr_map.get(&(symbol.to_string(), PositionSideLabel::Short)).copied();
+
+        let flip_pair = match (p_long, p_short, c_long, c_short) {
+            (Some(pl), None, None, Some(cs)) => Some(("多", "空", "short", pl, cs)),
+            (None, Some(ps), Some(cl), None) => Some(("空", "多", "long", ps, cl)),
+            _ => None,
+        };
+        if let Some((prev_cn, curr_cn, tag, p_pos, c_pos)) = flip_pair {
+            flipped_symbols.insert(symbol.to_string());
+            let lev_note = match c_pos.leverage.filter(|&l| l > 0) {
+                Some(l) => format!(" · {l}x"),
+                None => String::new(),
+            };
+            events.push(AlertEvent {
+                id: format!("copy-{portfolio_id}-{symbol}-flip-{tag}-{now_ms}"),
+                category: AlertCategory::TraderAction,
+                severity,
+                cooldown_key: format!("trader:{portfolio_id}:{symbol}:flip"),
+                title: format!("[{nickname}] {symbol} 平{prev_cn}反手开{curr_cn} {:.4}", c_pos.qty),
+                summary: format!(
+                    "原{prev_cn}单 {:.4}（均价 {}）已平仓，新开{curr_cn}单 {:.4}（均价 {} · 标记价 {}{lev_note}）",
+                    p_pos.qty,
+                    crate::format_smart_price(p_pos.entry_price, None, Some(symbol)),
+                    c_pos.qty,
+                    crate::format_smart_price(c_pos.entry_price, None, Some(symbol)),
+                    crate::format_smart_price(c_pos.mark_price, None, Some(symbol)),
+                ),
+                symbol: Some(symbol.to_string()),
+                timestamp_ms: now_ms,
+            });
+        }
+    }
 
     for (&(ref symbol, side), c_pos) in &curr_map {
+        if flipped_symbols.contains(symbol) {
+            continue;
+        }
         let side_cn = match side {
             PositionSideLabel::Long => "多",
             PositionSideLabel::Short => "空",
@@ -1312,11 +1363,36 @@ pub fn diff_positions_for_alerts(
                         timestamp_ms: now_ms,
                     });
                 }
+
+                if let (Some(p_lev), Some(c_lev)) = (p_pos.leverage, c_pos.leverage) {
+                    if p_lev > 0 && c_lev > 0 && p_lev != c_lev {
+                        events.push(AlertEvent {
+                            id: format!("copy-{portfolio_id}-{symbol}-{side:?}-lev-{now_ms}"),
+                            category: AlertCategory::TraderAction,
+                            severity,
+                            cooldown_key: format!("trader:{portfolio_id}:{symbol}:{side:?}:leverage"),
+                            title: format!(
+                                "[{nickname}] {symbol} 调整{side_cn}单杠杆 {p_lev}x → {c_lev}x"
+                            ),
+                            summary: format!(
+                                "当前持仓 {:.4} · 开仓均价 {} · 标记价 {}",
+                                c_pos.qty,
+                                crate::format_smart_price(c_pos.entry_price, None, Some(symbol)),
+                                crate::format_smart_price(c_pos.mark_price, None, Some(symbol)),
+                            ),
+                            symbol: Some(symbol.clone()),
+                            timestamp_ms: now_ms,
+                        });
+                    }
+                }
             }
         }
     }
 
     for (&(ref symbol, side), p_pos) in &prev_map {
+        if flipped_symbols.contains(symbol) {
+            continue;
+        }
         if !curr_map.contains_key(&(symbol.clone(), side)) {
             let side_cn = match side {
                 PositionSideLabel::Long => "多",
@@ -1339,6 +1415,77 @@ pub fn diff_positions_for_alerts(
     }
 
     events
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diff_margin_transfer_for_alert(
+    portfolio_id: &str,
+    nickname: &str,
+    prev_status: PortfolioStatus,
+    curr_status: PortfolioStatus,
+    prev_margin_balance: f64,
+    curr_margin_balance: f64,
+    prev_static_wallet: f64,
+    curr_static_wallet: f64,
+    prev_notional: f64,
+    curr_notional: f64,
+    has_positions_prev: bool,
+    has_positions_curr: bool,
+    has_position_qty_change: bool,
+    phone_urgent: bool,
+    now_ms: i64,
+) -> Option<AlertEvent> {
+    if prev_status != PortfolioStatus::Active || curr_status != PortfolioStatus::Active {
+        return None;
+    }
+    if has_position_qty_change {
+        return None;
+    }
+    if !prev_margin_balance.is_finite()
+        || !curr_margin_balance.is_finite()
+        || prev_margin_balance <= 0.0
+        || curr_margin_balance <= 0.0
+        || !prev_static_wallet.is_finite()
+        || !curr_static_wallet.is_finite()
+        || prev_static_wallet <= 0.0
+    {
+        return None;
+    }
+    let wallet_delta = curr_static_wallet - prev_static_wallet;
+    let abs_delta = wallet_delta.abs();
+    let significant = if !has_positions_prev && !has_positions_curr {
+        abs_delta >= 10.0 && abs_delta >= prev_static_wallet * 0.01
+    } else {
+        let max_notional = finite_or_zero(prev_notional).max(finite_or_zero(curr_notional)).max(0.0);
+        abs_delta >= 50.0
+            && abs_delta >= prev_static_wallet * 0.03
+            && abs_delta >= max_notional * 0.015
+    };
+    if !significant {
+        return None;
+    }
+    let severity = if phone_urgent {
+        AlertSeverity::CriticalPhone
+    } else {
+        AlertSeverity::Important
+    };
+    let (kind_tag, action_label, signed_str) = if wallet_delta > 0.0 {
+        ("deposit", "账户追加保证金", format!("+{wallet_delta:.2}"))
+    } else {
+        ("withdraw", "账户划出保证金", format!("-{abs_delta:.2}"))
+    };
+    Some(AlertEvent {
+        id: format!("copy-{portfolio_id}-margin-{kind_tag}-{now_ms}"),
+        category: AlertCategory::TraderAction,
+        severity,
+        cooldown_key: format!("trader:{portfolio_id}:margin:{kind_tag}"),
+        title: format!("[{nickname}] {action_label} {signed_str} USDT"),
+        summary: format!(
+            "静态钱包余额 {prev_static_wallet:.2} -> {curr_static_wallet:.2} USDT · 当前动态权益 {curr_margin_balance:.2} USDT"
+        ),
+        symbol: None,
+        timestamp_ms: now_ms,
+    })
 }
 
 #[cfg(test)]
@@ -2714,5 +2861,137 @@ mod tests {
             "COIN-M effective_leverage must be 1.0x, got {:?}",
             summary.effective_leverage
         );
+    }
+
+    #[test]
+    fn test_issue_660_diff_positions_detects_flip_and_leverage_adjustment() {
+        // 1. Long -> Short flip on same symbol must emit 1 反手 alert (not separate close + open)
+        let prev_flip = vec![TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 2.0,
+            entry_price: 94_000.0,
+            mark_price: 95_000.0,
+            unrealized_pnl: 2_000.0,
+            roe_pct: 20.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let curr_flip = vec![TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Short,
+            qty: 3.0,
+            entry_price: 95_000.0,
+            mark_price: 95_000.0,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let flip_alerts =
+            diff_positions_for_alerts("p1", "鎏渊", &prev_flip, &curr_flip, false, 10_000);
+        assert_eq!(flip_alerts.len(), 1, "flip must coalesce into 1 alert: {flip_alerts:?}");
+        assert!(
+            flip_alerts[0].title.contains("反手"),
+            "expected 反手 title, got: {}",
+            flip_alerts[0].title
+        );
+
+        // 2. Leverage adjustment without qty change must emit 调整...杠杆 alert
+        let mut curr_lev = prev_flip.clone();
+        curr_lev[0].leverage = Some(25);
+        let lev_alerts =
+            diff_positions_for_alerts("p1", "鎏渊", &prev_flip, &curr_lev, false, 20_000);
+        assert_eq!(lev_alerts.len(), 1, "leverage adjustment must emit 1 alert: {lev_alerts:?}");
+        assert!(
+            lev_alerts[0].title.contains("杠杆") && lev_alerts[0].title.contains("10x") && lev_alerts[0].title.contains("25x"),
+            "expected leverage change details, got: {}",
+            lev_alerts[0].title
+        );
+
+        // 3. Margin deposit / withdraw detection with mark-price drift & closed-portfolio guards
+        let dep = diff_margin_transfer_for_alert(
+            "p1",
+            "鎏渊",
+            PortfolioStatus::Active,
+            PortfolioStatus::Active,
+            50_000.0,
+            55_000.0,
+            50_000.0,
+            55_000.0,
+            0.0,
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            30_000,
+        )
+        .expect("flat deposit must trigger");
+        assert!(dep.title.contains("追加保证金"));
+        assert!(dep.title.contains("+5000.00"));
+
+        let wd = diff_margin_transfer_for_alert(
+            "p1",
+            "鎏渊",
+            PortfolioStatus::Active,
+            PortfolioStatus::Active,
+            60_000.0,
+            52_000.0,
+            58_000.0,
+            50_000.0,
+            100_000.0,
+            100_000.0,
+            true,
+            true,
+            false,
+            true,
+            40_000,
+        )
+        .expect("open-position large withdrawal must trigger");
+        assert!(wd.title.contains("划出保证金"));
+        assert!(wd.title.contains("-8000.00"));
+
+        // Minor mark-price skew (5 USDT on 100k notional) must NOT trigger
+        assert!(diff_margin_transfer_for_alert(
+            "p1",
+            "鎏渊",
+            PortfolioStatus::Active,
+            PortfolioStatus::Active,
+            50_105.0,
+            50_110.0,
+            50_000.0,
+            50_005.0,
+            90_000.0,
+            90_100.0,
+            true,
+            true,
+            false,
+            false,
+            50_000,
+        )
+        .is_none());
+
+        // Portfolio closure resetting balance to 0 must NOT trigger withdrawal
+        assert!(diff_margin_transfer_for_alert(
+            "p1",
+            "鎏渊",
+            PortfolioStatus::Active,
+            PortfolioStatus::Closed,
+            50_000.0,
+            0.0,
+            50_000.0,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            60_000,
+        )
+        .is_none());
     }
 }

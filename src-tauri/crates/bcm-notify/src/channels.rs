@@ -386,6 +386,15 @@ async fn verify_provider_response(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeishuAlarmCardContext {
+    pub ring_count: u32,
+    pub interval_secs: u64,
+    pub desktop_stop_url: String,
+    pub lan_stop_url: Option<String>,
+    pub merged_count: u32,
+}
+
 fn build_feishu_card_payload(event: &AlertEvent) -> serde_json::Value {
     let template_color = match event.severity {
         AlertSeverity::CriticalPhone => "red",
@@ -416,6 +425,96 @@ fn build_feishu_card_payload(event: &AlertEvent) -> serde_json::Value {
     })
 }
 
+pub fn build_feishu_alarm_card_payload(
+    event: &AlertEvent,
+    ctx: &FeishuAlarmCardContext,
+) -> serde_json::Value {
+    let symbol_badge = event.symbol.as_deref().unwrap_or("带单监控");
+    let merged_note = if ctx.merged_count > 1 {
+        format!("（本轮已合并 {} 条强提醒）", ctx.merged_count)
+    } else {
+        String::new()
+    };
+    let mut actions = vec![json!({
+        "tag": "button",
+        "text": {
+            "tag": "plain_text",
+            "content": "电脑端一键停止闹钟"
+        },
+        "type": "danger",
+        "url": ctx.desktop_stop_url
+    })];
+    if let Some(ref lan_url) = ctx.lan_stop_url {
+        let trimmed = lan_url.trim();
+        if !trimmed.is_empty() {
+            actions.push(json!({
+                "tag": "button",
+                "text": {
+                    "tag": "plain_text",
+                    "content": "手机同局域网一键停止"
+                },
+                "type": "primary",
+                "url": trimmed
+            }));
+        }
+    }
+    json!({
+        "msg_type": "interactive",
+        "card": {
+            "config": {
+                "wide_screen_mode": true
+            },
+            "header": {
+                "template": "red",
+                "title": {
+                    "tag": "plain_text",
+                    "content": format!("[{}] 持续强提醒闹钟（第 {} 次）", symbol_badge, ctx.ring_count)
+                }
+            },
+            "elements": [
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": format!(
+                            "<at id=all></at>\n**触发事件**：{}\n**详细上下文**：{}\n**闹钟状态**：`持续连响中 · 每 {} 秒循环`{}\n请立即核对行情或带单员操作，手动停止前将持续响铃。",
+                            event.title,
+                            event.summary,
+                            ctx.interval_secs,
+                            merged_note
+                        )
+                    }
+                },
+                {
+                    "tag": "action",
+                    "actions": actions
+                }
+            ]
+        }
+    })
+}
+
+pub async fn send_feishu_alarm_payload(
+    http: &ProxyHttpClients,
+    event: &AlertEvent,
+    ctx: &FeishuAlarmCardContext,
+    secrets: &ChannelSecrets,
+) -> Result<(), NotifyError> {
+    validate_channel_credentials(ChannelKind::FeishuWebhook, secrets)?;
+    let url = secrets
+        .feishu_webhook_url
+        .as_deref()
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let body = build_feishu_alarm_card_payload(event, ctx);
+    let resp = http
+        .send_non_idempotent_with_connect_fallback(url, |c| c.post(url).json(&body))
+        .await
+        .map_err(map_reqwest_err)?;
+    verify_provider_response(resp, &["code", "StatusCode"], &[0]).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +538,50 @@ mod tests {
             .expect("markdown content");
         assert!(content.contains("紧急强提醒（电话）"), "expected Chinese label: {content}");
         assert!(!content.contains("CriticalPhone"), "must not leak Debug enum: {content}");
+    }
+
+    #[test]
+    fn test_issue_660_feishu_alarm_card_includes_red_header_at_all_and_stop_buttons() {
+        let ev = AlertEvent {
+            id: "a2".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::Important,
+            cooldown_key: "trader:p1:BTCUSDT:Long:entry".into(),
+            title: "[鎏渊] BTCUSDT 新开多 1.5000".into(),
+            summary: "开仓均价 95,000.00 · 标记价 95,100.00".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 2_000,
+        };
+        let ctx = FeishuAlarmCardContext {
+            ring_count: 3,
+            interval_secs: 15,
+            desktop_stop_url: "http://127.0.0.1:45678/stop?token=tok123".into(),
+            lan_stop_url: Some("http://192.168.1.50:45678/stop?token=tok123".into()),
+            merged_count: 2,
+        };
+        let payload = build_feishu_alarm_card_payload(&ev, &ctx);
+        assert_eq!(payload["msg_type"], "interactive");
+        assert_eq!(payload["card"]["header"]["template"], "red");
+        let header_title = payload["card"]["header"]["title"]["content"].as_str().unwrap();
+        assert!(header_title.contains("第 3 次"));
+        let md = payload["card"]["elements"][0]["text"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(md.contains("<at id=all></at>"), "must @all: {md}");
+        assert!(md.contains("每 15 秒循环"));
+        assert!(md.contains("本轮已合并 2 条强提醒"));
+        let actions = payload["card"]["elements"][1]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(
+            actions[0]["url"],
+            "http://127.0.0.1:45678/stop?token=tok123"
+        );
+        assert_eq!(
+            actions[1]["url"],
+            "http://192.168.1.50:45678/stop?token=tok123"
+        );
     }
 
     #[test]

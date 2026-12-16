@@ -21,6 +21,7 @@ import type {
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
+  FeishuAlarmStatus,
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
   FuturesMarkPriceUpdate,
@@ -104,9 +105,32 @@ const FALLBACK_SETTINGS: AppSettings = {
   dnd_start_minute: 23 * 60,
   dnd_end_minute: 7 * 60,
   dnd_allow_priority: false,
+  feishu_continuous_alarm_enabled: false,
+  feishu_alarm_interval_secs: 15,
 };
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
+let localFeishuAlarmStatus: FeishuAlarmStatus = {
+  active: false,
+  alarm_id: '',
+  title: '',
+  summary: '',
+  symbol: null,
+  ring_count: 0,
+  interval_secs: 15,
+  merged_count: 0,
+  started_at_ms: 0,
+  last_sent_at_ms: null,
+  last_error: null,
+};
+const localFeishuAlarmListeners = new Set<(status: FeishuAlarmStatus) => void>();
+
+function notifyLocalFeishuAlarmListeners() {
+  const snap = { ...localFeishuAlarmStatus };
+  for (const cb of localFeishuAlarmListeners) {
+    cb(snap);
+  }
+}
 const MAX_LOCAL_STRATEGY_LOGS = 120;
 
 function prependLocalStrategyLog(
@@ -318,6 +342,60 @@ const rawDefaultBridge: BcmBridge = {
       return unlisten;
     }
     return () => {};
+  },
+
+  async getFeishuAlarmStatus() {
+    if (isTauriRuntime()) {
+      return invoke<FeishuAlarmStatus>('get_feishu_alarm_status');
+    }
+    return { ...localFeishuAlarmStatus };
+  },
+
+  async stopFeishuAlarm() {
+    if (isTauriRuntime()) {
+      return invoke<FeishuAlarmStatus>('stop_feishu_alarm');
+    }
+    localFeishuAlarmStatus = {
+      ...localFeishuAlarmStatus,
+      active: false,
+    };
+    notifyLocalFeishuAlarmListeners();
+    return { ...localFeishuAlarmStatus };
+  },
+
+  async testFeishuAlarm() {
+    if (isTauriRuntime()) {
+      return invoke<FeishuAlarmStatus>('test_feishu_alarm');
+    }
+    const now = Date.now();
+    localFeishuAlarmStatus = {
+      active: true,
+      alarm_id: `preview-alarm-${now}`,
+      title: '[预览演示] BTCUSDT 带单员操作 / 持仓异动连响闹钟',
+      summary: '请在主窗口顶部横幅或悬浮窗点击停止闹钟。',
+      symbol: 'BTCUSDT',
+      ring_count: 1,
+      interval_secs: localSettings.feishu_alarm_interval_secs ?? 15,
+      merged_count: 1,
+      started_at_ms: now,
+      last_sent_at_ms: now,
+      last_error: null,
+    };
+    notifyLocalFeishuAlarmListeners();
+    return { ...localFeishuAlarmStatus };
+  },
+
+  async onFeishuAlarmState(cb: (status: FeishuAlarmStatus) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<FeishuAlarmStatus>('feishu-alarm-state', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    localFeishuAlarmListeners.add(cb);
+    return () => {
+      localFeishuAlarmListeners.delete(cb);
+    };
   },
 
   async getInitialTicks() {

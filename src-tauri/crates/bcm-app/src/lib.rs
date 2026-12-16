@@ -1,6 +1,7 @@
 pub mod anomaly_worker;
 pub mod commands;
 pub mod copy_poller;
+pub mod feishu_alarm;
 pub mod sandbox_bridge;
 pub mod square_poller;
 pub mod strategy_worker;
@@ -183,7 +184,11 @@ pub(crate) fn is_command_allowed_for_window(window_label: &str, command: &str) -
     match window_label {
         "alert-overlay" => matches!(
             command,
-            "get_overlay_theme" | "get_overlay_pending_alerts" | "dismiss_alert_overlay"
+            "get_overlay_theme"
+                | "get_overlay_pending_alerts"
+                | "dismiss_alert_overlay"
+                | "get_feishu_alarm_status"
+                | "stop_feishu_alarm"
         ),
         "main" => true,
         _ => false,
@@ -1277,6 +1282,13 @@ pub fn run() {
                     smoke_exit_on_close,
                 ) {
                     api.prevent_close();
+                    if window.label() == "alert-overlay" {
+                        if let Some(st) = &state_opt {
+                            if st.feishu_alarm.is_active() {
+                                let _ = st.stop_feishu_alarm_inner(Some(window.app_handle()));
+                            }
+                        }
+                    }
                     let _ = window.hide();
                 } else if should_exit_app_on_window_close_with_exit_env(
                     window.label(),
@@ -1335,6 +1347,7 @@ pub fn run() {
                 std::io::Error::other(err)
             })?;
             let state = Arc::new(state);
+            state.set_main_app_handle(app.handle().clone());
             app.manage(state.clone());
 
             let deferred_windows: Vec<_> = app
@@ -1735,6 +1748,9 @@ pub fn run() {
             commands::get_initial_ticks,
             commands::trigger_demo_alert,
             commands::dismiss_alert_overlay,
+            commands::get_feishu_alarm_status,
+            commands::stop_feishu_alarm,
+            commands::test_feishu_alarm,
             commands::query_copy_lobby,
             commands::get_cached_copy_lobby,
             commands::get_trader_snapshot,
@@ -2220,6 +2236,14 @@ mod tests {
         assert!(super::is_command_allowed_for_window(
             "alert-overlay",
             "dismiss_alert_overlay"
+        ));
+        assert!(super::is_command_allowed_for_window(
+            "alert-overlay",
+            "get_feishu_alarm_status"
+        ));
+        assert!(super::is_command_allowed_for_window(
+            "alert-overlay",
+            "stop_feishu_alarm"
         ));
 
         for forbidden_cmd in [
