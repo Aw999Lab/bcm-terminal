@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { isCliEntrypoint } from './lib/cli-args.mjs';
 
 export const WORKSPACE_CRATES = [
   'bcm-core',
@@ -121,7 +121,7 @@ export function verifyReleaseManifestVersions(repoRoot, expectedVersion) {
 }
 
 const isEntrypoint =
-  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  process.argv[1] && isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]));
 
 if (isEntrypoint) {
   const tagIdx = process.argv.indexOf('--tag');

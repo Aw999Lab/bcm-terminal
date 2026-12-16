@@ -1,5 +1,12 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { classifyChangedFiles } from './ci-path-filter.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('ci-path-filter', () => {
   it('marks pure non-screenshot docs and markdown changes as docsOnly without triggering Rust or frontend builds', () => {
@@ -187,5 +194,33 @@ describe('ci-path-filter', () => {
       runAndroid: true,
       docsOnly: false,
     });
+  });
+
+  it('executes CLI entrypoint when invoked via relative path or symlink (#622)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-ci-filter-entry-'));
+    try {
+      const filesList = path.join(tmpDir, 'changed.txt');
+      fs.writeFileSync(filesList, 'src/App.tsx\n', 'utf8');
+
+      const relOut = execFileSync(
+        process.execPath,
+        ['./scripts/ci-path-filter.mjs', '--files-file', filesList],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(JSON.parse(relOut.trim())).toMatchObject({ runFrontend: true, runRust: false });
+
+      if (process.platform !== 'win32') {
+        const linkPath = path.join(tmpDir, 'ci-path-filter-link.mjs');
+        fs.symlinkSync(path.join(REPO_ROOT, 'scripts', 'ci-path-filter.mjs'), linkPath);
+        const linkOut = execFileSync(
+          process.execPath,
+          [linkPath, '--files-file', filesList],
+          { cwd: REPO_ROOT, encoding: 'utf8' },
+        );
+        expect(JSON.parse(linkOut.trim())).toMatchObject({ runFrontend: true, runRust: false });
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,11 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { redactHomePaths } from './dogfood/lib/redact.mjs';
 import { DEFAULT_REPO, normalizeTagAndVersion } from './generate-updater-manifest.mjs';
 import { writeFileAtomic } from './lib/atomic-fs.mjs';
-import { parseCliArgs } from './lib/cli-args.mjs';
+import { isCliEntrypoint, parseCliArgs } from './lib/cli-args.mjs';
 
 export function readAndroidSigningMode(dir) {
   if (!dir) return 'unknown';
@@ -361,7 +360,7 @@ export function collectCommitsInRange(rangeSpec, limit = 300, options = {}) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]))) {
   const { values: args } = parseCliArgs(process.argv.slice(2), { flags: ['strict-zh', 'check-zh'] });
   const strictZh = Boolean(args['strict-zh']);
   if (args['check-zh']) {

@@ -4,22 +4,71 @@ import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 
-function computePngMeanLuminance(filePath) {
+function readSubByteSample(rowBuf, sampleIndex, bitDepth) {
+  const samplesPerByte = 8 / bitDepth;
+  const byteIdx = Math.floor(sampleIndex / samplesPerByte);
+  const shift = 8 - bitDepth * (1 + (sampleIndex % samplesPerByte));
+  return (rowBuf[byteIdx] >> shift) & ((1 << bitDepth) - 1);
+}
+
+function extractPngPixelRgb(curr, x, { colorType, bitDepth, channels, plte }) {
+  if (colorType === 3) {
+    const palIdx = bitDepth === 8 ? curr[x] : readSubByteSample(curr, x, bitDepth);
+    const off = palIdx * 3;
+    if (!plte || off + 2 >= plte.length) return null;
+    return [plte[off], plte[off + 1], plte[off + 2]];
+  }
+  if (colorType === 0 || colorType === 4) {
+    if (bitDepth < 8) {
+      const sample = readSubByteSample(curr, x * channels, bitDepth);
+      const v = Math.round((sample * 255) / ((1 << bitDepth) - 1));
+      return [v, v, v];
+    }
+    const bytesPerSample = bitDepth === 16 ? 2 : 1;
+    const v = curr[x * channels * bytesPerSample];
+    return [v, v, v];
+  }
+  const bytesPerSample = bitDepth === 16 ? 2 : 1;
+  const base = x * channels * bytesPerSample;
+  return [curr[base], curr[base + bytesPerSample], curr[base + 2 * bytesPerSample]];
+}
+
+const VALID_PNG_BIT_DEPTHS = {
+  0: new Set([1, 2, 4, 8, 16]),
+  2: new Set([8, 16]),
+  3: new Set([1, 2, 4, 8]),
+  4: new Set([8, 16]),
+  6: new Set([8, 16]),
+};
+
+/**
+ * Computes mean perceived luminance (0-255) across sampled pixels of a non-interlaced PNG,
+ * decoding PLTE palettes for indexed-color (colorType === 3) images.
+ */
+export function computePngMeanLuminance(filePath) {
   const buf = fs.readFileSync(filePath);
   if (buf.length < 33 || buf.readUInt32BE(0) !== 0x89504e47) return null;
   let width = 0;
   let height = 0;
+  let bitDepth = 8;
   let colorType = 0;
+  let interlace = 0;
+  let plte = null;
   const idats = [];
   let off = 8;
   while (off + 12 <= buf.length) {
     const len = buf.readUInt32BE(off);
+    if (off + 12 + len > buf.length) break;
     const type = buf.toString('ascii', off + 4, off + 8);
     const data = buf.subarray(off + 8, off + 8 + len);
     if (type === 'IHDR' && data.length >= 13) {
       width = data.readUInt32BE(0);
       height = data.readUInt32BE(4);
+      bitDepth = data[8];
       colorType = data[9];
+      interlace = data[12];
+    } else if (type === 'PLTE') {
+      plte = data;
     } else if (type === 'IDAT') {
       idats.push(data);
     } else if (type === 'IEND') {
@@ -27,10 +76,25 @@ function computePngMeanLuminance(filePath) {
     }
     off += 12 + len;
   }
-  if (!width || !height || idats.length === 0) return null;
-  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
-  const raw = zlib.inflateSync(Buffer.concat(idats));
-  const stride = width * bpp;
+  const validDepths = VALID_PNG_BIT_DEPTHS[colorType];
+  if (!width || !height || idats.length === 0 || interlace !== 0 || !validDepths?.has(bitDepth)) {
+    return null;
+  }
+  if (colorType === 3 && (!plte || plte.length < 3 || plte.length % 3 !== 0)) {
+    return null;
+  }
+
+  let raw;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idats));
+  } catch {
+    return null;
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+  const bpp = Math.max(1, Math.ceil((channels * bitDepth) / 8));
+  const stride = Math.ceil((width * channels * bitDepth) / 8);
+  if (raw.length < height * (1 + stride)) return null;
+
   const prev = Buffer.alloc(stride);
   const curr = Buffer.alloc(stride);
   let lumSum = 0;
@@ -61,11 +125,9 @@ function computePngMeanLuminance(filePath) {
     }
     if (y % stepY === 0) {
       for (let x = 0; x < width; x += stepX) {
-        const idx = x * bpp;
-        const r = curr[idx];
-        const g = bpp >= 3 ? curr[idx + 1] : r;
-        const b = bpp >= 3 ? curr[idx + 2] : r;
-        lumSum += 0.299 * r + 0.587 * g + 0.114 * b;
+        const rgb = extractPngPixelRgb(curr, x, { colorType, bitDepth, channels, plte });
+        if (!rgb) return null;
+        lumSum += 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
         count++;
       }
     }

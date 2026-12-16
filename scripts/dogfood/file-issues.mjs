@@ -3,9 +3,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { redact } from './lib/redact.mjs';
-import { parseCliArgs } from '../lib/cli-args.mjs';
+import { isCliEntrypoint, parseCliArgs } from '../lib/cli-args.mjs';
 
 const REPO = 'Aw999Lab/bcm-terminal';
 
@@ -519,7 +518,7 @@ console.log(JSON.stringify({ ok: true, actions }, null, 2));
 
 const isMain =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]));
 
 if (isMain) {
   runCli();

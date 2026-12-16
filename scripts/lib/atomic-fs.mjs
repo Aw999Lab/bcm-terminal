@@ -3,14 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Atomically writes UTF-8 text via a temporary file in the same directory and `renameSync`.
+ * Atomically writes UTF-8 text or binary Buffer via a temporary file in the same directory and `renameSync`.
  */
 export function writeFileAtomic(filePath, content, encoding = 'utf8') {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomUUID().slice(0, 8)}`;
   try {
-    fs.writeFileSync(tmpPath, content, encoding);
+    if (Buffer.isBuffer(content) || ArrayBuffer.isView(content)) {
+      fs.writeFileSync(tmpPath, content);
+    } else {
+      fs.writeFileSync(tmpPath, content, encoding);
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -20,6 +24,16 @@ export function writeFileAtomic(filePath, content, encoding = 'utf8') {
     }
     throw err;
   }
+}
+
+/**
+ * Captures a Playwright screenshot to memory and writes it atomically to `outPath`.
+ */
+export async function screenshotAtomic(page, outPath, options = {}) {
+  const { path: _ignoredPath, ...rest } = options;
+  const buf = await page.screenshot({ ...rest, type: rest.type || 'png' });
+  writeFileAtomic(outPath, buf);
+  return outPath;
 }
 
 /**

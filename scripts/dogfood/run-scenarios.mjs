@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connectMainPage, prepareScenarioPage } from './lib/cdp.mjs';
-import { writeFileAtomic } from '../lib/atomic-fs.mjs';
-import { parseCliArgs } from '../lib/cli-args.mjs';
+import { screenshotAtomic, writeFileAtomic } from '../lib/atomic-fs.mjs';
+import { isCliEntrypoint, parseCliArgs } from '../lib/cli-args.mjs';
 
 function parseArgs(argv) {
   const { values } = parseCliArgs(argv);
@@ -191,7 +191,7 @@ export async function executeScenarios({
     const ctx = {
       screenshot: async (label) => {
         const dest = path.join(screenshotsDir, `${label}.png`);
-        await page.screenshot({ path: dest, fullPage: false });
+        await screenshotAtomic(page, dest, { fullPage: false });
         return dest;
       },
     };
@@ -239,7 +239,7 @@ export async function executeScenarios({
         await page.bringToFront().catch((bringErr) => {
           console.warn(`[run-scenarios] bringToFront failed for ${scenarioName}: ${bringErr instanceof Error ? bringErr.message : String(bringErr)}`);
         });
-        await page.screenshot({ path: failShot, fullPage: false, timeout: 8000 }).catch((shotErr) => {
+        await screenshotAtomic(page, failShot, { fullPage: false, timeout: 8000 }).catch((shotErr) => {
           console.warn(`[run-scenarios] Failure screenshot failed for ${scenarioName}: ${shotErr instanceof Error ? shotErr.message : String(shotErr)}`);
         });
       }
@@ -489,7 +489,7 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
 
 const isMain =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]));
 
 if (isMain) {
   await runCli();

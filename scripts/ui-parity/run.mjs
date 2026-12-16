@@ -1,12 +1,14 @@
 import { execFileSync, execSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { writeFileAtomic } from '../lib/atomic-fs.mjs';
-import { parseCliArgs } from '../lib/cli-args.mjs';
+import { screenshotAtomic, writeFileAtomic } from '../lib/atomic-fs.mjs';
+import { isCliEntrypoint, parseCliArgs } from '../lib/cli-args.mjs';
 import {
   bandDiff,
   columnDiff,
@@ -135,31 +137,232 @@ function newestMtimeMs(dirPath) {
   return newest;
 }
 
-function startPreviewServer(port) {
-  const distIndex = path.join(REPO_ROOT, 'dist', 'index.html');
-  let latestSourceMtime = newestMtimeMs(path.join(REPO_ROOT, 'src'));
-  for (const extra of ['index.html', 'vite.config.ts']) {
-    const extraPath = path.join(REPO_ROOT, extra);
-    if (fs.existsSync(extraPath)) {
-      latestSourceMtime = Math.max(latestSourceMtime, fs.statSync(extraPath).mtimeMs);
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export { screenshotAtomic };
+
+export async function withDistBuildLock(repoRoot, fn, options = {}) {
+  const lockRoot = options.lockRoot ?? os.tmpdir();
+  const resolvedRoot = path.resolve(repoRoot);
+  const hashKey = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+  const repoHash = crypto.createHash('sha256').update(hashKey).digest('hex').slice(0, 12);
+  const lockDir = path.join(lockRoot, `bcm-dist-lock-${repoHash}`);
+  const ownerFile = path.join(lockDir, 'owner.json');
+  const ownerId = `${process.pid}-${crypto.randomUUID()}`;
+  const timeoutMs = options.timeoutMs ?? 120000;
+  const pollMs = options.pollMs ?? 100;
+  const staleMs = options.staleMs ?? 10 * 60 * 1000;
+  const pidAliveCheck = options.isPidAlive ?? isPidAlive;
+  const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
+  const deadline = Date.now() + timeoutMs;
+
+  fs.mkdirSync(lockRoot, { recursive: true });
+  while (true) {
+    try {
+      fs.mkdirSync(lockDir);
+      writeFileAtomic(ownerFile, JSON.stringify({ pid: process.pid, ownerId, createdAt: Date.now() }), 'utf8');
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      let shouldReclaim = false;
+      try {
+        if (fs.existsSync(ownerFile)) {
+          const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+          const ageMs = Date.now() - (Number(owner?.createdAt) || 0);
+          if (!pidAliveCheck(Number(owner?.pid)) || ageMs > staleMs) {
+            shouldReclaim = true;
+          }
+        } else {
+          const dirStat = fs.statSync(lockDir);
+          if (Date.now() - dirStat.mtimeMs > 5000) {
+            shouldReclaim = true;
+          }
+        }
+      } catch {
+        // Owner metadata unreadable/racing; retry after short wait unless timed out
+      }
+      if (shouldReclaim) {
+        const staleDir = `${lockDir}.stale.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
+        try {
+          fs.renameSync(lockDir, staleDir);
+          fs.rmSync(staleDir, rmOpts);
+        } catch {
+          // Another process reclaimed or released the lock concurrently
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for dist build lock (${lockDir}) after ${timeoutMs}ms.`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
   }
-  const distStale = !fs.existsSync(distIndex) || fs.statSync(distIndex).mtimeMs < latestSourceMtime;
-  if (distStale) {
-    execSync('npm run build', { cwd: REPO_ROOT, stdio: 'inherit' });
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const currentOwner = fs.existsSync(ownerFile)
+        ? JSON.parse(fs.readFileSync(ownerFile, 'utf8'))
+        : null;
+      if (!currentOwner || currentOwner.ownerId === ownerId) {
+        fs.rmSync(lockDir, rmOpts);
+      }
+    } catch {
+      // Ignore cleanup errors if lock was already reclaimed after staleMs
+    }
   }
+}
+
+export function verifyDistSnapshot(distDir) {
+  const indexHtmlPath = path.join(distDir, 'index.html');
+  if (!fs.existsSync(indexHtmlPath)) {
+    return { ok: false, missing: ['index.html'] };
+  }
+  const html = fs.readFileSync(indexHtmlPath, 'utf8');
+  const missing = [];
+  const assetAttrRe = /\b(?:src|href)=["']([^"']+)["']/gi;
+  let match;
+  while ((match = assetAttrRe.exec(html)) !== null) {
+    const rawRef = match[1].trim();
+    if (!rawRef || /^(?:https?:|data:|blob:|mailto:|#|\/\/)/i.test(rawRef)) continue;
+    const cleanRef = rawRef.split(/[?#]/)[0].replace(/^\/+/, '');
+    if (!cleanRef) continue;
+    const resolved = path.resolve(distDir, cleanRef);
+    const rel = path.relative(distDir, resolved);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    if (!fs.existsSync(resolved)) {
+      missing.push(cleanRef);
+    }
+  }
+  return { ok: missing.length === 0, missing };
+}
+
+export function buildPreviewArgs(port, outDir) {
+  const args = ['preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'];
+  if (outDir) {
+    args.push('--outDir', outDir);
+  }
+  return args;
+}
+
+export async function prepareIsolatedDistSnapshot(repoRoot, deps = {}) {
+  const runBuild =
+    deps.runBuild ??
+    (() => execSync('npm run build', { cwd: repoRoot, stdio: 'inherit' }));
+  const snapshotParent = deps.snapshotParent ?? os.tmpdir();
+  return withDistBuildLock(
+    repoRoot,
+    () => {
+      const distDir = path.join(repoRoot, 'dist');
+      const distIndex = path.join(distDir, 'index.html');
+      let latestSourceMtime = Math.max(
+        newestMtimeMs(path.join(repoRoot, 'src')),
+        newestMtimeMs(path.join(repoRoot, 'public')),
+      );
+      for (const extra of ['index.html', 'vite.config.ts', 'package.json']) {
+        const extraPath = path.join(repoRoot, extra);
+        if (fs.existsSync(extraPath)) {
+          latestSourceMtime = Math.max(latestSourceMtime, fs.statSync(extraPath).mtimeMs);
+        }
+      }
+      const distStale =
+        !fs.existsSync(distIndex) ||
+        fs.statSync(distIndex).mtimeMs < latestSourceMtime ||
+        !verifyDistSnapshot(distDir).ok;
+      if (distStale) {
+        runBuild();
+      }
+
+      const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
+      const copyAndVerify = () => {
+        const snapshotDir = fs.mkdtempSync(path.join(snapshotParent, 'bcm-ui-parity-dist-'));
+        try {
+          fs.cpSync(distDir, snapshotDir, { recursive: true });
+          const check = verifyDistSnapshot(snapshotDir);
+          if (!check.ok) {
+            fs.rmSync(snapshotDir, rmOpts);
+            return null;
+          }
+          return snapshotDir;
+        } catch (err) {
+          fs.rmSync(snapshotDir, rmOpts);
+          if (err?.code === 'ENOENT') {
+            return null;
+          }
+          throw err;
+        }
+      };
+
+      let snapshotDir = copyAndVerify();
+      if (!snapshotDir) {
+        // An external unlocked vite build may have raced with dist/; rebuild under lock and re-snapshot.
+        runBuild();
+        snapshotDir = copyAndVerify();
+        if (!snapshotDir) {
+          throw new Error('Failed to create a consistent dist snapshot for vite preview.');
+        }
+      }
+      return snapshotDir;
+    },
+    deps.lockOptions,
+  );
+}
+
+export function cleanupIncompleteOutDir(outDir, { existedBefore = false, createdFiles = [] } = {}) {
+  if (!outDir || !fs.existsSync(outDir)) return { cleaned: false };
+  if (fs.existsSync(path.join(outDir, 'report.json'))) return { cleaned: false };
+  const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
+
+  if (!existedBefore) {
+    fs.rmSync(outDir, rmOpts);
+    return { cleaned: true };
+  }
+
+  for (const filePath of createdFiles) {
+    if (filePath && fs.existsSync(filePath)) {
+      fs.rmSync(filePath, { force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+  try {
+    if (fs.readdirSync(outDir).length === 0) {
+      fs.rmSync(outDir, rmOpts);
+    }
+  } catch {
+    // ignore cleanup errors on pre-existing dirs
+  }
+  return { cleaned: true };
+}
+
+function startPreviewServer(port, previewOutDir) {
   const viteBin = path.join(REPO_ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
-  const child = fs.existsSync(viteBin)
-    ? spawn(process.execPath, [viteBin, 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
-        cwd: REPO_ROOT,
-        stdio: 'ignore',
-      })
-    : spawn('npx', ['vite', 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
-        cwd: REPO_ROOT,
-        stdio: 'ignore',
-        shell: process.platform === 'win32',
-      });
-  return child;
+  const previewArgs = buildPreviewArgs(port, previewOutDir);
+  if (fs.existsSync(viteBin)) {
+    return spawn(process.execPath, [viteBin, ...previewArgs], {
+      cwd: REPO_ROOT,
+      stdio: 'ignore',
+    });
+  }
+  if (process.platform === 'win32') {
+    const quotedArgs = previewArgs.map((a) => (/[\s"&|<>^()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a));
+    return spawn('cmd.exe', ['/d', '/s', '/c', ['npx', 'vite', ...quotedArgs].join(' ')], {
+      cwd: REPO_ROOT,
+      stdio: 'ignore',
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawn('npx', ['vite', ...previewArgs], {
+    cwd: REPO_ROOT,
+    stdio: 'ignore',
+  });
 }
 
 export function stopChild(child, deps = {}) {
@@ -541,7 +744,7 @@ export function buildCompareGridHtml(title, quadW, quadH, cells) {
     </body></html>`;
 }
 
-async function renderCompareGrid(browser, outPath, title, vp, files) {
+async function renderCompareGrid(browser, outPath, title, vp, files, writeShot = screenshotAtomic) {
   const quadW = vp.width >= 1000 ? 720 : 390;
   const quadH = Math.round((quadW / vp.width) * vp.height);
   const pageW = quadW * 2 + 36;
@@ -558,7 +761,7 @@ async function renderCompareGrid(browser, outPath, title, vp, files) {
     ];
     const html = buildCompareGridHtml(title, quadW, quadH, cells);
     await page.setContent(html, { waitUntil: 'load' });
-    await page.screenshot({ path: outPath, fullPage: true });
+    await writeShot(page, outPath, { fullPage: true });
   } finally {
     await ctx.close();
   }
@@ -566,7 +769,6 @@ async function renderCompareGrid(browser, outPath, title, vp, files) {
 
 async function run() {
   const opts = parseArgs(process.argv.slice(2));
-  fs.mkdirSync(opts.outDir, { recursive: true });
 
   const selectedPages = PAGES.filter((p) => opts.pages.includes(p.id));
   const viewportFilter = opts.viewport === 'all' ? null : opts.viewport.split(',').map((s) => s.trim()).filter(Boolean);
@@ -580,13 +782,28 @@ async function run() {
     throw new Error('No matching pages, viewports, or themes selected.');
   }
 
-  const previewPort = opts.port > 0 ? opts.port : await allocateFreePort();
-  const previewBaseUrl = `http://127.0.0.1:${previewPort}/`;
-  const previewProc = startPreviewServer(previewPort);
+  let snapshotDir = '';
+  let previewProc = null;
   let browser;
+  let outDirExistedBefore = false;
+  let outDirPrepared = false;
+  let reportWritten = false;
+  const createdFiles = [];
+  const writeShot = async (page, outPath, shotOpts = {}) => {
+    await screenshotAtomic(page, outPath, shotOpts);
+    createdFiles.push(outPath);
+  };
   try {
+    snapshotDir = await prepareIsolatedDistSnapshot(REPO_ROOT);
+    const previewPort = opts.port > 0 ? opts.port : await allocateFreePort();
+    const previewBaseUrl = `http://127.0.0.1:${previewPort}/`;
+    previewProc = startPreviewServer(previewPort, snapshotDir);
     await waitForHttp200(previewBaseUrl);
     browser = await launchCrossPlatformChromium();
+
+    outDirExistedBefore = fs.existsSync(opts.outDir);
+    fs.mkdirSync(opts.outDir, { recursive: true });
+    outDirPrepared = true;
 
     const results = [];
     let oursRenderedCount = 0;
@@ -631,13 +848,13 @@ async function run() {
           if (isChallenge(challengeCheck)) {
             officialStatus = 'BLOCKED';
           } else {
-            await offPage.screenshot({ path: officialShotPath, fullPage: false });
+            await writeShot(offPage, officialShotPath, { fullPage: false });
             officialProbe = await extractPageProbe(offPage, BRAND_TOKENS);
             const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
             try {
               const wp = await wireCtx.newPage();
               await wp.setContent(buildWireframeHtml(officialProbe.blocks, vp.width, vp.height, `Official ${pg.id} ${vp.name}`));
-              await wp.screenshot({ path: officialWirePath });
+              await writeShot(wp, officialWirePath);
             } finally {
               await wireCtx.close();
             }
@@ -702,7 +919,7 @@ async function run() {
           await ourPage.waitForTimeout(2000);
 
           if (selectedThemes.includes('dark')) {
-            await ourPage.screenshot({ path: oursShotPath, fullPage: false });
+            await writeShot(ourPage, oursShotPath, { fullPage: false });
             oursProbe = await extractPageProbe(ourPage, BRAND_TOKENS);
             oursChecks = evaluateProbeChecks(oursProbe, { requireBinanceNova: true });
             oursRenderedCount += 1;
@@ -710,7 +927,7 @@ async function run() {
             try {
               const wp = await wireCtx.newPage();
               await wp.setContent(buildWireframeHtml(oursProbe.blocks, vp.width, vp.height, `Ours ${pg.id} ${vp.name}`));
-              await wp.screenshot({ path: oursWirePath });
+              await writeShot(wp, oursWirePath);
             } finally {
               await wireCtx.close();
             }
@@ -724,7 +941,7 @@ async function run() {
               { timeout: 5000 },
             );
             await ourPage.waitForTimeout(300);
-            await ourPage.screenshot({ path: oursLightShotPath, fullPage: false });
+            await writeShot(ourPage, oursLightShotPath, { fullPage: false });
             oursLightProbe = await extractPageProbe(ourPage, LIGHT_BRAND_TOKENS);
             oursLightChecks = evaluateProbeChecks(oursLightProbe, { requireBinanceNova: true });
             oursRenderedCount += 1;
@@ -733,7 +950,7 @@ async function run() {
               try {
                 const wp = await wireCtx.newPage();
                 await wp.setContent(buildWireframeHtml(oursLightProbe.blocks, vp.width, vp.height, `Ours ${pg.id} ${vp.name} light`));
-                await wp.screenshot({ path: oursWirePath });
+                await writeShot(wp, oursWirePath);
               } finally {
                 await wireCtx.close();
               }
@@ -772,6 +989,7 @@ async function run() {
             officialWire: officialStatus === 'OK' && fs.existsSync(officialWirePath) ? officialWirePath : null,
             oursWire: fs.existsSync(oursWirePath) ? oursWirePath : null,
           },
+          writeShot,
         );
 
         let comparison = null;
@@ -864,7 +1082,9 @@ async function run() {
       runtimeErrorsCount,
       results,
     };
-    writeFileAtomic(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
+    const reportJsonPath = path.join(opts.outDir, 'report.json');
+    writeFileAtomic(reportJsonPath, JSON.stringify(report, null, 2), 'utf8');
+    createdFiles.push(reportJsonPath);
 
     const md = ['# UI Overall Layout Parity Report', '', `Generated: ${report.generatedAt}`, ''];
     for (const r of results) {
@@ -934,7 +1154,10 @@ async function run() {
       }
       md.push('');
     }
-    writeFileAtomic(path.join(opts.outDir, 'report.md'), md.join('\n'), 'utf8');
+    const reportMdPath = path.join(opts.outDir, 'report.md');
+    writeFileAtomic(reportMdPath, md.join('\n'), 'utf8');
+    createdFiles.push(reportMdPath);
+    reportWritten = true;
     if (allOfficialBlocked) {
       console.warn('WARN: All official Binance pages were BLOCKED; 0 layout comparisons completed.');
     }
@@ -956,12 +1179,18 @@ async function run() {
       await browser.close().catch(() => { /* best-effort browser close */ });
     }
     stopChild(previewProc);
+    if (snapshotDir && fs.existsSync(snapshotDir)) {
+      fs.rmSync(snapshotDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    if (outDirPrepared && !reportWritten) {
+      cleanupIncompleteOutDir(opts.outDir, { existedBefore: outDirExistedBefore, createdFiles });
+    }
   }
 }
 
 const isMain =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  isCliEntrypoint(import.meta.url, path.resolve(process.argv[1]));
 
 if (isMain) {
   run().catch((err) => {

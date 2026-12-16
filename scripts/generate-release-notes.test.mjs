@@ -423,4 +423,30 @@ describe('generate-release-notes', () => {
     expect(notes).toContain('增强第6套策略提示与可控扩池');
     expect(notes).toContain('修复深色主题面板对齐');
   });
+
+  it('executes CLI entrypoint when invoked via relative path or symlink (#622)', () => {
+    const repoRoot = path.resolve(SCRIPTS_DIR, '..');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-relnotes-entry-'));
+    try {
+      const relOut = execFileSync(
+        process.execPath,
+        ['./scripts/generate-release-notes.mjs', '--check-zh', '--subject', 'fix(ui): 修复字体加载'],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      expect(relOut).toContain('check-zh passed');
+
+      if (process.platform !== 'win32') {
+        const linkPath = path.join(tmpDir, 'generate-release-notes-link.mjs');
+        fs.symlinkSync(path.join(SCRIPTS_DIR, 'generate-release-notes.mjs'), linkPath);
+        const linkOut = execFileSync(
+          process.execPath,
+          [linkPath, '--check-zh', '--subject', 'fix(ui): 修复字体加载'],
+          { cwd: repoRoot, encoding: 'utf8' },
+        );
+        expect(linkOut).toContain('check-zh passed');
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
