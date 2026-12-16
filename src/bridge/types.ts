@@ -28,6 +28,7 @@ import type { TraderPositionsDelta } from '../../src-tauri/crates/bcm-app/bindin
 import type { AiFilterConfig } from '../../src-tauri/crates/bcm-strategy/bindings/AiFilterConfig';
 import type { AutoPosition } from '../../src-tauri/crates/bcm-strategy/bindings/AutoPosition';
 import type { BacktestReport } from '../../src-tauri/crates/bcm-strategy/bindings/BacktestReport';
+import type { BacktestSegmentMetrics } from '../../src-tauri/crates/bcm-strategy/bindings/BacktestSegmentMetrics';
 import type { ClosedMemeTrade } from '../../src-tauri/crates/bcm-strategy/bindings/ClosedMemeTrade';
 import type { EquityPoint } from '../../src-tauri/crates/bcm-strategy/bindings/EquityPoint';
 import type { EventCatalystBias } from '../../src-tauri/crates/bcm-strategy/bindings/EventCatalystBias';
@@ -45,6 +46,12 @@ import type { SimulatedTrade } from '../../src-tauri/crates/bcm-strategy/binding
 import type { StrategyConfig } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyConfig';
 import type { StrategyPreset } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyPreset';
 import type { StrategyRiskConfig } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyRiskConfig';
+import type { TradeAttributionBucket } from '../../src-tauri/crates/bcm-strategy/bindings/TradeAttributionBucket';
+import type { TradeAttributionSummary } from '../../src-tauri/crates/bcm-strategy/bindings/TradeAttributionSummary';
+import type { TradeReviewExportFormat } from '../../src-tauri/crates/bcm-strategy/bindings/TradeReviewExportFormat';
+import type { TradeReviewExportKind } from '../../src-tauri/crates/bcm-strategy/bindings/TradeReviewExportKind';
+import type { TradeReviewExportResult } from '../../src-tauri/crates/bcm-strategy/bindings/TradeReviewExportResult';
+import type { WalkForwardSummary } from '../../src-tauri/crates/bcm-strategy/bindings/WalkForwardSummary';
 import type { AnomalyWsStatus } from '../../src-tauri/crates/bcm-binance/bindings/AnomalyWsStatus';
 import type { CoinPreferenceItem } from '../../src-tauri/crates/bcm-binance/bindings/CoinPreferenceItem';
 import type { FuturesMarketSnapshot } from '../../src-tauri/crates/bcm-binance/bindings/FuturesMarketSnapshot';
@@ -121,6 +128,7 @@ export type {
   AppUpdateProgress,
   AutoPosition,
   BacktestReport,
+  BacktestSegmentMetrics,
   BackupExportOptions,
   BackupExportResult,
   BackupImportMode,
@@ -209,10 +217,16 @@ export type {
   TickerTick,
   TimelineActionKind,
   TimelineNode,
+  TradeAttributionBucket,
+  TradeAttributionSummary,
+  TradeReviewExportFormat,
+  TradeReviewExportKind,
+  TradeReviewExportResult,
   TraderFullSnapshot,
   TraderPosition,
   TraderPositionsDelta,
   VoicePhoneProvider,
+  WalkForwardSummary,
   WatchedSquareCreatorRecord,
   WatchedTraderRecord,
   WatchTier,
@@ -337,6 +351,8 @@ export interface BcmBridge {
     limit?: number,
     risk?: StrategyRiskConfig,
     eventCatalyst?: EventCatalystConfig,
+    costMultiplier?: number,
+    walkForward?: boolean,
   ): Promise<BacktestReport>;
   compareStrategyPresets(
     symbol: string,
@@ -344,7 +360,14 @@ export interface BcmBridge {
     limit?: number,
     risk?: StrategyRiskConfig,
     eventCatalyst?: EventCatalystConfig,
+    costMultiplier?: number,
+    walkForward?: boolean,
   ): Promise<BacktestReport[]>;
+  exportTradeReview?(
+    kind: TradeReviewExportKind,
+    format: TradeReviewExportFormat,
+    backtestTrades?: SimulatedTrade[],
+  ): Promise<TradeReviewExportResult>;
   resetPaperPortfolio(initialCapitalUsdt: number): Promise<StrategyDashboardState>;
   triggerStrategyKillSwitch(): Promise<StrategyDashboardState>;
   testTestnetConnection(): Promise<TestChannelResult>;

@@ -2,5 +2,7 @@
 import type { EquityPoint } from "./EquityPoint";
 import type { SimulatedTrade } from "./SimulatedTrade";
 import type { StrategyPreset } from "./StrategyPreset";
+import type { TradeAttributionSummary } from "./TradeAttributionSummary";
+import type { WalkForwardSummary } from "./WalkForwardSummary";
 
-export type BacktestReport = { symbol: string, interval: string, preset: StrategyPreset, preset_label: string, high_risk: boolean, bar_count: number, initial_capital_usdt: number, final_equity_usdt: number, total_return_pct: number, max_drawdown_pct: number, win_rate_pct: number, profit_factor: number, sharpe_ratio: number, total_trades: number, liquidation_count: number, equity_curve: Array<EquityPoint>, trades: Array<SimulatedTrade>, };
+export type BacktestReport = { symbol: string, interval: string, preset: StrategyPreset, preset_label: string, high_risk: boolean, bar_count: number, initial_capital_usdt: number, final_equity_usdt: number, total_return_pct: number, max_drawdown_pct: number, win_rate_pct: number, profit_factor: number, sharpe_ratio: number, total_trades: number, liquidation_count: number, equity_curve: Array<EquityPoint>, trades: Array<SimulatedTrade>, cost_multiplier: number, walk_forward?: WalkForwardSummary, attribution?: TradeAttributionSummary, };

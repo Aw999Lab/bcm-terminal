@@ -33,13 +33,16 @@ use bcm_storage::{
 #[cfg(test)]
 use bcm_storage::platform_cipher_for_db;
 use bcm_strategy::{
-    chain_address_key, fetch_token_prices_usd_with_report_and_proxy,
-    fetch_token_prices_usd_with_report_proxy, normalize_chain_address,
-    run_backtest_with_spec_and_event, sample_sandbox_candidates,
-    scan_golden_dogs_with_report_and_proxy, scan_golden_dogs_with_report_proxy, BacktestReport,
-    EventCatalystConfig, ExecutionMode, GoldenDogCandidate, MemeSniperConfig, MemeSniperPortfolio,
-    MtmPriceFetchResult, PaperLedgerSnapshot, PaperPortfolio, RiskGuard, StrategyConfig,
-    StrategyPreset, StrategyRiskConfig, TestnetExecutor,
+    chain_address_key, compute_meme_trade_attribution, compute_trade_attribution,
+    export_alert_logs_review, export_meme_trades_review, export_simulated_trades_review,
+    fetch_token_prices_usd_with_report_and_proxy, fetch_token_prices_usd_with_report_proxy,
+    normalize_chain_address, run_backtest_with_options, sample_sandbox_candidates,
+    scan_golden_dogs_with_report_and_proxy, scan_golden_dogs_with_report_proxy,
+    AlertReviewRecord, BacktestOptions, BacktestReport, EventCatalystConfig, ExecutionMode,
+    GoldenDogCandidate, MemeSniperConfig, MemeSniperPortfolio, MtmPriceFetchResult,
+    PaperLedgerSnapshot, PaperPortfolio, RiskGuard, SimulatedTrade, StrategyConfig,
+    StrategyPreset, StrategyRiskConfig, TestnetExecutor, TradeAttributionSummary,
+    TradeReviewExportFormat, TradeReviewExportKind, TradeReviewExportResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -457,6 +460,9 @@ pub struct StrategyDashboardState {
     pub config: StrategyConfig,
     pub portfolio: PaperPortfolio,
     pub logs: Vec<StrategyLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub attribution: Option<TradeAttributionSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -470,6 +476,9 @@ pub struct MemeRadarDashboardState {
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub last_scan_ms: i64,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub attribution: Option<TradeAttributionSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1186,6 +1195,7 @@ pub struct AppCoreState {
     pub(crate) relaunch_dispatched: AtomicBool,
     pub(crate) last_ws_restart_ms: AtomicI64,
     pub worker_panic_count: AtomicU64,
+    pub sandbox_bridge: Arc<crate::sandbox_bridge::SandboxBridgeState>,
 }
 
 pub(crate) fn sanitize_db_error_summary(raw_err: &str) -> String {
@@ -2240,6 +2250,7 @@ impl AppCoreState {
             relaunch_dispatched: AtomicBool::new(false),
             last_ws_restart_ms: AtomicI64::new(now_ms),
             worker_panic_count: AtomicU64::new(0),
+            sandbox_bridge: Arc::new(crate::sandbox_bridge::SandboxBridgeState::new()),
         })
     }
 
@@ -2252,6 +2263,16 @@ impl AppCoreState {
 
     pub fn is_sandbox(&self) -> bool {
         self.sandbox.load(Ordering::SeqCst)
+    }
+
+    pub fn sandbox_data_dir(&self) -> Option<PathBuf> {
+        if !self.is_sandbox() {
+            return None;
+        }
+        self.db_path
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
     }
 
     pub fn get_runtime_profile_info(&self) -> RuntimeProfileInfo {
@@ -8988,10 +9009,12 @@ impl AppCoreState {
         if let Some(reason) = portfolio.circuit_breaker_reason.as_deref() {
             portfolio.circuit_breaker_reason = Some(sanitize_error_for_ui(reason));
         }
+        let attribution = Some(compute_trade_attribution(&portfolio.closed_trades));
         StrategyDashboardState {
             config: self.strategy_config.read().await.clone(),
             portfolio,
             logs: self.strategy_logs.read().await.iter().cloned().collect(),
+            attribution,
         }
     }
 
@@ -9698,6 +9721,31 @@ impl AppCoreState {
         risk: Option<StrategyRiskConfig>,
         event_catalyst: Option<EventCatalystConfig>,
     ) -> Result<BacktestReport, String> {
+        self.run_strategy_backtest_with_options_sync(
+            symbol,
+            interval,
+            preset,
+            limit,
+            risk,
+            event_catalyst,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_strategy_backtest_with_options_sync(
+        &self,
+        symbol: &str,
+        interval: &str,
+        preset: StrategyPreset,
+        limit: Option<usize>,
+        risk: Option<StrategyRiskConfig>,
+        event_catalyst: Option<EventCatalystConfig>,
+        cost_multiplier: Option<f64>,
+        walk_forward: Option<bool>,
+    ) -> Result<BacktestReport, String> {
         let (sym, int, bars, spec) =
             fetch_closed_backtest_bars_and_spec(self, symbol, interval, limit).await?;
         let (effective_risk, mut event_cfg) = {
@@ -9711,8 +9759,12 @@ impl AppCoreState {
         };
         // Historical backtests replay past K-lines, so do not silence signals with live pause switch.
         event_cfg.pause_before_macro_event = false;
+        let opts = BacktestOptions {
+            cost_multiplier: cost_multiplier.unwrap_or(1.0),
+            walk_forward: walk_forward.unwrap_or(true),
+        };
         tokio::task::spawn_blocking(move || {
-            run_backtest_with_spec_and_event(
+            run_backtest_with_options(
                 &sym,
                 int,
                 preset,
@@ -9720,6 +9772,7 @@ impl AppCoreState {
                 &effective_risk,
                 Some(&spec),
                 Some(&event_cfg),
+                opts,
             )
         })
         .await
@@ -9734,6 +9787,29 @@ impl AppCoreState {
         risk: Option<StrategyRiskConfig>,
         event_catalyst: Option<EventCatalystConfig>,
     ) -> Result<Vec<BacktestReport>, String> {
+        self.compare_strategy_presets_with_options_sync(
+            symbol,
+            interval,
+            limit,
+            risk,
+            event_catalyst,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compare_strategy_presets_with_options_sync(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: Option<usize>,
+        risk: Option<StrategyRiskConfig>,
+        event_catalyst: Option<EventCatalystConfig>,
+        cost_multiplier: Option<f64>,
+        walk_forward: Option<bool>,
+    ) -> Result<Vec<BacktestReport>, String> {
         let (sym, int, bars, spec) =
             fetch_closed_backtest_bars_and_spec(self, symbol, interval, limit).await?;
         let (effective_risk, mut event_cfg) = {
@@ -9746,11 +9822,15 @@ impl AppCoreState {
             (sanitized.risk, sanitized.event_catalyst)
         };
         event_cfg.pause_before_macro_event = false;
+        let opts = BacktestOptions {
+            cost_multiplier: cost_multiplier.unwrap_or(1.0),
+            walk_forward: walk_forward.unwrap_or(true),
+        };
         tokio::task::spawn_blocking(move || {
             StrategyPreset::all()
                 .iter()
                 .map(|&preset| {
-                    run_backtest_with_spec_and_event(
+                    run_backtest_with_options(
                         &sym,
                         int,
                         preset,
@@ -9758,12 +9838,65 @@ impl AppCoreState {
                         &effective_risk,
                         Some(&spec),
                         Some(&event_cfg),
+                        opts,
                     )
                 })
                 .collect()
         })
         .await
         .map_err(|e| format!("多策略对比回测任务异常: {e}"))
+    }
+
+    pub async fn export_trade_review_sync(
+        &self,
+        kind: TradeReviewExportKind,
+        format: TradeReviewExportFormat,
+        backtest_trades: Option<Vec<SimulatedTrade>>,
+    ) -> Result<TradeReviewExportResult, String> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_else(|_| "0".to_string());
+        match kind {
+            TradeReviewExportKind::StrategyClosedTrades => {
+                let trades = self.paper_portfolio.read().await.closed_trades.clone();
+                export_simulated_trades_review(&trades, "strategy-trades", format, &stamp)
+            }
+            TradeReviewExportKind::MemeClosedTrades => {
+                let trades = self.meme_sniper_portfolio.read().await.closed_trades.clone();
+                export_meme_trades_review(&trades, format, &stamp)
+            }
+            TradeReviewExportKind::BacktestTrades => {
+                let trades: Vec<SimulatedTrade> = backtest_trades
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(2_000)
+                    .collect();
+                export_simulated_trades_review(&trades, "backtest-trades", format, &stamp)
+            }
+            TradeReviewExportKind::AlertLogs => {
+                let storage = self.active_storage();
+                let alerts = tokio::task::spawn_blocking(move || {
+                    storage.list_alerts(1000).map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("读取告警复盘记录任务异常: {e}"))??;
+                let rows: Vec<AlertReviewRecord> = alerts
+                    .into_iter()
+                    .map(|rec| AlertReviewRecord {
+                        id: rec.event.id,
+                        category: format!("{:?}", rec.event.category),
+                        severity: format!("{:?}", rec.event.severity),
+                        symbol: rec.event.symbol.unwrap_or_default(),
+                        title: rec.event.title,
+                        summary: rec.event.summary,
+                        timestamp_ms: rec.event.timestamp_ms,
+                        delivered_channels: rec.delivered_channels,
+                    })
+                    .collect();
+                export_alert_logs_review(&rows, format, &stamp)
+            }
+        }
     }
 
     async fn write_meme_snapshot_to_storage(
@@ -9802,12 +9935,15 @@ impl AppCoreState {
     }
 
     pub async fn get_meme_radar_dashboard_state(&self) -> MemeRadarDashboardState {
+        let portfolio = self.meme_sniper_portfolio.read().await.clone();
+        let attribution = Some(compute_meme_trade_attribution(&portfolio.closed_trades));
         MemeRadarDashboardState {
             config: self.meme_sniper_config.read().await.clone(),
-            portfolio: self.meme_sniper_portfolio.read().await.clone(),
+            portfolio,
             candidates: self.meme_candidates.read().await.clone(),
             last_scan_ms: *self.meme_last_scan_ms.read().await,
             last_error: self.meme_last_error.read().await.clone(),
+            attribution,
         }
     }
 
@@ -10359,6 +10495,7 @@ pub async fn save_strategy_config(
     sanitize_ui_result(state.save_strategy_config_sync(config).await)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn run_strategy_backtest(
     symbol: String,
@@ -10367,15 +10504,27 @@ pub async fn run_strategy_backtest(
     limit: Option<usize>,
     risk: Option<StrategyRiskConfig>,
     event_catalyst: Option<EventCatalystConfig>,
+    cost_multiplier: Option<f64>,
+    walk_forward: Option<bool>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<BacktestReport, String> {
     sanitize_ui_result(
         state
-            .run_strategy_backtest_sync(&symbol, &interval, preset, limit, risk, event_catalyst)
+            .run_strategy_backtest_with_options_sync(
+                &symbol,
+                &interval,
+                preset,
+                limit,
+                risk,
+                event_catalyst,
+                cost_multiplier,
+                walk_forward,
+            )
             .await,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn compare_strategy_presets(
     symbol: String,
@@ -10383,11 +10532,35 @@ pub async fn compare_strategy_presets(
     limit: Option<usize>,
     risk: Option<StrategyRiskConfig>,
     event_catalyst: Option<EventCatalystConfig>,
+    cost_multiplier: Option<f64>,
+    walk_forward: Option<bool>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<BacktestReport>, String> {
     sanitize_ui_result(
         state
-            .compare_strategy_presets_sync(&symbol, &interval, limit, risk, event_catalyst)
+            .compare_strategy_presets_with_options_sync(
+                &symbol,
+                &interval,
+                limit,
+                risk,
+                event_catalyst,
+                cost_multiplier,
+                walk_forward,
+            )
+            .await,
+    )
+}
+
+#[tauri::command]
+pub async fn export_trade_review(
+    kind: TradeReviewExportKind,
+    format: TradeReviewExportFormat,
+    backtest_trades: Option<Vec<SimulatedTrade>>,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<TradeReviewExportResult, String> {
+    sanitize_ui_result(
+        state
+            .export_trade_review_sync(kind, format, backtest_trades)
             .await,
     )
 }
@@ -10592,6 +10765,24 @@ pub async fn open_mobile_notification_settings(
 ) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
     use tauri_plugin_bcm_android::BcmAndroidExt;
     sanitize_ui_result(app.bcm_android().open_notification_settings().await)
+}
+
+#[tauri::command]
+pub fn sandbox_bridge_reply(
+    id: String,
+    ok: bool,
+    value: Option<serde_json::Value>,
+    error: Option<String>,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<(), String> {
+    if !state.is_sandbox() {
+        return Err("禁止在非沙箱模式下调用沙箱测试桥".to_string());
+    }
+    let _ = state.sandbox_bridge.complete_reply(
+        &id,
+        crate::sandbox_bridge::BridgeEvalReply { ok, value, error },
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -11419,6 +11610,7 @@ mod tests {
                 daily_max_drawdown_pct: 80.0,
                 max_open_positions: 20,
                 initial_capital_usdt: 2_000.0,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -13326,6 +13518,7 @@ mod tests {
             risk_per_trade_pct: 2.0,
             daily_max_drawdown_pct: 5.0,
             max_open_positions: 2,
+            ..Default::default()
         };
         let report = state
             .run_strategy_backtest_sync(

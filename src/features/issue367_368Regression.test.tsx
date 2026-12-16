@@ -291,6 +291,7 @@ describe('Issues #367 & #368 regressions: responsive SVGs, IME/modifier guards, 
       liquidation_count: 0,
       high_risk: false,
       trades: [],
+      cost_multiplier: 1,
       equity_curve: [{ timestamp_ms: 1796425200000, equity_usdt: 1000, drawdown_pct: 0 }],
     };
 

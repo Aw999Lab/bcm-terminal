@@ -121,8 +121,10 @@ try {
 
 $sandboxProc = Get-SandboxProcess -RepoRoot $RepoRoot -Port $Port
 $sandboxPid = if ($sandboxProc) { [int]$sandboxProc.Id } else { 0 }
+$isMacHost = ($PSVersionTable.PSVersion.Major -ge 6) -and [bool]$IsMacOS
+$bridgeListening = $isMacHost -and (Test-SandboxBridgeListening -Port $Port -RepoRoot $RepoRoot)
 
-if ((-not $isWinHost) -and (-not $cdpListening)) {
+if ((-not $isWinHost) -and (-not $cdpListening) -and (-not $bridgeListening)) {
     [ordered]@{
         status   = "cdp-unsupported"
         platform = if ($IsMacOS) { "macos" } elseif ($IsLinux) { "linux" } else { "unix" }

@@ -416,8 +416,10 @@ try {
         } catch {
             $cdpListening = $false
         }
-        if ((-not $isWinHost) -and (-not $cdpListening)) {
-            Write-Warning "Native macOS WKWebView / Linux WebKitGTK does not expose Chromium CDP; marking run cdp-unsupported without filing issues."
+        $isMacHost = ($PSVersionTable.PSVersion.Major -ge 6) -and [bool]$IsMacOS
+        $bridgeListening = $isMacHost -and (Test-SandboxBridgeListening -Port $Port -RepoRoot $RepoRoot)
+        if ((-not $isWinHost) -and (-not $cdpListening) -and (-not $bridgeListening)) {
+            Write-Warning "Native macOS WKWebView / Linux WebKitGTK does not expose Chromium CDP and sandbox bridge is unavailable; marking run cdp-unsupported without filing issues."
             $cdpUnsupReport = [ordered]@{
                 runId = $RunId
                 version = $targetTag
@@ -510,7 +512,8 @@ try {
         }
     }
 
-    Write-Host "==> [3/4] Running full UI scenarios over CDP (port $Port)..." -ForegroundColor Cyan
+    $driverLabel = if (($PSVersionTable.PSVersion.Major -ge 6) -and [bool]$IsMacOS -and (Test-SandboxBridgeListening -Port $Port -RepoRoot $RepoRoot)) { "sandbox-bridge" } else { "cdp" }
+    Write-Host "==> [3/4] Running full UI scenarios via $driverLabel (port $Port)..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {
         & $nodePath (Join-Path $PSScriptRoot "run-scenarios.mjs") --port $Port --out $RunDir --version $targetTag

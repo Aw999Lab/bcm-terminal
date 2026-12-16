@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core';
+import { connectBridgePage, probeSandboxBridge } from './sandbox-bridge.mjs';
 
 export async function connectMainPage(port = 9333, timeoutMs = 15000, options = {}) {
   const endpoint = `http://127.0.0.1:${port}`;
@@ -8,6 +9,19 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000, options = 
   let lastErr = null;
 
   while (Date.now() < deadline) {
+    try {
+      const bridgeProbe = await probeSandboxBridge(port, {
+        token: options?.token || '',
+        timeoutMs: 1200,
+        includeDom: true,
+      });
+      if (bridgeProbe && bridgeProbe.windowReady && bridgeProbe.summary?.rootTextLength > 0) {
+        return await connectBridgePage(port, Math.max(2000, deadline - Date.now()), options);
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+
     try {
       const browser = await chromium.connectOverCDP(endpoint, { timeout: 5000 });
       const pages = browser.contexts().flatMap((ctx) => ctx.pages());

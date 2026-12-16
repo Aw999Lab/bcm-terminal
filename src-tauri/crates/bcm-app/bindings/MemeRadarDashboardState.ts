@@ -2,5 +2,6 @@
 import type { GoldenDogCandidate } from "./GoldenDogCandidate";
 import type { MemeSniperConfig } from "./MemeSniperConfig";
 import type { MemeSniperPortfolio } from "./MemeSniperPortfolio";
+import type { TradeAttributionSummary } from "./TradeAttributionSummary";
 
-export type MemeRadarDashboardState = { config: MemeSniperConfig, portfolio: MemeSniperPortfolio, candidates: Array<GoldenDogCandidate>, last_scan_ms: number, last_error: string | null, };
+export type MemeRadarDashboardState = { config: MemeSniperConfig, portfolio: MemeSniperPortfolio, candidates: Array<GoldenDogCandidate>, last_scan_ms: number, last_error: string | null, attribution?: TradeAttributionSummary, };

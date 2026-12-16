@@ -2,5 +2,6 @@
 import type { PaperPortfolio } from "./PaperPortfolio";
 import type { StrategyConfig } from "./StrategyConfig";
 import type { StrategyLogEntry } from "./StrategyLogEntry";
+import type { TradeAttributionSummary } from "./TradeAttributionSummary";
 
-export type StrategyDashboardState = { config: StrategyConfig, portfolio: PaperPortfolio, logs: Array<StrategyLogEntry>, };
+export type StrategyDashboardState = { config: StrategyConfig, portfolio: PaperPortfolio, logs: Array<StrategyLogEntry>, attribution?: TradeAttributionSummary, };
