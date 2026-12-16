@@ -810,12 +810,6 @@ impl OsKeyringBackend for LinuxSecretServiceBackend {
         _db_path: &std::path::Path,
         key: &[u8; 32],
     ) -> Result<(), String> {
-        type SecretStruct = (
-            zbus::zvariant::OwnedObjectPath,
-            Vec<u8>,
-            Vec<u8>,
-            String,
-        );
         let conn = zbus::blocking::Connection::session()
             .map_err(|e| format!("D-Bus session unavailable: {e}"))?;
         let session = Self::open_plain_session(&conn)?;
