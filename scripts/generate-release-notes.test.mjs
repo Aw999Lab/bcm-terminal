@@ -403,4 +403,24 @@ describe('generate-release-notes', () => {
       ),
     ).toThrow();
   });
+
+  it('filters breaking internal commits (!:) and mixed internal prefixes while preserving user-facing feat,ui commits (#613)', () => {
+    const notes = buildReleaseNotes({
+      tag: 'v0.5.38',
+      commits: [
+        { sha: '1111111', subject: 'chore(release)!: 同步主版本变更' },
+        { sha: '2222222', subject: 'ui,docs: 更新审美画布与子系统文档' },
+        { sha: '3333333', subject: 'fix,ci: 修复门禁与流程脚本' },
+        { sha: '4444444', subject: 'fix(ci)!: 破坏性流水线重构' },
+        { sha: '5555555', subject: 'feat,ui(strategy): 增强第6套策略提示与可控扩池' },
+        { sha: '6666666', subject: 'fix(ui): 修复深色主题面板对齐' },
+      ],
+    });
+    expect(notes).not.toContain('同步主版本变更');
+    expect(notes).not.toContain('更新审美画布与子系统文档');
+    expect(notes).not.toContain('修复门禁与流程脚本');
+    expect(notes).not.toContain('破坏性流水线重构');
+    expect(notes).toContain('增强第6套策略提示与可控扩池');
+    expect(notes).toContain('修复深色主题面板对齐');
+  });
 });

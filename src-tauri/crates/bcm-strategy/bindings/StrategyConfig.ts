@@ -5,4 +5,4 @@ import type { ExecutionMode } from "./ExecutionMode";
 import type { StrategyPreset } from "./StrategyPreset";
 import type { StrategyRiskConfig } from "./StrategyRiskConfig";
 
-export type StrategyConfig = { auto_enabled: boolean, mode: ExecutionMode, preset: StrategyPreset, symbols: Array<string>, interval: string, risk: StrategyRiskConfig, ai_filter: AiFilterConfig, event_catalyst: EventCatalystConfig, };
+export type StrategyConfig = { auto_enabled: boolean, mode: ExecutionMode, preset: StrategyPreset, symbols: Array<string>, interval: string, risk: StrategyRiskConfig, ai_filter: AiFilterConfig, event_catalyst: EventCatalystConfig, dynamic_radar_enabled: boolean, };

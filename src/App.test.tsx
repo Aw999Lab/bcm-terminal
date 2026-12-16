@@ -602,6 +602,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
           bias: 'Neutral',
           pause_before_macro_event: false,
         },
+        dynamic_radar_enabled: true,
       },
       portfolio: {
         initial_capital_usdt: 1000,
@@ -777,6 +778,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
           bias: 'Neutral',
           pause_before_macro_event: false,
         },
+        dynamic_radar_enabled: true,
       },
       portfolio: {
         initial_capital_usdt: cap,
@@ -817,6 +819,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
           bias: 'Neutral',
           pause_before_macro_event: false,
         },
+        dynamic_radar_enabled: true,
       },
       portfolio: {
         initial_capital_usdt: 1000,

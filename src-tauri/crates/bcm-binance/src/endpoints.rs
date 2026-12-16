@@ -1670,7 +1670,6 @@ pub struct ProxyHttpClients {
     pub primary: reqwest::Client,
     pub fallback: Option<reqwest::Client>,
     prefer_fallback: Arc<AtomicBool>,
-    #[cfg(test)]
     skip_loopback_fallback: bool,
 }
 
@@ -1858,7 +1857,6 @@ impl ProxyHttpClients {
             primary,
             fallback,
             prefer_fallback: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
             skip_loopback_fallback: !explicit_proxy_url,
         })
     }
@@ -1870,7 +1868,6 @@ impl ProxyHttpClients {
             primary: client,
             fallback: None,
             prefer_fallback: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
             skip_loopback_fallback: true,
         }
     }
@@ -1894,13 +1891,9 @@ impl ProxyHttpClients {
     }
 
     fn active_fallback_client(&self, url: &str) -> Option<&reqwest::Client> {
-        #[cfg(test)]
-        let skip_loopback = self.skip_loopback_fallback;
-        #[cfg(not(test))]
-        let skip_loopback = true;
         self.fallback
             .as_ref()
-            .filter(|_| !skip_loopback || !is_loopback_url(url))
+            .filter(|_| !self.skip_loopback_fallback || !is_loopback_url(url))
     }
 
     fn can_retry_error(policy: FallbackPolicy, err: &reqwest::Error) -> bool {
@@ -1992,6 +1985,60 @@ impl ProxyHttpClients {
             .await
     }
 
+    /// Sends an idempotent `GET` request with `DirectFirstAuto` fallback on transport error
+    /// or any status code in `retry_statuses` (e.g., `403`, `451`, `429`), updating `prefer_fallback`
+    /// when the alternate route succeeds with a non-retryable status.
+    pub async fn get_with_status_fallback(
+        &self,
+        url: &str,
+        retry_statuses: &[u16],
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let fb_opt = self.active_fallback_client(url);
+        let (first_client, second_client, next_prefer) =
+            if self.prefer_fallback.load(Ordering::Acquire) {
+                if let Some(fb) = fb_opt {
+                    (fb, Some(&self.primary), false)
+                } else {
+                    (&self.primary, None, true)
+                }
+            } else {
+                (&self.primary, fb_opt, true)
+            };
+
+        match first_client.get(url).send().await {
+            Ok(resp) => {
+                if retry_statuses.contains(&resp.status().as_u16()) {
+                    if let Some(second) = second_client {
+                        match second.get(url).send().await {
+                            Ok(r2) => {
+                                if !retry_statuses.contains(&r2.status().as_u16()) {
+                                    self.prefer_fallback.store(next_prefer, Ordering::Release);
+                                }
+                                return Ok(r2);
+                            }
+                            Err(_) => return Ok(resp),
+                        }
+                    }
+                }
+                Ok(resp)
+            }
+            Err(first_err) => {
+                if let Some(second) = second_client {
+                    return match second.get(url).send().await {
+                        Ok(r2) => {
+                            if !retry_statuses.contains(&r2.status().as_u16()) {
+                                self.prefer_fallback.store(next_prefer, Ordering::Release);
+                            }
+                            Ok(r2)
+                        }
+                        Err(second_err) => Err(second_err),
+                    };
+                }
+                Err(first_err)
+            }
+        }
+    }
+
     /// Fetches plain text (e.g. GitHub release manifest JSON) with optional `DirectFirstAuto`
     /// fallback on transport error or non-success HTTP status, never bypassing `CustomProxy`.
     pub async fn get_text_with_fallback(&self, url: &str) -> Result<String, BinanceNetError> {
@@ -2056,15 +2103,19 @@ impl ProxyHttpClients {
     }
 }
 
-/// Thread-safe cached `ProxyHttpClients` slot that reuses HTTP connection pools across calls
-/// and rebuilds only when `ProxyMode`, OS/env system proxy signature, or timeout changes.
+/// Thread-safe cached `ProxyHttpClients` pool that reuses HTTP connection pools across calls
+/// (preserving up to 4 distinct timeout buckets per `(ProxyMode, system_proxy_sig)` so callers
+/// with different timeouts do not evict each other) and rebuilds only when `ProxyMode`, OS/env
+/// system proxy signature, or an uncached timeout is requested.
 #[derive(Debug)]
 pub struct SharedProxyHttpClient {
-    slot: StdRwLock<Option<(u64, ProxyHttpClients)>>,
+    slots: StdRwLock<Vec<(u64, ProxyHttpClients)>>,
     last_sys_sig_probe: std::sync::Mutex<Option<(Instant, Option<String>)>>,
     proxy_check_interval: Duration,
     #[cfg(test)]
     os_probe_count: AtomicU64,
+    #[cfg(test)]
+    build_count: AtomicU64,
 }
 
 impl Default for SharedProxyHttpClient {
@@ -2074,13 +2125,17 @@ impl Default for SharedProxyHttpClient {
 }
 
 impl SharedProxyHttpClient {
+    const MAX_TIMEOUT_BUCKETS: usize = 4;
+
     pub const fn new() -> Self {
         Self {
-            slot: StdRwLock::new(None),
+            slots: StdRwLock::new(Vec::new()),
             last_sys_sig_probe: std::sync::Mutex::new(None),
             proxy_check_interval: Duration::from_secs(3),
             #[cfg(test)]
             os_probe_count: AtomicU64::new(0),
+            #[cfg(test)]
+            build_count: AtomicU64::new(0),
         }
     }
 
@@ -2114,11 +2169,11 @@ impl SharedProxyHttpClient {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 let has_slot = self
-                    .slot
+                    .slots
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-                    .is_some_and(|(ms, c)| *ms == timeout_ms && c.proxy_mode() == proxy_mode);
+                    .iter()
+                    .any(|(ms, c)| *ms == timeout_ms && c.proxy_mode() == proxy_mode);
                 if has_slot {
                     probe_guard.as_ref().and_then(|(at, sig)| {
                         (at.elapsed() < self.proxy_check_interval).then(|| sig.clone())
@@ -2145,11 +2200,12 @@ impl SharedProxyHttpClient {
             }
         };
         {
-            let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
-            if let Some((cached_ms, ref clients)) = *guard {
-                if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
-                    return Ok(clients.clone());
-                }
+            let guard = self.slots.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, clients)) = guard
+                .iter()
+                .find(|(ms, c)| *ms == timeout_ms && c.matches(proxy_mode, current_sig.as_deref()))
+            {
+                return Ok(clients.clone());
             }
         }
         let mode_owned = proxy_mode.clone();
@@ -2166,13 +2222,17 @@ impl SharedProxyHttpClient {
         })
         .await
         .map_err(|e| BinanceNetError::Transport(format!("初始化网络客户端任务异常: {e}")))??;
-        let mut guard = self.slot.write().unwrap_or_else(|p| p.into_inner());
-        if let Some((cached_ms, ref clients)) = *guard {
-            if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
-                return Ok(clients.clone());
-            }
+        let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|(_, c)| c.matches(proxy_mode, current_sig.as_deref()));
+        if let Some((_, clients)) = guard.iter().find(|(ms, _)| *ms == timeout_ms) {
+            return Ok(clients.clone());
         }
-        *guard = Some((timeout_ms, next.clone()));
+        #[cfg(test)]
+        self.build_count.fetch_add(1, Ordering::SeqCst);
+        if guard.len() >= Self::MAX_TIMEOUT_BUCKETS {
+            guard.remove(0);
+        }
+        guard.push((timeout_ms, next.clone()));
         Ok(next)
     }
 
@@ -2185,11 +2245,12 @@ impl SharedProxyHttpClient {
     ) -> Result<ProxyHttpClients, BinanceNetError> {
         let timeout_ms = timeout.as_millis() as u64;
         {
-            let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
-            if let Some((cached_ms, ref clients)) = *guard {
-                if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
-                    return Ok(clients.clone());
-                }
+            let guard = self.slots.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, clients)) = guard
+                .iter()
+                .find(|(ms, c)| *ms == timeout_ms && c.matches(proxy_mode, current_sig.as_deref()))
+            {
+                return Ok(clients.clone());
             }
         }
         let next = ProxyHttpClients::build_with_sys_sig(
@@ -2199,13 +2260,17 @@ impl SharedProxyHttpClient {
             user_agent,
             false,
         )?;
-        let mut guard = self.slot.write().unwrap_or_else(|p| p.into_inner());
-        if let Some((cached_ms, ref clients)) = *guard {
-            if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
-                return Ok(clients.clone());
-            }
+        let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|(_, c)| c.matches(proxy_mode, current_sig.as_deref()));
+        if let Some((_, clients)) = guard.iter().find(|(ms, _)| *ms == timeout_ms) {
+            return Ok(clients.clone());
         }
-        *guard = Some((timeout_ms, next.clone()));
+        #[cfg(test)]
+        self.build_count.fetch_add(1, Ordering::SeqCst);
+        if guard.len() >= Self::MAX_TIMEOUT_BUCKETS {
+            guard.remove(0);
+        }
+        guard.push((timeout_ms, next.clone()));
         Ok(next)
     }
 }
@@ -4219,6 +4284,52 @@ mod proxy_client_tests {
             )
             .expect("rebuild c");
         assert_ne!(a.proxy_mode(), c.proxy_mode());
+
+        // Alternating timeouts (e.g. 3s vs 6s) must stay cached in separate buckets without eviction
+        let _ = shared
+            .get_or_build(
+                &ProxyMode::CustomProxy {
+                    url: "http://127.0.0.1:17891".into(),
+                },
+                Duration::from_secs(3),
+                None,
+            )
+            .expect("build 3s");
+        let _ = shared
+            .get_or_build(
+                &ProxyMode::CustomProxy {
+                    url: "http://127.0.0.1:17891".into(),
+                },
+                Duration::from_secs(6),
+                None,
+            )
+            .expect("build 6s");
+        let builds_after_both = shared.build_count.load(Ordering::SeqCst);
+        for _ in 0..4 {
+            let _ = shared
+                .get_or_build(
+                    &ProxyMode::CustomProxy {
+                        url: "http://127.0.0.1:17891".into(),
+                    },
+                    Duration::from_secs(3),
+                    None,
+                )
+                .expect("reuse 3s");
+            let _ = shared
+                .get_or_build(
+                    &ProxyMode::CustomProxy {
+                        url: "http://127.0.0.1:17891".into(),
+                    },
+                    Duration::from_secs(6),
+                    None,
+                )
+                .expect("reuse 6s");
+        }
+        assert_eq!(
+            shared.build_count.load(Ordering::SeqCst),
+            builds_after_both,
+            "alternating 3s and 6s timeouts must not evict each other"
+        );
     }
 
     #[tokio::test]

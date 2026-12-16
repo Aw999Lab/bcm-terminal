@@ -220,35 +220,91 @@ try {
         Write-Host "==> [4/6] SKIP cargo test (-SkipRust / -Fast)" -ForegroundColor Yellow
         Write-Host "==> [5/6] SKIP cargo clippy (-SkipRust / -Fast)" -ForegroundColor Yellow
     } else {
+        $cratesDir = Join-Path (Join-Path $RepoRoot "src-tauri") "crates"
+        $scopedCrates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $isWorkspaceScope = $rustScopeArgs -contains "--workspace"
+        if (-not $isWorkspaceScope) {
+            for ($idx = 0; $idx -lt $rustScopeArgs.Count - 1; $idx++) {
+                if ($rustScopeArgs[$idx] -eq "-p") {
+                    [void]$scopedCrates.Add($rustScopeArgs[$idx + 1])
+                }
+            }
+        }
+        $getScopedBindings = {
+            Get-ChildItem -Path $cratesDir -Filter "*.ts" -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.Directory.Name -eq "bindings" -and
+                    ($isWorkspaceScope -or $scopedCrates.Contains($_.Directory.Parent.Name))
+                }
+        }
+
         $bindingsBefore = @{}
-        Get-ChildItem -Path (Join-Path (Join-Path $RepoRoot "src-tauri") "crates") -Filter "*.ts" -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Directory.Name -eq "bindings" } |
-            ForEach-Object { $bindingsBefore[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
-
-        Write-Host ("==> [4/6] cargo test ({0})" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan
-        cargo test --manifest-path src-tauri/Cargo.toml @rustScopeArgs
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-        $bindingsAfter = @{}
-        Get-ChildItem -Path (Join-Path (Join-Path $RepoRoot "src-tauri") "crates") -Filter "*.ts" -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Directory.Name -eq "bindings" } |
-            ForEach-Object { $bindingsAfter[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
-
-        $driftedBindings = @()
-        foreach ($k in $bindingsAfter.Keys) {
-            if (-not $bindingsBefore.ContainsKey($k) -or $bindingsBefore[$k] -ne $bindingsAfter[$k]) {
-                $driftedBindings += $k
+        $bindingsBackupDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bcm-bindings-bak-" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $bindingsBackupDir | Out-Null
+        $bindingsRestored = $false
+        $bindingsVerified = $false
+        $restoreBindings = {
+            if ($bindingsRestored) { return }
+            foreach ($entry in $bindingsBefore.GetEnumerator()) {
+                $destDir = Split-Path -Parent $entry.Key
+                if (-not (Test-Path -LiteralPath $destDir)) {
+                    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+                }
+                Copy-Item -LiteralPath $entry.Value.BackupPath -Destination $entry.Key -Force
             }
+            $script:bindingsRestored = $true
         }
-        foreach ($k in $bindingsBefore.Keys) {
-            if (-not $bindingsAfter.ContainsKey($k)) {
-                $driftedBindings += $k
+
+        try {
+            & $getScopedBindings | ForEach-Object {
+                $relKey = $_.FullName.Substring($cratesDir.Length).TrimStart('\', '/').Replace('\', '__').Replace('/', '__')
+                $bakPath = Join-Path $bindingsBackupDir $relKey
+                Copy-Item -LiteralPath $_.FullName -Destination $bakPath -Force
+                $bindingsBefore[$_.FullName] = @{
+                    Hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+                    BackupPath = $bakPath
+                }
+                Remove-Item -LiteralPath $_.FullName -Force
             }
-        }
-        if ($driftedBindings.Count -gt 0) {
-            Write-Host "TS-RS BINDINGS DRIFT DETECTED during cargo test (re-run typecheck and commit updated bindings/*.ts):" -ForegroundColor Red
-            $driftedBindings | Sort-Object | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
-            exit 1
+
+            Write-Host ("==> [4/6] cargo test ({0})" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan
+            cargo test --manifest-path src-tauri/Cargo.toml @rustScopeArgs
+            $cargoTestExit = $LASTEXITCODE
+            if ($cargoTestExit -ne 0) {
+                & $restoreBindings
+                exit $cargoTestExit
+            }
+
+            $bindingsAfter = @{}
+            & $getScopedBindings | ForEach-Object {
+                $bindingsAfter[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+            }
+
+            $driftedBindings = @()
+            foreach ($k in $bindingsAfter.Keys) {
+                if (-not $bindingsBefore.ContainsKey($k) -or $bindingsBefore[$k].Hash -ne $bindingsAfter[$k]) {
+                    $driftedBindings += $k
+                }
+            }
+            foreach ($k in $bindingsBefore.Keys) {
+                if (-not $bindingsAfter.ContainsKey($k)) {
+                    $driftedBindings += $k
+                }
+            }
+            if ($driftedBindings.Count -gt 0) {
+                & $restoreBindings
+                Write-Host "TS-RS BINDINGS DRIFT DETECTED during cargo test (re-run typecheck and commit updated bindings/*.ts, or remove stale bindings):" -ForegroundColor Red
+                $driftedBindings | Sort-Object | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+                exit 1
+            }
+            $bindingsVerified = $true
+        } finally {
+            if (-not $bindingsVerified) {
+                & $restoreBindings
+            }
+            if (Test-Path -LiteralPath $bindingsBackupDir) {
+                Remove-Item -LiteralPath $bindingsBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
 
         Write-Host ("==> [5/6] cargo clippy ({0}) -- -D warnings" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan

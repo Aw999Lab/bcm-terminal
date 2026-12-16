@@ -577,6 +577,11 @@ pub fn run_backtest_with_spec_and_event(
     let mut prev_equity = initial;
     let mut equity_before_last_bar = initial;
     let mut last_valid_price: Option<f64> = None;
+    let warmup_bars = if preset == StrategyPreset::LiquiditySweepStructure {
+        21
+    } else {
+        52
+    };
     let precomputed = PrecomputedIndicators::new(bars);
 
     for i in 0..bars.len() {
@@ -1081,7 +1086,7 @@ pub fn run_backtest_with_spec_and_event(
         if dd_pct > max_dd_pct {
             max_dd_pct = dd_pct;
         }
-        if i >= 52 && prev_equity > 0.0 {
+        if i >= warmup_bars && prev_equity > 0.0 {
             bar_returns.push((end_equity - prev_equity) / prev_equity);
         }
         equity_before_last_bar = prev_equity;
@@ -2481,6 +2486,35 @@ mod tests {
         assert!(
             micro_short_be > 0.0 && micro_short_be < micro_entry,
             "micro-price short BE stop ({micro_short_be}) must stay < entry ({micro_entry})"
+        );
+    }
+
+    #[test]
+    fn test_liquidity_sweep_backtest_records_trades_and_sharpe_below_52_bars() {
+        let mut bars = Vec::new();
+        for i in 0..21 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 900_000, base, base + 1.0, 98.5, base + 0.1);
+            b.volume = 100.0;
+            bars.push(b);
+        }
+        let mut sweep_low = make_bar(21 * 900_000, 98.8, 99.6, 97.2, 99.3);
+        sweep_low.volume = 180.0;
+        bars.push(sweep_low);
+        for i in 22..32 {
+            let p = 99.5 + ((i - 22) as f64) * 0.8;
+            let mut b = make_bar(i * 900_000, p - 0.3, p + 0.5, p - 0.4, p);
+            b.volume = 110.0;
+            bars.push(b);
+        }
+
+        let risk = StrategyRiskConfig::default();
+        let rep = run_backtest("NEWUSDT", "15m", StrategyPreset::LiquiditySweepStructure, &bars, &risk);
+        assert!(rep.total_trades >= 1, "expected >= 1 trade in 32-bar LiquiditySweep backtest");
+        assert!(
+            rep.sharpe_ratio.is_finite() && rep.sharpe_ratio != 0.0,
+            "expected non-zero sharpe_ratio from bars 21..31, got {}",
+            rep.sharpe_ratio
         );
     }
 }

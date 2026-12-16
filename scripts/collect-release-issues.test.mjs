@@ -291,4 +291,37 @@ describe('collect-release-issues', () => {
     expect(ghCalls[0]).toContain('--slurp');
     expect(ghCalls[0].join(' ')).not.toContain('--limit 500');
   });
+
+  it('paginates merged PR numbers across >100 items and filters unmerged closed PRs (#613)', async () => {
+    const { queryRecentMergedPrNumbersViaGh } = await import('./collect-release-issues.mjs');
+    const page1 = Array.from({ length: 100 }, (_, idx) => ({
+      number: 700 - idx,
+      merged_at: idx === 0 ? null : '2026-12-15T10:00:00Z',
+    }));
+    const page2 = [
+      { number: 599, merged_at: '2026-12-14T10:00:00Z' },
+      { number: 598, merged_at: null },
+      { number: 597, merged_at: '2026-12-14T09:00:00Z' },
+    ];
+    const ghCalls = [];
+    const runGh = vi.fn((args) => {
+      ghCalls.push(args);
+      if (/[?&]page=1(?:&|$)/.test(args[1])) return JSON.stringify(page1);
+      if (/[?&]page=2(?:&|$)/.test(args[1])) return JSON.stringify(page2);
+      return JSON.stringify([]);
+    });
+
+    const res = queryRecentMergedPrNumbersViaGh({
+      repo: 'Aw999Lab/bcm-terminal',
+      perPage: 100,
+      runGh,
+    });
+    expect(res.ok).toBe(true);
+    expect(ghCalls).toHaveLength(2);
+    expect(res.prNumbers).toHaveLength(101);
+    expect(res.prNumbers).not.toContain(700);
+    expect(res.prNumbers).toContain(599);
+    expect(res.prNumbers).not.toContain(598);
+    expect(res.prNumbers).toContain(597);
+  });
 });

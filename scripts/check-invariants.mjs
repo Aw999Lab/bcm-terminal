@@ -914,7 +914,7 @@ export function collectInvariantViolations(repoRoot) {
         const setupArg = prodApp.slice(openParen + 1, closeParen);
         if (setupArg.includes('{')) {
           const asyncRanges = findRustAsyncRanges(setupArg);
-          const spawnRe = /\btokio::spawn\s*\(/g;
+          const spawnRe = /\btokio::(?:task::)?spawn(?:_blocking)?\s*\(/g;
           let spm;
           while ((spm = spawnRe.exec(setupArg)) !== null) {
             if (isInAnyRange(spm.index, asyncRanges)) continue;
@@ -922,7 +922,7 @@ export function collectInvariantViolations(repoRoot) {
               appFile,
               rawApp,
               openParen + 1 + spm.index,
-              'Bare `tokio::spawn(` inside `.setup(...)` panics without a reactor; use `tauri::async_runtime::spawn`.',
+              'Bare `tokio::spawn(` / `tokio::task::spawn(` / `tokio::spawn_blocking(` inside `.setup(...)` panics without a reactor; use `tauri::async_runtime::spawn` or `spawn_blocking`.',
             );
           }
           for (const call of extractRustCallsInBlock(setupArg, asyncRanges)) {
@@ -945,7 +945,7 @@ export function collectInvariantViolations(repoRoot) {
       const asyncRanges = findRustAsyncRanges(def.bodySlice);
       const enterGuardOffset = entered ? 0 : findTopLevelEnterGuardOffset(def.bodySlice);
 
-      const spawnRe = /\btokio::spawn\s*\(/g;
+      const spawnRe = /\btokio::(?:task::)?spawn(?:_blocking)?\s*\(/g;
       let spm;
       while ((spm = spawnRe.exec(def.bodySlice)) !== null) {
         if (isInAnyRange(spm.index, asyncRanges)) continue;
@@ -954,7 +954,7 @@ export function collectInvariantViolations(repoRoot) {
           def.rsFile,
           def.rawRs,
           def.bodyStart + spm.index,
-          `Sync helper \`${def.fnName}\` reachable from \`.setup(...)\` invokes bare \`tokio::spawn(\` before entering Tauri's async runtime.`,
+          `Sync helper \`${def.fnName}\` reachable from \`.setup(...)\` invokes bare \`tokio::spawn\`/\`spawn_blocking\` before entering Tauri's async runtime.`,
         );
       }
 
@@ -965,60 +965,75 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 3. Persistent strategy Config/Settings/Portfolio/Snapshot/Deserialize-State structs require #[serde(default)]
-  const strategySrcDir = path.join(cratesDir, 'bcm-strategy', 'src');
-  for (const file of listFilesRec(strategySrcDir, (_f, n) => n.endsWith('.rs'))) {
-    const raw = fs.readFileSync(file, 'utf8');
-    const clean = maskRustCfgTestItems(stripCommentsAndStringsPreservingLines(raw));
-    const lines = clean.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const structMatch = lines[i].match(
-        /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b/,
-      );
-      if (!structMatch) continue;
-      const structName = structMatch[1];
-      let k = i - 1;
-      const attrLines = [];
-      let bracketDepth = 0;
-      while (k >= 0) {
-        const line = lines[k];
-        const trimmed = line.trim();
-        if (!trimmed) {
-          k--;
-          continue;
-        }
-        if (bracketDepth > 0) {
-          attrLines.unshift(line);
-          for (let c = line.length - 1; c >= 0; c--) {
-            if (line[c] === ']') bracketDepth++;
-            else if (line[c] === '[') bracketDepth = Math.max(0, bracketDepth - 1);
+  // 3. Persistent Config/Settings/Portfolio/Snapshot/Nested-Record/Deserialize-State structs require #[serde(default)]
+  const persistedCrateTargets = [
+    { crateName: 'bcm-strategy', nestedRe: /^(?:AutoPosition|PaperMemePosition|ClosedMemeTrade|SimulatedTrade)$/ },
+    { crateName: 'bcm-core', nestedRe: /^(?:TraderPosition)$/ },
+    { crateName: 'bcm-anomaly', nestedRe: /^(?:PriceAlertRule)$/ },
+    { crateName: 'bcm-binance', nestedRe: /^(?:TraderFullSnapshot)$/ },
+    { crateName: 'bcm-storage', nestedRe: null },
+  ];
+  for (const { crateName, nestedRe } of persistedCrateTargets) {
+    const crateSrcDir = path.join(cratesDir, crateName, 'src');
+    for (const file of listFilesRec(crateSrcDir, (_f, n) => n.endsWith('.rs'))) {
+      const raw = fs.readFileSync(file, 'utf8');
+      const clean = maskRustCfgTestItems(stripCommentsAndStringsPreservingLines(raw));
+      const lines = clean.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const structMatch = lines[i].match(
+          /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b/,
+        );
+        if (!structMatch) continue;
+        const structName = structMatch[1];
+        let k = i - 1;
+        const attrLines = [];
+        let bracketDepth = 0;
+        while (k >= 0) {
+          const line = lines[k];
+          const trimmed = line.trim();
+          if (!trimmed) {
+            k--;
+            continue;
           }
-          k--;
-          continue;
-        }
-        if (trimmed.startsWith('#') || trimmed.endsWith(']')) {
-          attrLines.unshift(line);
-          for (let c = line.length - 1; c >= 0; c--) {
-            if (line[c] === ']') bracketDepth++;
-            else if (line[c] === '[') bracketDepth = Math.max(0, bracketDepth - 1);
+          if (bracketDepth > 0) {
+            attrLines.unshift(line);
+            for (let c = line.length - 1; c >= 0; c--) {
+              if (line[c] === ']') bracketDepth++;
+              else if (line[c] === '[') bracketDepth = Math.max(0, bracketDepth - 1);
+            }
+            k--;
+            continue;
           }
-          k--;
-          continue;
+          if (trimmed.startsWith('#') || trimmed.endsWith(']')) {
+            attrLines.unshift(line);
+            for (let c = line.length - 1; c >= 0; c--) {
+              if (line[c] === ']') bracketDepth++;
+              else if (line[c] === '[') bracketDepth = Math.max(0, bracketDepth - 1);
+            }
+            k--;
+            continue;
+          }
+          break;
         }
-        break;
-      }
-      const header = attrLines.join('\n');
-      const isConfigLike = /(?:Config|Settings|Portfolio|Snapshot)$/.test(structName);
-      const isDeserializedState =
-        /State$/.test(structName) && /\bDeserialize\b/.test(header);
-      if (!isConfigLike && !isDeserializedState) continue;
-      if (!/#\s*\[\s*serde\([^\]]*\bdefault\b/.test(header)) {
-        violations.push({
-          rule: 'strategy-config-serde-default',
-          file: rel(repoRoot, file),
-          line: i + 1,
-          message: `Persistent struct must declare #[serde(default)] for backward-compatible SQLite deserialization: ${lines[i].trim()}`,
-        });
+        const header = attrLines.join('\n');
+        const derivesSerde = /\b(?:Serialize|Deserialize)\b/.test(header);
+        const derivesDeserialize = /\bDeserialize\b/.test(header);
+        const isConfigLike =
+          derivesSerde &&
+          (/(?:Config|Settings|Portfolio)$/.test(structName) ||
+            (crateName === 'bcm-strategy' && /Snapshot$/.test(structName)));
+        const isNestedPersisted =
+          derivesDeserialize && Boolean(nestedRe && nestedRe.test(structName));
+        const isDeserializedState = derivesDeserialize && /State$/.test(structName);
+        if (!isConfigLike && !isNestedPersisted && !isDeserializedState) continue;
+        if (!/#\s*\[\s*serde\([^\]]*\bdefault\b/.test(header)) {
+          violations.push({
+            rule: 'strategy-config-serde-default',
+            file: rel(repoRoot, file),
+            line: i + 1,
+            message: `Persistent struct must declare #[serde(default)] for backward-compatible SQLite deserialization: ${lines[i].trim()}`,
+          });
+        }
       }
     }
   }
@@ -1136,9 +1151,116 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373, #408, #413, #472)
-  const criticalIpcPattern =
-    /(?:\b(?:defaultBridge|bridge)\s*(?:\?\s*\.\s*|\.\s*)\w+\b|\b(?:invoke|listen)\s*(?:<|\()|\b(?:refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay|onDerivativesOverviewUpdated|onFuturesMarkPriceUpdate|onFuturesKlineUpdate|onFuturesDepthUpdate|onFuturesTradeTick|getFuturesWsStatus|onFuturesWsStatus|onFuturesMarketBackfill|onStrategyStateUpdated|onPollerSyncStatus|getEndpointHealth|checkAppUpdate|installAppUpdate|onAppUpdateProgress|getRuntimeProfile|getStrategyState|getMemeRadarState|onMemeRadarUpdated|onElfAnomalyEvent|onLiquidationTick|onAnomalyWsStatus|onSquareNewPost|openExternalUrl|getTraderSnapshot)\b)/;
+  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373, #408, #413, #472, #601)
+  const bridgeMethodNames = new Set([
+    'refreshSecrets',
+    'subscribeFuturesMarket',
+    'getSettings',
+    'saveSettings',
+    'resetCorruptSettingsAndUnlock',
+    'saveSecret',
+    'saveSecretsBatch',
+    'getSecretStatus',
+    'testChannel',
+    'testCoinGlassApiKey',
+    'probeEndpoints',
+    'getEndpointHealth',
+    'listAlerts',
+    'triggerDemoAlert',
+    'dismissOverlay',
+    'getInitialTicks',
+    'onTickerBatch',
+    'onAlertEvent',
+    'onAlertToastSilentUpdate',
+    'queryCopyLobby',
+    'getCachedCopyLobby',
+    'getTraderSnapshot',
+    'getCachedTraderSnapshots',
+    'listWatchedTraders',
+    'upsertWatchedTrader',
+    'removeWatchedTrader',
+    'onTraderSnapshotUpdated',
+    'onTraderPositionsDelta',
+    'getDerivativesOverview',
+    'listElfAnomalies',
+    'getAnomalyRuleConfig',
+    'getAnomalyWsStatus',
+    'saveAnomalyRuleConfig',
+    'resetCorruptAnomalyConfigAndUnlock',
+    'listPriceAlertRules',
+    'upsertPriceAlertRule',
+    'deletePriceAlertRule',
+    'onElfAnomalyEvent',
+    'onLiquidationTick',
+    'onAnomalyWsStatus',
+    'onDerivativesOverviewUpdated',
+    'onPollerSyncStatus',
+    'getFuturesMarketSnapshot',
+    'getFuturesWsStatus',
+    'onFuturesKlineUpdate',
+    'onFuturesDepthUpdate',
+    'onFuturesTradeTick',
+    'onFuturesMarkPriceUpdate',
+    'onFuturesWsStatus',
+    'onFuturesMarketBackfill',
+    'onFuturesMarketBackfillError',
+    'querySquareFeed',
+    'getSquareComments',
+    'listWatchedSquareCreators',
+    'upsertWatchedSquareCreator',
+    'removeWatchedSquareCreator',
+    'listSquareBookmarks',
+    'toggleSquareBookmark',
+    'listCachedSquarePosts',
+    'onSquareNewPost',
+    'getPersonalAccountSnapshot',
+    'comparePersonalWithTrader',
+    'checkAppUpdate',
+    'installAppUpdate',
+    'onAppUpdateProgress',
+    'getRuntimeProfile',
+    'retryOpenPersistentDb',
+    'getStrategyState',
+    'saveStrategyConfig',
+    'runStrategyBacktest',
+    'compareStrategyPresets',
+    'resetPaperPortfolio',
+    'triggerStrategyKillSwitch',
+    'testTestnetConnection',
+    'onStrategyStateUpdated',
+    'getMemeRadarState',
+    'saveMemeSniperConfig',
+    'scanGoldenDogsNow',
+    'paperSnipeGoldenDog',
+    'closePaperMemePosition',
+    'resetPaperMemePortfolio',
+    'onMemeRadarUpdated',
+    'openExternalUrl',
+    'getMobileMonitoringStatus',
+    'requestMobileNotificationPermission',
+    'setMobileBackgroundService',
+    'openMobileBatteryOptimizationSettings',
+    'openMobileNotificationSettings',
+    'onMobileMonitoringStatus',
+    'onAndroidNotificationStatus',
+    'onSettingsUpdated',
+    'onOverlayJumpSymbol',
+  ]);
+  const bridgeTypesPath = path.join(srcDir, 'bridge', 'types.ts');
+  if (fs.existsSync(bridgeTypesPath)) {
+    const typesText = fs.readFileSync(bridgeTypesPath, 'utf8');
+    const ifaceMatch = typesText.match(/export\s+interface\s+BcmBridge\s*\{([\s\S]*?)^\}/m);
+    if (ifaceMatch) {
+      const methodRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\??\s*\(/gm;
+      let mm;
+      while ((mm = methodRe.exec(ifaceMatch[1])) !== null) {
+        bridgeMethodNames.add(mm[1]);
+      }
+    }
+  }
+  const criticalIpcPattern = new RegExp(
+    `(?:\\b(?:defaultBridge|bridge)\\s*(?:\\?\\s*\\.\\s*|\\.\\s*)\\w+\\b|\\b(?:invoke|listen)\\s*(?:<|\\()|\\b(?:${Array.from(bridgeMethodNames).join('|')})\\b)`,
+  );
 
   for (const file of listFilesRec(
     srcDir,
@@ -1244,11 +1366,16 @@ export function collectInvariantViolations(repoRoot) {
     const hasPictureColorScheme = pictureBlocks.some((m) =>
       /prefers-color-scheme\s*:\s*(light|dark)/i.test(m[0]),
     );
-    const allImgRe = /<img[^>]+src=["'](\.\/docs\/screenshots\/[^"']+\.png)["'][^>]*>/gi;
+    const allImgRe = /<img[^>]+src=["']((?:\.\/)?docs\/screenshots\/[^"']+\.png)["'][^>]*>/gi;
     let imgMatch;
     while ((imgMatch = allImgRe.exec(readmeText)) !== null) {
       screenshotImgs.push({ src: imgMatch[1], index: imgMatch.index });
     }
+    const mdImgRe = /!\[[^\]]*\]\(((?:\.\/)?docs\/screenshots\/[^)\s"']+\.png)(?:\s+["'][^"']*["'])?\)/gi;
+    while ((imgMatch = mdImgRe.exec(readmeText)) !== null) {
+      screenshotImgs.push({ src: imgMatch[1], index: imgMatch.index });
+    }
+    screenshotImgs.sort((a, b) => a.index - b.index);
     if (hasPictureColorScheme && pictureBlocks.length < screenshotImgs.length) {
       violations.push({
         rule: 'readme-screenshot-theme-consistency',

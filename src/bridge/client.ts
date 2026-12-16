@@ -439,9 +439,9 @@ const rawDefaultBridge: BcmBridge = {
     return () => {};
   },
 
-  async getDerivativesOverview(symbol: string, period = '5m') {
+  async getDerivativesOverview(symbol: string, period = '5m', force = false) {
     if (isTauriRuntime()) {
-      return invoke<DerivativesOverview>('get_derivatives_overview', { symbol, period });
+      return invoke<DerivativesOverview>('get_derivatives_overview', { symbol, period, force });
     }
     const { buildDemoDerivativesOverview } = await loadDemoFixtures();
     return buildDemoDerivativesOverview(symbol, period);
@@ -893,6 +893,7 @@ const rawDefaultBridge: BcmBridge = {
       .filter(Boolean);
     const safeConfig: StrategyConfig = {
       ...structuredClone(config),
+      dynamic_radar_enabled: config.dynamic_radar_enabled ?? true,
       symbols: normalizedSymbols.length > 0 ? normalizedSymbols : [...baseState.config.symbols],
       risk: {
         ...config.risk,

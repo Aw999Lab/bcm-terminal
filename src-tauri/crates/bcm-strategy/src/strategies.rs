@@ -185,24 +185,36 @@ pub fn evaluate_signal_at_with_mode(
     pyramid_count: u32,
     event_cfg: Option<&EventCatalystConfig>,
 ) -> StrategySignal {
-    if bars.is_empty() || end_idx >= bars.len() || end_idx < 52 {
+    let min_warmup = if preset == StrategyPreset::LiquiditySweepStructure {
+        21
+    } else {
+        52
+    };
+    if bars.is_empty() || end_idx >= bars.len() || end_idx < min_warmup {
         return hold(MarketRegime::Warmup, "K线样本不足，等待预热");
     }
 
     let prefix = &bars[..=end_idx];
-    let closes: Vec<f64> = prefix.iter().map(|b| b.close).collect();
-    let ema20_vec = ema_series(&closes, 20);
-    let ema50_vec = ema_series(&closes, 50);
     let atr_vec = atr_series(prefix, 14);
-    let rsi_vec = rsi_series(prefix, 14);
-
-    let (Some(ema20), Some(ema50), Some(atr), Some(rsi)) = (
-        ema20_vec[end_idx],
-        ema50_vec[end_idx],
-        atr_vec[end_idx],
-        rsi_vec[end_idx],
-    ) else {
+    let Some(atr) = atr_vec[end_idx] else {
         return hold(MarketRegime::Warmup, "指标计算预热中");
+    };
+    let (ema20, ema50, rsi) = if preset == StrategyPreset::LiquiditySweepStructure {
+        let px = bars[end_idx].close;
+        (px, px, 50.0)
+    } else {
+        let closes: Vec<f64> = prefix.iter().map(|b| b.close).collect();
+        let ema20_vec = ema_series(&closes, 20);
+        let ema50_vec = ema_series(&closes, 50);
+        let rsi_vec = rsi_series(prefix, 14);
+        let (Some(e20), Some(e50), Some(r)) = (
+            ema20_vec[end_idx],
+            ema50_vec[end_idx],
+            rsi_vec[end_idx],
+        ) else {
+            return hold(MarketRegime::Warmup, "指标计算预热中");
+        };
+        (e20, e50, r)
     };
     let adx = adx_at(prefix, end_idx, 14)
         .filter(|v| v.is_finite())
@@ -264,16 +276,29 @@ pub fn evaluate_signal_with_indicators_and_mode(
     pyramid_count: u32,
     event_cfg: Option<&EventCatalystConfig>,
 ) -> StrategySignal {
-    if bars.is_empty() || end_idx >= bars.len() || end_idx < 52 {
+    let min_warmup = if preset == StrategyPreset::LiquiditySweepStructure {
+        21
+    } else {
+        52
+    };
+    if bars.is_empty() || end_idx >= bars.len() || end_idx < min_warmup {
         return hold(MarketRegime::Warmup, "K线样本不足，等待预热");
     }
-    let (Some(ema20), Some(ema50), Some(atr), Some(rsi)) = (
-        indicators.ema20.get(end_idx).copied().flatten(),
-        indicators.ema50.get(end_idx).copied().flatten(),
-        indicators.atr14.get(end_idx).copied().flatten(),
-        indicators.rsi14.get(end_idx).copied().flatten(),
-    ) else {
+    let Some(atr) = indicators.atr14.get(end_idx).copied().flatten() else {
         return hold(MarketRegime::Warmup, "指标计算预热中");
+    };
+    let (ema20, ema50, rsi) = if preset == StrategyPreset::LiquiditySweepStructure {
+        let px = bars[end_idx].close;
+        (px, px, 50.0)
+    } else {
+        let (Some(e20), Some(e50), Some(r)) = (
+            indicators.ema20.get(end_idx).copied().flatten(),
+            indicators.ema50.get(end_idx).copied().flatten(),
+            indicators.rsi14.get(end_idx).copied().flatten(),
+        ) else {
+            return hold(MarketRegime::Warmup, "指标计算预热中");
+        };
+        (e20, e50, r)
     };
     let adx = indicators
         .adx14
@@ -1716,5 +1741,41 @@ mod tests {
             ulp_tp < ulp_2r,
             "ULP fallback short TP ({ulp_tp}) must remain strictly beyond 2R ({ulp_2r})"
         );
+    }
+
+    #[test]
+    fn test_liquidity_sweep_evaluates_after_21_bar_warmup_without_ema50_delay() {
+        let mut bars = Vec::new();
+        for i in 0..21 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 60_000, base, base + 1.0, 98.5, base + 0.1);
+            b.volume = 100.0;
+            bars.push(b);
+        }
+        let mut sweep_low_bar = make_bar(21 * 60_000, 98.8, 99.6, 97.2, 99.3);
+        sweep_low_bar.volume = 180.0;
+        bars.push(sweep_low_bar);
+
+        let sig_point = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            21,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig_point.action, SignalAction::OpenLong);
+        let pre = PrecomputedIndicators::new(&bars);
+        let sig_pre = evaluate_signal_with_indicators(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            21,
+            &pre,
+            None,
+            0.0,
+            0,
+            None,
+        );
+        assert_eq!(sig_pre, sig_point);
     }
 }

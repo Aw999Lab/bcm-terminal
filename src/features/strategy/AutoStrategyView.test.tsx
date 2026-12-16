@@ -904,4 +904,48 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
     expect(formatShortDateTime(9e15)).toBe('--');
     expect(formatShortDateTime(Number.NaN)).toBe('--');
   });
+
+  it('exposes LiquiditySweepStructure dynamic radar toggle & 21-bar warmup span (#599)', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const baseReports = await defaultBridge.compareStrategyPresets('BTCUSDT', '15m', 240);
+    const saveStrategyConfig = vi.fn().mockImplementation(async (cfg) => ({
+      ...baseState,
+      config: cfg,
+    }));
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+      compareStrategyPresets: vi.fn().mockResolvedValue(
+        baseReports.map((r) => ({ ...r, bar_count: 240 })),
+      ),
+      saveStrategyConfig,
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    // Switching to LiquiditySweepStructure exposes dynamic_radar_enabled toggle (default true)
+    const presetSelect = await screen.findByLabelText('主执行策略预设');
+    await user.selectOptions(presetSelect, 'LiquiditySweepStructure');
+    const radarCheckbox = screen.getByLabelText('启用第6套策略全市场动态选币扩池') as HTMLInputElement;
+    expect(radarCheckbox.checked).toBe(true);
+    await user.click(radarCheckbox);
+    expect(radarCheckbox.checked).toBe(false);
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+    await waitFor(() => {
+      expect(saveStrategyConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          preset: 'LiquiditySweepStructure',
+          dynamic_radar_enabled: false,
+        }),
+      );
+    });
+
+    // Backtest comparison shows 52-bar warmup for EMA presets and 21-bar warmup for LiquiditySweepStructure
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
+    expect(await screen.findByText(/指标预热 52 根 · 有效评估 188 根/)).toBeInTheDocument();
+    await user.click(screen.getByRole('row', { name: /裸K结构 · 流动性扫损/ }));
+    expect(await screen.findByText(/指标预热 21 根 · 有效评估 219 根/)).toBeInTheDocument();
+  }, 15000);
 });
