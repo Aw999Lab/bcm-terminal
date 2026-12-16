@@ -368,4 +368,172 @@ describe('Issue #303 plain-language HelpTips, .dashed-lbl coverage & unified nam
     expect(screen.queryByText(/通知总线/)).not.toBeInTheDocument();
     expect(screen.queryByText(/基线校准/)).not.toBeInTheDocument();
   }, 15000);
+
+  it('(#570 & #551) adds sizer/strategy/meme/detail HelpTips, unifies terminology, and slices long detail/square lists', async () => {
+    const user = userEvent.setup();
+    const { MemeRadarTab } = await import('./strategy/MemeRadarTab');
+    const { formatCloseReasonZh } = await import('./strategy/strategyLabels');
+
+    expect(formatCloseReasonZh('StopLoss')).toBe('触发硬止损平仓');
+    expect(formatCloseReasonZh('PrincipalOut2x')).toBe('翻倍出本留利润');
+    expect(formatCloseReasonZh('2R 减半保本')).toBe('2R 减半保本');
+
+    // 1) FuturesWorkspaceView with 0 watchedTraders shows 止损幅度假设 HelpTip & top 去添加带单员 CTA (no misleading 全仓/动态)
+    const mkt = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+    const deriv = await defaultBridge.getDerivativesOverview('BTCUSDT', '5m');
+    const futView = render(
+      <FuturesWorkspaceView
+        bridge={{
+          ...defaultBridge,
+          getFuturesMarketSnapshot: vi.fn().mockResolvedValue(mkt),
+          getDerivativesOverview: vi.fn().mockResolvedValue(deriv),
+          subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+          onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
+          onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+          onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+        }}
+        settings={await defaultBridge.getSettings()}
+        activeSymbol="BTCUSDT"
+        onChangeSymbol={vi.fn()}
+        tickMap={{}}
+        alertHistory={[]}
+        watchedTraders={[]}
+        traderSnapshots={{}}
+        benchmarkTraderId={null}
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={deriv}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="watched_positions"
+        onChangeBottomTab={vi.fn()}
+        onNavigateData={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('演示估算 · 1.00x')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '去添加带单员' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '解释：价格反向止损幅度' }));
+    expect(screen.getByRole('tooltip')).toHaveTextContent(/价格反向波动/);
+    futView.unmount();
+
+    // 2) AutoStrategyView exposes HelpTips for all 4 hard risk controls & maps close_reason
+    const stratState = await defaultBridge.getStrategyState();
+    stratState.portfolio.closed_trades = [
+      {
+        id: 't1',
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 0.01,
+        leverage: 5,
+        entry_price: 90_000,
+        exit_price: 89_000,
+        pnl_usdt: -10,
+        pnl_pct: -1,
+        fee_usdt: 0.5,
+        opened_at_ms: 1_796_000_000_000,
+        closed_at_ms: 1_796_000_100_000,
+        close_reason: 'StopLoss',
+      },
+    ];
+    const stratView = render(
+      <AutoStrategyView
+        bridge={{
+          ...defaultBridge,
+          getStrategyState: vi.fn().mockResolvedValue(stratState),
+          getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+        }}
+      />,
+    );
+    expect(await screen.findByRole('button', { name: '解释：每笔交易最大止损比例' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '解释：允许开仓最高杠杆倍数' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '解释：当日回撤自动熔断阈值' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '解释：允许同时持有仓位上限' })).toBeInTheDocument();
+    expect(screen.getByText('触发硬止损平仓')).toBeInTheDocument();
+    stratView.unmount();
+
+    // 3) MemeRadarTab exposes 最高 FDV HelpTip
+    const memeState = await defaultBridge.getMemeRadarState();
+    const memeView = render(<MemeRadarTab bridge={defaultBridge} initialCache={{ state: memeState, updatedAtMs: Date.now() }} />);
+    expect(await screen.findByRole('button', { name: '解释：最高全稀释估值 (FDV)' })).toBeInTheDocument();
+    memeView.unmount();
+
+    // 4) LeadTraderDetailView distinguishes moving vs historical entry price HelpTips & progressively slices 60 orders
+    const bigSnap = makeDetailSnapshot();
+    bigSnap.recent_orders = Array.from({ length: 60 }, (_, idx) => ({
+      symbol: idx === 59 ? 'ORDER60USDT' : 'BTCUSDT',
+      side: 'BUY',
+      position_side: 'LONG',
+      executed_qty: 0.1,
+      avg_price: 95_000,
+      total_pnl: 0,
+      order_time_ms: 1_796_450_900_000 - idx * 1000,
+      order_update_time_ms: 1_796_450_900_000 - idx * 1000,
+    }));
+    const detailView = render(
+      <LeadTraderDetailView
+        snapshot={bigSnap}
+        timeRange="30D"
+        onChangeTimeRange={vi.fn()}
+        watchedRecord={undefined}
+        onUpsertWatch={vi.fn().mockResolvedValue(undefined)}
+        onRemoveWatch={vi.fn().mockResolvedValue(undefined)}
+        onBack={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: '解释：当前移动开仓均价' })).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /仓位历史记录/ }));
+    expect(screen.getByRole('button', { name: '解释：历史开仓参考均价' })).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /最新操作记录/ }));
+    expect(screen.queryByText('ORDER60USDT')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '展开更多成交明细（剩余 20 条）' }));
+    expect(screen.getByText('ORDER60USDT')).toBeInTheDocument();
+    detailView.unmount();
+
+    // 5) SquareView slices long visiblePosts (>36) and expands on click
+    const manyPosts = Array.from({ length: 42 }, (_, idx) => ({
+      id: `sq-win-${idx}`,
+      card_type: 'BUZZ_SHORT',
+      is_long_article: false,
+      title: null,
+      body: idx === 41 ? 'WINDOW_POST_42_MARKER' : `广场快讯 #${idx + 1}`,
+      author_id: `a-${idx}`,
+      username: `u${idx}`,
+      author_name: `博主${idx}`,
+      author_avatar: null,
+      author_verified: false,
+      author_verification_type: 0,
+      published_at_sec: 1_796_450_900 - idx * 60,
+      images: [],
+      coin_tags: [],
+      hashtags: [],
+      futures_share: null,
+      quoted_post: null,
+      like_count: 1,
+      comment_count: 0,
+      share_count: 0,
+      source_url: 'https://www.binance.com/zh-CN/square/post/1',
+    }));
+    const sqView = render(
+      <SquareView
+        bridge={{
+          ...defaultBridge,
+          querySquareFeed: vi.fn().mockResolvedValue({ posts: manyPosts, has_more: false }),
+        }}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('广场快讯 #1')).toBeInTheDocument();
+    expect(screen.queryByText(/WINDOW_POST_42_MARKER/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '展开更多本地动态（剩余 6 条）' }));
+    expect(screen.getByText(/WINDOW_POST_42_MARKER/)).toBeInTheDocument();
+    sqView.unmount();
+  }, 15000);
 });

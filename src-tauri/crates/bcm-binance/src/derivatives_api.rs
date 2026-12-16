@@ -106,7 +106,9 @@ pub struct DerivativesHttpPool {
     detector: SystemProxyDetector,
     cg_clients: Result<ProxyHttpClients, String>,
     cg_cache: CoinGlassCache,
+    cg_inflight: Arc<tokio::sync::Mutex<()>>,
     funding_info_cache: FundingInfoCache,
+    funding_info_inflight: Arc<tokio::sync::Mutex<()>>,
     clock: Arc<FuturesServerClock>,
 }
 
@@ -129,7 +131,9 @@ impl DerivativesHttpPool {
             detector,
             cg_clients,
             cg_cache: new_cg_cache(),
+            cg_inflight: Arc::new(tokio::sync::Mutex::new(())),
             funding_info_cache: Arc::new(RwLock::new(None)),
+            funding_info_inflight: Arc::new(tokio::sync::Mutex::new(())),
             clock: Arc::new(FuturesServerClock::new()),
         }
     }
@@ -206,6 +210,7 @@ impl DerivativesHttpPool {
             self.funding_info_cache.clone(),
             self.clock.clone(),
         )
+        .with_inflight_locks(self.cg_inflight.clone(), self.funding_info_inflight.clone())
     }
 
     pub fn matches_proxy_mode_and_sig(
@@ -259,6 +264,7 @@ impl DerivativesHttpPool {
             self.funding_info_cache.clone(),
             clock,
         )
+        .with_inflight_locks(self.cg_inflight.clone(), self.funding_info_inflight.clone())
     }
 
     pub fn cg_cache(&self) -> &CoinGlassCache {
@@ -297,7 +303,9 @@ pub struct DerivativesClient {
     pool: Arc<EndpointPool>,
     cg_clients: Result<ProxyHttpClients, String>,
     cg_cache: CoinGlassCache,
+    cg_inflight: Arc<tokio::sync::Mutex<()>>,
     funding_info_cache: FundingInfoCache,
+    funding_info_inflight: Arc<tokio::sync::Mutex<()>>,
     clock: Arc<FuturesServerClock>,
 }
 
@@ -338,9 +346,21 @@ impl DerivativesClient {
             pool,
             cg_clients,
             cg_cache,
+            cg_inflight: Arc::new(tokio::sync::Mutex::new(())),
             funding_info_cache,
+            funding_info_inflight: Arc::new(tokio::sync::Mutex::new(())),
             clock,
         }
+    }
+
+    pub fn with_inflight_locks(
+        mut self,
+        cg_inflight: Arc<tokio::sync::Mutex<()>>,
+        funding_info_inflight: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
+        self.cg_inflight = cg_inflight;
+        self.funding_info_inflight = funding_info_inflight;
+        self
     }
 
     pub fn server_now_ms(&self) -> i64 {
@@ -367,16 +387,44 @@ impl DerivativesClient {
     }
 
     async fn try_get_or_fetch_funding_intervals(&self, now_ms: i64) -> Option<HashMap<String, u32>> {
-        let stale_fallback = {
-            let guard = self.funding_info_cache.read().await;
+        struct CacheRead {
+            fresh: Option<HashMap<String, u32>>,
+            stale: Option<HashMap<String, u32>>,
+        }
+        let read_cache = |guard: &Option<(i64, HashMap<String, u32>)>| -> CacheRead {
             if let Some((cached_at, map)) = guard.as_ref() {
                 if !map.is_empty() && now_ms.saturating_sub(*cached_at) <= FUNDING_INFO_CACHE_TTL_MS {
-                    return Some(map.clone());
+                    return CacheRead {
+                        fresh: Some(map.clone()),
+                        stale: Some(map.clone()),
+                    };
                 }
-                (!map.is_empty()).then(|| map.clone())
-            } else {
-                None
+                return CacheRead {
+                    fresh: None,
+                    stale: (!map.is_empty()).then(|| map.clone()),
+                };
             }
+            CacheRead {
+                fresh: None,
+                stale: None,
+            }
+        };
+
+        {
+            let guard = self.funding_info_cache.read().await;
+            if let Some(fresh) = read_cache(&guard).fresh {
+                return Some(fresh);
+            }
+        }
+
+        let _inflight_guard = self.funding_info_inflight.lock().await;
+        let stale_fallback = {
+            let guard = self.funding_info_cache.read().await;
+            let res = read_cache(&guard);
+            if let Some(fresh) = res.fresh {
+                return Some(fresh);
+            }
+            res.stale
         };
 
         let root = match self.pool.get_json("/fapi/v1/fundingInfo").await {
@@ -542,6 +590,16 @@ impl DerivativesClient {
             return Err("请先配置 CoinGlass API Key".to_string());
         }
 
+        if !bypass_cache {
+            let guard = self.cg_cache.read().await;
+            if let Some((cached_at, map)) = guard.as_ref() {
+                if now_ms.saturating_sub(*cached_at) <= 25_000 {
+                    return Ok(map.clone());
+                }
+            }
+        }
+
+        let _cg_inflight_guard = self.cg_inflight.lock().await;
         if !bypass_cache {
             let guard = self.cg_cache.read().await;
             if let Some((cached_at, map)) = guard.as_ref() {
@@ -2508,6 +2566,76 @@ mod tests {
             (ov.fetched_at_ms - server_now_ms).abs() < 10_000,
             "overview.fetched_at_ms must align with server UTC ({server_now_ms}), got {}",
             ov.fetched_at_ms
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_547_singleflight_funding_info_and_coinglass_cold_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let funding_hits = Arc::new(AtomicUsize::new(0));
+        let cg_hits = Arc::new(AtomicUsize::new(0));
+        let funding_hits_srv = funding_hits.clone();
+        let cg_hits_srv = cg_hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let fh = funding_hits_srv.clone();
+                let ch = cg_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = if first.contains("/fapi/v1/fundingInfo") {
+                        fh.fetch_add(1, Ordering::SeqCst);
+                        r#"[{"symbol":"BTCUSDT","fundingIntervalHours":8},{"symbol":"ETHUSDT","fundingIntervalHours":8}]"#.to_string()
+                    } else if first.contains("/api/futures/liquidation/v2/coin-list") {
+                        ch.fetch_add(1, Ordering::SeqCst);
+                        r#"{"code":"0","data":[{"symbol":"BTC","longVolUsd1h":100.0,"shortVolUsd1h":200.0}]}"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+        let futs: Vec<_> = (0..6)
+            .map(|_| client.try_get_or_fetch_funding_intervals(100_000))
+            .collect();
+        let results = futures_util::future::join_all(futs).await;
+        assert!(results.iter().all(|r| r.as_ref().is_some_and(|m| m.get("BTCUSDT") == Some(&8))));
+        assert_eq!(
+            funding_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent cold fundingInfo lookups must coalesce into 1 upstream request"
+        );
+
+        let base = format!("http://{addr}");
+        let cg_futs: Vec<_> = (0..6)
+            .map(|_| client.fetch_coinglass_1h_liq_map_with_base(&base, "cg_test", 100_000, false))
+            .collect();
+        let cg_results = futures_util::future::join_all(cg_futs).await;
+        assert!(cg_results.iter().all(|r| r.as_ref().is_ok_and(|m| m.get("BTC") == Some(&(100.0, 200.0)))));
+        assert_eq!(
+            cg_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent cold CoinGlass lookups must coalesce into 1 upstream request"
         );
         srv.abort();
     }

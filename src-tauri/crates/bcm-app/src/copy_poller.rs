@@ -624,8 +624,8 @@ struct TraderPollJob {
     trader: WatchedTraderRecord,
     cached_snap: Option<TraderFullSnapshot>,
     needs_full: bool,
-    mark_prices: HashMap<String, f64>,
-    reference_prices: HashMap<String, f64>,
+    mark_prices: Arc<HashMap<String, f64>>,
+    reference_prices: Arc<HashMap<String, f64>>,
     poll_started: i64,
     poll_timeout: Option<Duration>,
 }
@@ -982,11 +982,13 @@ async fn run_copy_tier_poller_with_options(
         let current_network_epoch = state.network_epoch();
         if current_network_epoch != observed_network_epoch {
             observed_network_epoch = current_network_epoch;
-            // Drop old JoinSet immediately so already-completed stale-epoch outcomes cannot drain in the new epoch.
+            // Abort & drop old JoinSet immediately so stale-epoch outcomes cannot drain in the new epoch.
+            join_set.abort_all();
             join_set = tokio::task::JoinSet::new();
             in_flight_ids.clear();
             in_flight_tasks.clear();
             last_polled.clear();
+            last_full_hydration.clear();
         }
 
         while let Some(res) = join_set.try_join_next() {
@@ -1256,6 +1258,8 @@ async fn run_copy_tier_poller_with_options(
             state.snapshot_mark_prices(),
             state.snapshot_reference_prices()
         );
+        let mark_prices = Arc::new(mark_prices);
+        let reference_prices = Arc::new(reference_prices);
         let poll_epoch = state.network_epoch();
         if poll_epoch != observed_network_epoch {
             continue;
@@ -1276,8 +1280,8 @@ async fn run_copy_tier_poller_with_options(
                     trader,
                     cached_snap,
                     needs_full,
-                    mark_prices: mark_prices.clone(),
-                    reference_prices: reference_prices.clone(),
+                    mark_prices: Arc::clone(&mark_prices),
+                    reference_prices: Arc::clone(&reference_prices),
                     poll_started,
                     poll_timeout: poll_timeout_override,
                 },
@@ -2699,6 +2703,126 @@ mod tests {
         assert!(
             !did_persist,
             "SQLite write failure must return did_persist=false so last_db_persisted cooldown is NOT refreshed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_576_copy_poller_network_epoch_bump_forces_full_hydration() {
+        use bcm_binance::EndpointPool;
+        use bcm_core::ProxyMode;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let perf_hits = Arc::new(AtomicUsize::new(0));
+        let perf_hits_c = perf_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let perf_h = perf_hits_c.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let first_line = String::from_utf8_lossy(&raw[..hdr_end])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if first_line.contains("lead-portfolio/performance?") {
+                        perf_h.fetch_add(1, AtomicOrdering::SeqCst);
+                    }
+                    let body = if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"epoch_576","nickname":"epoch_576","status":"ACTIVE","marginBalance":"50000.0","positionShow":true},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":10.0,"pnl":500.0,"mdd":2.0,"winRate":60.0,"winOrders":3,"totalOrder":5},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/chart-data?") || first_line.contains("lead-data/positions?") {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(3),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        state
+            .upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: "epoch_576".into(),
+                nickname: "epoch_576".into(),
+                avatar_url: None,
+                tier: WatchTier::StandardSilent,
+                alerts_enabled: false,
+                phone_call_enabled: false,
+                added_at_ms: 1_000,
+            })
+            .expect("watch");
+
+        let shared = Arc::new(CopyPollerShared::new(current_epoch_ms()));
+        let task = tokio::spawn(run_copy_tier_poller_with_client(
+            None,
+            state.clone(),
+            WatchTier::StandardSilent,
+            shared,
+            Some(client),
+        ));
+
+        for _ in 0..40 {
+            if perf_hits.load(AtomicOrdering::SeqCst) >= 1
+                && state.load_latest_trader_snapshot("epoch_576").await.is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(perf_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Bump network_epoch within < 30s (simulating proxy switch): must NOT skip full hydration via stale SQLite cache
+        state.bump_network_epoch_and_clear_caches().await;
+        for _ in 0..40 {
+            if perf_hits.load(AtomicOrdering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        state.shutdown.cancel();
+        let _ = task.await;
+        srv.abort();
+
+        assert!(
+            perf_hits.load(AtomicOrdering::SeqCst) >= 2,
+            "network_epoch change must clear last_full_hydration and force full hydration (got perf_hits={})",
+            perf_hits.load(AtomicOrdering::SeqCst)
         );
     }
 }

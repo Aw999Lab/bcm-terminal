@@ -244,7 +244,7 @@ const TAKER_BS_HELP_TEXT =
 const LIQ_MAGNET_HELP_TEXT =
   '基于当前合约持仓量（OI）、大户持仓多空比与标记价，估算 10x~100x 高倍多空仓位最集中的强平价格区间。价格靠近密集区时易触发连环强平扫流动性（插针/磁吸效应），仅供避开扎堆止损位参考，非实盘挂单簿。';
 const LIQ_1H_HELP_TEXT =
-  '统计当前选中合约的近 1 小时强平爆仓金额：默认仅累计客户端本次启动后经 !forceOrder@arr WebSocket 实时捕获的该合约最近 1 小时爆仓，刚打开时显示 $0 不代表启动前零强平；在设置中配置 CoinGlass API Key 后可补全当前币种跨交易所 1H 历史爆仓统计。';
+  '统计当前选中合约的近 1 小时强平爆仓金额：默认仅累计客户端本次启动后经 !forceOrder@arr WebSocket 实时捕获的该合约最近 1 小时爆仓，刚打开时显示 $0 不代表启动前零强平；在设置中配置 CoinGlass API Key 后可补全当前币种跨交易所 1h 历史爆仓统计。';
 
 function FundingLeaderboardCard({
   title,
@@ -1149,21 +1149,21 @@ const Liq1hSummaryCards = function Liq1hSummaryCards({
       {[
         {
           key: 'long',
-          title: `${symbol} 1H 多单强平爆仓`,
-          helpLabel: '1H 多单强平爆仓',
+          title: `${symbol} 1h 多单强平爆仓`,
+          helpLabel: '1h 多单强平爆仓',
           value: liqLong1hUsdt,
           color: 'var(--color-Sell)',
           liveCaption: liqDisconnected ? '强平流断连重试中 · 多头止损' : '启动后实时累计 · 多头止损',
-          cgCaption: '当前币种跨所 1H 汇总 · 多头止损',
+          cgCaption: '当前币种跨所 1h 汇总 · 多头止损',
         },
         {
           key: 'short',
-          title: `${symbol} 1H 空单强平爆仓`,
-          helpLabel: '1H 空单强平爆仓',
+          title: `${symbol} 1h 空单强平爆仓`,
+          helpLabel: '1h 空单强平爆仓',
           value: liqShort1hUsdt,
           color: 'var(--color-Buy)',
           liveCaption: liqDisconnected ? '强平流断连重试中 · 空头轧空' : '启动后实时累计 · 空头轧空',
-          cgCaption: '当前币种跨所 1H 汇总 · 空头轧空',
+          cgCaption: '当前币种跨所 1h 汇总 · 空头轧空',
         },
       ].map((card) => (
         <div key={card.key} className="ar-kpi-card">
@@ -2875,7 +2875,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                       style={{ height: 28, padding: '0 10px', fontSize: 12 }}
                       onClick={onOpenSettingsDrawer}
                     >
-                      去开启电话直呼与配置密钥
+                      去「系统设置」开启语音电话直呼
                     </button>
                   )}
                 </div>
@@ -3137,7 +3137,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   {rules.length === 0 && (
                     <tr>
                       <td colSpan={6} style={{ color: 'var(--color-TertiaryText)' }}>
-                        暂无自定义点位闹钟，上方输入目标价即可设置半夜破位电话叫醒。
+                        暂无自定义点位闹钟，上方输入目标价即可设置半夜破位语音电话直呼。
                       </td>
                     </tr>
                   )}

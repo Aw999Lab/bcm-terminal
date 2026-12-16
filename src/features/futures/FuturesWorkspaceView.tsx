@@ -1710,28 +1710,44 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
       style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}
     >
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-        <span className="micro-badge" style={{ height: 22, padding: '0 8px' }}>
-          全仓
-        </span>
-        <span
-          className="micro-badge num"
-          style={{ height: 22, padding: '0 8px' }}
-          title={
-            activeBenchSymSummary.isHedge && activeBenchSymSummary.netSide === 'Flat'
-              ? '该币种多空等量完全对冲（净敞口为 0），算仓已暂停推荐单向开仓'
-              : activeBenchSymSummary.legs.length > 1
-                ? '该币种存在多/空双向持仓，算仓已合并所有持仓腿名义敞口'
+        {activeBenchSnap ? (
+          <>
+            <span
+              className="micro-badge"
+              style={{ height: 22, padding: '0 8px' }}
+              title="币安带单统一按全仓保证金模式估算风险敞口"
+            >
+              全仓
+            </span>
+            <span
+              className="micro-badge num"
+              style={{ height: 22, padding: '0 8px' }}
+              title={
+                activeBenchSymSummary.isHedge && activeBenchSymSummary.netSide === 'Flat'
+                  ? '该币种多空等量完全对冲（净敞口为 0），算仓已暂停推荐单向开仓'
+                  : activeBenchSymSummary.legs.length > 1
+                    ? '该币种存在多/空双向持仓，算仓已合并所有持仓腿名义敞口'
+                    : activeBenchSymPos?.leverage
+                      ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
+                      : '带单员当前无该币种固定面板杠杆，按全账户动态杠杆估算'
+              }
+            >
+              {activeBenchSymSummary.legs.length > 1
+                ? `双向持仓 (${activeBenchSymSummary.legs.length}腿)`
                 : activeBenchSymPos?.leverage
-                  ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
-                  : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
-          }
-        >
-          {activeBenchSymSummary.legs.length > 1
-            ? `双向持仓 (${activeBenchSymSummary.legs.length}腿)`
-            : activeBenchSymPos?.leverage
-              ? `面板 ${activeBenchSymPos.leverage_inferred ? '~' : ''}${activeBenchSymPos.leverage}x`
-              : '动态'}
-        </span>
+                  ? `面板 ${activeBenchSymPos.leverage_inferred ? '~' : ''}${activeBenchSymPos.leverage}x`
+                  : '动态'}
+            </span>
+          </>
+        ) : (
+          <span
+            className="micro-badge"
+            style={{ height: 22, padding: '0 8px' }}
+            title="未绑定带单员，当前仅按 1.00x 演示测算"
+          >
+            演示估算 · 1.00x
+          </span>
+        )}
         <span
           className="micro-badge"
           style={{ height: 22, padding: '0 8px', gap: 4, color: 'var(--color-PrimaryYellow)' }}
@@ -1861,9 +1877,16 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
       </div>
 
       <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-          <span>止损幅度假设</span>
-          <span style={{ fontSize: 11 }}>用于估算止损风险额</span>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span>止损幅度假设</span>
+            <HelpTip
+              label="价格反向止损幅度"
+              text="指合约价格反向波动的止损百分比（非总本金亏损比例）。例如 10x 杠杆下价格止损 2%，对应占用保证金亏损约 20%；系统按「折合名义价值 × 止损幅度」估算止损风险额。"
+              placement="left"
+            />
+          </span>
+          <span style={{ fontSize: 11 }}>按价格波动估算</span>
         </div>
         <div className="bn-field num" style={{ height: 34 }}>
           <input
@@ -2044,16 +2067,14 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
                 ? '未对标带单员（演示估算）：当前仅按参考本金 × 跟单比例 × 1.00x 测算'
                 : '未选定对标带单员：当前仅按参考本金 × 跟单比例估算'}
             </span>
-            {watchedCount > 0 && (
-              <button
-                type="button"
-                className="bn-tiny-btn"
-                style={{ color: 'var(--color-PrimaryYellow)', flexShrink: 0 }}
-                onClick={onNavigateCopy}
-              >
-                去选带单员
-              </button>
-            )}
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              style={{ color: 'var(--color-PrimaryYellow)', flexShrink: 0 }}
+              onClick={onNavigateCopy}
+            >
+              {watchedCount === 0 ? '去添加带单员' : '去选带单员'}
+            </button>
           </div>
         )}
         <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
@@ -2337,7 +2358,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <b style={{ fontSize: 13 }}>暂无信号与电话触发记录</b>
                 <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-                  先在「跟单交易」添加监控带单员，并在通知中枢配置微信、飞书或语音电话；触发开平仓或异动时会自动记录于此。
+                  先在「跟单交易」添加监控带单员，并在「系统设置」配置微信、飞书或语音电话；触发开平仓或异动时会自动记录于此。
                 </span>
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -2516,7 +2537,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                         {row.pos.leverage ? (
                           `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
                         ) : (
-                          <span title="全仓模式未返回面板杠杆，回报率 (ROE) 按默认 10x 估算">
+                          <span title="全仓模式未返回面板杠杆，保证金回报率按默认 10x 估算">
                             全仓 (按10x估回报率)
                           </span>
                         )}
@@ -7320,7 +7341,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   <span className="dashed-lbl">语音电话防骚扰锁</span>
                   <HelpTip
                     label="语音电话防骚扰锁"
-                    text="同一币种在冷却期内（默认 300 秒）最多只拨打 1 次紧急语音电话，避免行情剧烈波动时连续轰炸；可在右上角通知中枢调整。"
+                    text="同一币种在冷却期内（默认 300 秒）最多只拨打 1 次紧急语音电话，避免行情剧烈波动时连续轰炸；可在右上角「系统设置」中调整。"
                   />
                 </span>
                 <span className="sym-stat-v" style={{ color: 'var(--color-PrimaryYellow)' }}>

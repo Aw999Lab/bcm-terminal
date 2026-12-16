@@ -561,6 +561,26 @@ pub(crate) fn evaluate_square_poll_health(
     }
 }
 
+pub(crate) struct SquarePollOutcome {
+    pub run_detection: bool,
+    pub mark_poll_failed: bool,
+}
+
+pub(crate) fn evaluate_square_poll_outcome(
+    dedup_is_empty: bool,
+    health: &SquarePollHealth,
+    has_any_err: bool,
+) -> SquarePollOutcome {
+    // Only treat the round as failed when at least one request errored AND no live page succeeded;
+    // when all pages returned Ok from the 15s cache (has_any_err == false), detection must still run.
+    let mark_poll_failed = dedup_is_empty || (health.all_live_failed && has_any_err);
+    let run_detection = !dedup_is_empty;
+    SquarePollOutcome {
+        run_detection,
+        mark_poll_failed,
+    }
+}
+
 pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     let app_worker = app.clone();
     let state_worker = state.clone();
@@ -628,23 +648,35 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             let client = state.square_client().await;
             let [p1_query, p2_query, news_query] = build_square_poller_queries();
             let feed_max_age_ms = if last_poll_failed { 0 } else { 15_000 };
-            let (p1_res, p2_res, news_res) = tokio::join!(
-                state.get_or_fetch_square_feed_with_client_and_source(
-                    &client,
-                    &p1_query,
-                    feed_max_age_ms
-                ),
-                state.get_or_fetch_square_feed_with_client_and_source(
-                    &client,
-                    &p2_query,
-                    feed_max_age_ms
-                ),
-                state.get_or_fetch_square_feed_with_client_and_source(
-                    &client,
-                    &news_query,
-                    feed_max_age_ms
-                ),
-            );
+            let net_notified = state.network_epoch_notify.notified();
+            tokio::pin!(net_notified);
+            net_notified.as_mut().enable();
+            if state.network_epoch() != poll_epoch {
+                continue;
+            }
+            let (p1_res, p2_res, news_res) = tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                _ = &mut net_notified => continue,
+                joined = async {
+                    tokio::join!(
+                        state.get_or_fetch_square_feed_with_client_and_source(
+                            &client,
+                            &p1_query,
+                            feed_max_age_ms
+                        ),
+                        state.get_or_fetch_square_feed_with_client_and_source(
+                            &client,
+                            &p2_query,
+                            feed_max_age_ms
+                        ),
+                        state.get_or_fetch_square_feed_with_client_and_source(
+                            &client,
+                            &news_query,
+                            feed_max_age_ms
+                        ),
+                    )
+                } => joined,
+            };
 
             if state.network_epoch() != poll_epoch {
                 continue;
@@ -710,7 +742,49 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     }
                 }
             }
-            if dedup.is_empty() || health.all_live_failed {
+            let outcome = evaluate_square_poll_outcome(
+                dedup.is_empty(),
+                &health,
+                first_err.is_some(),
+            );
+            if outcome.run_detection {
+                let combined: Vec<SquarePost> = dedup.into_values().collect();
+
+                if state.network_epoch() != poll_epoch {
+                    continue;
+                }
+
+                let diff = detect_new_square_posts_with_seen(
+                    &creators,
+                    &combined,
+                    current_epoch_ms(),
+                    Some(&mut seen_ids_by_author),
+                );
+                if !diff.seen_updates.is_empty() {
+                    let storage_for_seen = state.active_storage();
+                    let updates = diff.seen_updates.clone();
+                    let mut fb_moved = std::mem::take(&mut seen_fallback);
+                    if let Ok(fb_back) = tokio::task::spawn_blocking(move || {
+                        let _ = persist_square_seen_updates_with_fallback(
+                            &storage_for_seen,
+                            &mut fb_moved,
+                            &updates,
+                        );
+                        fb_moved
+                    })
+                    .await
+                    {
+                        seen_fallback = fb_back;
+                    }
+                }
+
+                for (ev, post) in diff.new_post_alerts {
+                    let _ = app.emit("square-new-post", &post);
+                    present_alert_on_host(&app, &state, &ev, true);
+                    state.spawn_alert_dispatch(ev);
+                }
+            }
+            if outcome.mark_poll_failed {
                 if let Some(err_msg) = first_err {
                     let status_payload = PollerSyncStatus::failure(
                         PollerSyncSource::Square,
@@ -737,41 +811,6 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     "poller-sync-status",
                     PollerSyncStatus::ok(PollerSyncSource::Square, current_epoch_ms()),
                 );
-            }
-            let combined: Vec<SquarePost> = dedup.into_values().collect();
-
-            if state.network_epoch() != poll_epoch {
-                continue;
-            }
-
-            let diff = detect_new_square_posts_with_seen(
-                &creators,
-                &combined,
-                current_epoch_ms(),
-                Some(&mut seen_ids_by_author),
-            );
-            if !diff.seen_updates.is_empty() {
-                let storage_for_seen = state.active_storage();
-                let updates = diff.seen_updates.clone();
-                let mut fb_moved = std::mem::take(&mut seen_fallback);
-                if let Ok(fb_back) = tokio::task::spawn_blocking(move || {
-                    let _ = persist_square_seen_updates_with_fallback(
-                        &storage_for_seen,
-                        &mut fb_moved,
-                        &updates,
-                    );
-                    fb_moved
-                })
-                .await
-                {
-                    seen_fallback = fb_back;
-                }
-            }
-
-            for (ev, post) in diff.new_post_alerts {
-                let _ = app.emit("square-new-post", &post);
-                present_alert_on_host(&app, &state, &ev, true);
-                state.spawn_alert_dispatch(ev);
             }
 
             let wait = square_poller_throttle_backoff(ip_banned, rate_limited)
@@ -1088,5 +1127,31 @@ mod tests {
             "square_poller PollerSyncStatus error must redact paths and credentials: {err_text}"
         );
         assert!(err_text.contains("socks5h://***@127.0.0.1:1080"), "got: {err_text}");
+    }
+
+    #[test]
+    fn test_issue_576_square_poller_15s_cache_hit_without_errors_runs_detection() {
+        let all_cached_health =
+            evaluate_square_poll_health((true, true), (true, true), (true, true));
+        assert!(all_cached_health.all_live_failed);
+        let outcome = evaluate_square_poll_outcome(false, &all_cached_health, false);
+        assert!(
+            outcome.run_detection,
+            "15s cache hit with zero errors must still run new-post detection"
+        );
+        assert!(
+            !outcome.mark_poll_failed,
+            "15s cache hit with zero errors must not mark square poller as failed"
+        );
+
+        let partial_cached_health =
+            evaluate_square_poll_health((true, true), (false, false), (false, false));
+        let partial_outcome = evaluate_square_poll_outcome(false, &partial_cached_health, true);
+        assert!(partial_outcome.run_detection);
+        assert!(partial_outcome.mark_poll_failed);
+
+        let empty_outcome = evaluate_square_poll_outcome(true, &partial_cached_health, true);
+        assert!(!empty_outcome.run_detection);
+        assert!(empty_outcome.mark_poll_failed);
     }
 }

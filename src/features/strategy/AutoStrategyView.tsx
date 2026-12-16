@@ -41,6 +41,7 @@ import type {
   StrategyPreset,
 } from '../../bridge/types';
 import type { MemeRadarViewCache } from './MemeRadarTab';
+import { formatCloseReasonZh } from './strategyLabels';
 
 const LazyMemeRadarTab = lazyWithRetry(() =>
   import('./MemeRadarTab').then((m) => ({ default: m.MemeRadarTab })),
@@ -1234,10 +1235,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h1 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>
-              AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管
+              AI 量化回测 · 模拟盘 · 币安测试网 (Testnet) 自动托管
             </h1>
             <span
               className="micro-badge"
+              title={isKilled ? '紧急全平熔断 (Kill Switch) 已激活' : undefined}
               style={{
                 background: isKilled
                   ? 'rgba(246, 70, 93, 0.16)'
@@ -1253,11 +1255,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               }}
             >
               {isKilled
-                ? '已熔断 (Kill Switch)'
+                ? '已触发紧急熔断'
                 : isRunning
                   ? state?.config.mode === 'Paper'
                     ? '模拟盘运行中'
-                    : 'Testnet 运行中'
+                    : '测试网 (Testnet) 运行中'
                   : '托管待启动'}
             </span>
           </div>
@@ -1675,7 +1677,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                       return (
                         <div key={tr.id} className="num" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '3px 0', borderBottom: '1px solid var(--color-Line)' }}>
                           <span>
-                            {tr.side === 'Long' ? '多' : '空'} {tr.symbol} ({tr.close_reason})
+                            {tr.side === 'Long' ? '多' : '空'} {tr.symbol} ({formatCloseReasonZh(tr.close_reason)})
                           </span>
                           <span style={{ color: trTone.color }}>
                             {isFiniteNumber(tr.pnl_usdt) ? `${trTone.prefix}${formatNum(tr.pnl_usdt)}U` : '--'} (
@@ -1791,12 +1793,18 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               </select>
             </label>
 
-            <label
-              title="占账户总权益比例 (0.25%–5%)"
-              style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}
-            >
-              <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 (0.25%–5%)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="as-risk-per-trade-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  单笔最大止损风险 (0.25%–5%)
+                </label>
+                <HelpTip
+                  label="每笔交易最大止损比例"
+                  text="占账户总权益的百分比（非价格止损幅度）。每次开仓按「风险额 ÷ 止损距离」反推仓位，保证单笔触发硬止损时亏损不超过总权益的该比例。"
+                />
+              </div>
               <input
+                id="as-risk-per-trade-input"
                 aria-label="单笔最大止损风险 (0.25%–5%)"
                 type="text"
                 inputMode="decimal"
@@ -1807,11 +1815,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 onBlur={(e) => handleRiskInputBlur('risk_per_trade_pct', e.relatedTarget)}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
-            </label>
+            </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>最大杠杆上限 (1x–20x)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="as-max-leverage-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  最大杠杆上限 (1x–20x)
+                </label>
+                <HelpTip
+                  label="允许开仓最高杠杆倍数"
+                  text="自动托管开仓时允许使用的最高杠杆倍数上限；即使信号或波动率极低，系统也不会超过此倍数放大名义敞口。"
+                />
+              </div>
               <input
+                id="as-max-leverage-input"
                 aria-label="最大杠杆上限 (1x–20x)"
                 type="text"
                 inputMode="numeric"
@@ -1822,11 +1839,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 onBlur={(e) => handleRiskInputBlur('max_leverage', e.relatedTarget)}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
-            </label>
+            </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>日内回撤熔断线 (1%–25%)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="as-daily-drawdown-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  日内回撤熔断线 (1%–25%)
+                </label>
+                <HelpTip
+                  label="当日回撤自动熔断阈值"
+                  text="按当日（UTC 0 点起算）账户日内净值最高点计算的回撤阈值；触达后自动全平所有仓位并停止托管，需手动在下方重置风控基准解除熔断后才可重启。"
+                />
+              </div>
               <input
+                id="as-daily-drawdown-input"
                 aria-label="日内回撤熔断线 (1%–25%)"
                 type="text"
                 inputMode="decimal"
@@ -1837,7 +1863,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 onBlur={(e) => handleRiskInputBlur('daily_max_drawdown_pct', e.relatedTarget)}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
-            </label>
+            </div>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>托管执行周期</span>
@@ -1859,9 +1885,18 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               </select>
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>最大同时持仓数 (1–5)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="as-max-positions-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  最大同时持仓数 (1–5)
+                </label>
+                <HelpTip
+                  label="允许同时持有仓位上限"
+                  text="同一时刻允许同时持有的最多不同合约持仓数；达到上限后新开仓信号将被跳过，仅保留已有仓位的止盈、止损与减仓管理。"
+                />
+              </div>
               <input
+                id="as-max-positions-input"
                 aria-label="最大同时持仓数 (1–5)"
                 type="text"
                 inputMode="numeric"
@@ -1872,7 +1907,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 onBlur={(e) => handleRiskInputBlur('max_open_positions', e.relatedTarget)}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
-            </label>
+            </div>
 
             <label className="as-risk-symbols-field" style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔，最多 10 个)</span>
@@ -2480,7 +2515,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                             {formatSignedPct(tr.pnl_pct, 1)})
                           </td>
                           <td style={{ padding: '5px 4px', color: 'var(--color-SecondaryText)' }}>
-                            {tr.close_reason}
+                            {formatCloseReasonZh(tr.close_reason)}
                           </td>
                         </tr>
                       );

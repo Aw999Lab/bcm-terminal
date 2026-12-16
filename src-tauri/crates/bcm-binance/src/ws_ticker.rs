@@ -1485,8 +1485,15 @@ fn shared_ws_tls_config() -> Arc<rustls::ClientConfig> {
             ensure_rustls_provider();
             let native = rustls_native_certs::load_native_certs();
             let root_store = build_ws_root_cert_store(native.certs);
+            // `ring` compiles purely with MSVC/NDK without requiring external CMake/NASM on Windows/Android.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
             Arc::new(
-                rustls::ClientConfig::builder()
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .expect("ring provider supports safe default TLS protocol versions")
                     .with_root_certificates(root_store)
                     .with_no_client_auth(),
             )

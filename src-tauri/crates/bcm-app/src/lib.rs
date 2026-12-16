@@ -1263,6 +1263,7 @@ pub fn run() {
                     let st = state_rest_ticker.clone();
                     async move {
                         let mut consecutive_errs: u32 = 0;
+                        let mut observed_epoch = st.network_epoch();
                         loop {
                             let backoff_wait = if consecutive_errs > 0 {
                                 let exp_secs = (6u64 << consecutive_errs.min(3)).min(30);
@@ -1270,9 +1271,15 @@ pub fn run() {
                             } else {
                                 Duration::from_secs(5)
                             };
-                            tokio::select! {
-                                _ = st.shutdown.cancelled() => break,
-                                _ = tokio::time::sleep(backoff_wait) => {}
+                            let epoch_changed = st
+                                .sleep_until_timeout_or_network_epoch(backoff_wait, observed_epoch)
+                                .await;
+                            if st.shutdown.is_cancelled() {
+                                break;
+                            }
+                            if epoch_changed || st.network_epoch() != observed_epoch {
+                                observed_epoch = st.network_epoch();
+                                consecutive_errs = 0;
                             }
                             let now_ms = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -1282,6 +1289,7 @@ pub fn run() {
                                 .last_ws_mini_ticker_ms
                                 .load(Ordering::Relaxed);
                             if last_ws == 0 || now_ms.saturating_sub(last_ws) >= 5_000 {
+                                let poll_epoch = st.network_epoch();
                                 let client = st.futures_client().await;
                                 match client.fetch_24hr_tickers().await {
                                     Ok(ticks) => {
@@ -1289,13 +1297,28 @@ pub fn run() {
                                         let _ = st.ticker_tx.send(ticks);
                                     }
                                     Err(err) => {
+                                        if st.network_epoch() != poll_epoch {
+                                            observed_epoch = st.network_epoch();
+                                            consecutive_errs = 0;
+                                            continue;
+                                        }
                                         consecutive_errs = consecutive_errs.saturating_add(1);
                                         let rl_backoff =
                                             anomaly_worker::rate_limit_backoff_duration(&err);
                                         if !rl_backoff.is_zero() {
-                                            tokio::select! {
-                                                _ = st.shutdown.cancelled() => break,
-                                                _ = tokio::time::sleep(rl_backoff) => {}
+                                            let rl_epoch_changed = st
+                                                .sleep_until_timeout_or_network_epoch(
+                                                    rl_backoff,
+                                                    poll_epoch,
+                                                )
+                                                .await;
+                                            if st.shutdown.is_cancelled() {
+                                                break;
+                                            }
+                                            if rl_epoch_changed || st.network_epoch() != poll_epoch
+                                            {
+                                                observed_epoch = st.network_epoch();
+                                                consecutive_errs = 0;
                                             }
                                         }
                                     }

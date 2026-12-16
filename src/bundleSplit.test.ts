@@ -31,6 +31,7 @@ describe('Bundle splitting and entry isolation (#124, #280)', () => {
       .join('\n');
 
     for (const featurePath of [
+      './features/futures/FuturesWorkspaceView',
       './features/copy-trading/CopyTradingView',
       './features/anomaly-radar/AnomalyRadarView',
       './features/square/SquareView',

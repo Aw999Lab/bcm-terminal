@@ -576,7 +576,9 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
     expect(getComputedStyle(riskGrid!).alignItems).toBe('end');
 
     // Concise label avoids wrapping onto 2 lines at 1440px
-    const stopLossLabel = riskInput.closest('label')?.querySelector('span');
+    const stopLossLabel = riskInput.id
+      ? container.querySelector(`label[for="${riskInput.id}"]`)
+      : riskInput.closest('label')?.querySelector('span');
     expect(stopLossLabel?.textContent?.trim()).toBe('单笔最大止损风险 (0.25%–5%)');
 
     // EventDrivenAoying preset option is concise enough not to truncate in the <select>

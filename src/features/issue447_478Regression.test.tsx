@@ -605,7 +605,7 @@ describe('Issues #447 & #478 regression guards', () => {
     expect(screen.getByText(/冷却锁:\s*300\s*秒/)).toBeInTheDocument();
 
     // Open personal_compare tab -> fetches once
-    await user.click(screen.getByRole('tab', { name: /个人仓位对照/ }));
+    await user.click(await screen.findByRole('tab', { name: /个人仓位对照/ }));
     await waitFor(() => {
       expect(compareSpy).toHaveBeenCalledTimes(1);
     });

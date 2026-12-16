@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { formatCloseReasonZh } from './strategyLabels';
 import './strategy.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip } from '../../design-system/HelpTip';
@@ -997,9 +998,18 @@ export function MemeRadarTab({
               />
             </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>最高 FDV (USD)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="meme-max-fdv-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  最高 FDV (USD)
+                </label>
+                <HelpTip
+                  label="最高全稀释估值 (FDV)"
+                  text="过滤掉全稀释市值过高的成熟或高估币种（避免接盘高市值回调），配合最低 FDV 锁定早期高弹性区间。"
+                />
+              </div>
               <input
+                id="meme-max-fdv-input"
                 aria-label="最高 FDV (USD)"
                 type="text"
                 inputMode="numeric"
@@ -1019,7 +1029,7 @@ export function MemeRadarTab({
                   padding: '6px 8px',
                 }}
               />
-            </label>
+            </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -1599,7 +1609,7 @@ export function MemeRadarTab({
                         ({formatSignedPct(tr.pnl_pct, 1)})
                       </td>
                       <td style={{ padding: '5px 6px', color: 'var(--color-SecondaryText)' }}>
-                        {tr.close_reason}
+                        {formatCloseReasonZh(tr.close_reason)}
                       </td>
                     </tr>
                   );
