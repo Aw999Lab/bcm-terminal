@@ -36,7 +36,8 @@ pub fn normalize_kline_interval(raw: &str) -> Result<&'static str, BinanceNetErr
         "4h" => Ok("4h"),
         "1d" => Ok("1d"),
         other => Err(BinanceNetError::InvalidPayload(format!(
-            "unsupported kline interval: {other}"
+            "unsupported kline interval: {}",
+            bcm_core::truncate_for_error(other, 24)
         ))),
     }
 }
@@ -45,7 +46,8 @@ pub fn validate_futures_symbol(raw: &str) -> Result<String, BinanceNetError> {
     let s = raw.trim().to_ascii_uppercase();
     if s.is_empty() || s.len() > 24 || !s.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(BinanceNetError::InvalidPayload(format!(
-            "invalid contract symbol: {raw}"
+            "invalid contract symbol: {}",
+            bcm_core::truncate_for_error(raw, 48)
         )));
     }
     Ok(s)

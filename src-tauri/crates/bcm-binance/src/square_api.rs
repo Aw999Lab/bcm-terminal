@@ -260,7 +260,8 @@ pub fn validate_post_id(raw: &str) -> Result<String, BinanceNetError> {
         || !trimmed.chars().all(|c| c.is_ascii_alphanumeric())
     {
         return Err(BinanceNetError::InvalidPayload(format!(
-            "invalid square post_id: {raw}"
+            "invalid square post_id: {}",
+            bcm_core::truncate_for_error(raw, 48)
         )));
     }
     Ok(trimmed.to_string())
@@ -292,6 +293,41 @@ pub fn normalize_coin_filter(raw: Option<&str>) -> Option<String> {
         return None;
     }
     Some(strip_quote_suffix_str(&cleaned).to_string())
+}
+
+/// Validates user-supplied coin filter input: empty/`None` returns `Ok(None)`, while non-empty
+/// invalid tokens return `Err` instead of silently falling back to an unfiltered feed.
+pub fn validate_coin_filter(raw: Option<&str>) -> Result<Option<String>, BinanceNetError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    normalize_coin_filter(Some(s)).map(Some).ok_or_else(|| {
+        BinanceNetError::InvalidPayload(format!(
+            "非法币种筛选参数: {}",
+            bcm_core::truncate_for_error(s.trim(), 32)
+        ))
+    })
+}
+
+/// Validates and normalizes `SquareFeedQuery` bounds (`page_index`, `page_size`, `coin`).
+pub fn validate_square_feed_query(
+    query: &SquareFeedQuery,
+) -> Result<(u32, u32, Option<String>), BinanceNetError> {
+    if !(1..=1_000).contains(&query.page_index) {
+        return Err(BinanceNetError::InvalidPayload(
+            "广场分页页码须在 1 至 1000 之间".into(),
+        ));
+    }
+    if !(1..=50).contains(&query.page_size) {
+        return Err(BinanceNetError::InvalidPayload(
+            "广场每页条数须在 1 至 50 之间".into(),
+        ));
+    }
+    let coin = validate_coin_filter(query.coin.as_deref())?;
+    Ok((query.page_index, query.page_size.clamp(5, 40), coin))
 }
 
 fn normalize_coin_code_key(raw: &str) -> Option<String> {
@@ -636,7 +672,8 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
         .or_else(|| (!username.is_empty()).then(|| username.clone()))
         .unwrap_or_else(|| "Binance Square".to_string());
 
-    let verification_type = num_i64(item.get("authorVerificationType")) as i32;
+    let verification_type = num_i64(item.get("authorVerificationType"))
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     let author_verified = item
         .get("authorIsVerified")
         .and_then(|v| v.as_bool())
@@ -795,7 +832,8 @@ pub fn parse_comments_response(
                 nickname,
                 username,
                 avatar_url: crate::parse_square_media_url(row.get("userIcon")),
-                verified_type: num_i64(row.get("userVerificationType")) as i32,
+                verified_type: num_i64(row.get("userVerificationType"))
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 comment,
                 like_count: num_u64(row.get("likeCount")),
                 reply_count: num_u64(row.get("replyCount")),
@@ -834,11 +872,9 @@ impl SquareClient {
     }
 
     pub async fn fetch_feed(&self, query: &SquareFeedQuery) -> Result<SquareFeedPage, BinanceNetError> {
-        let page_index = query.page_index.max(1);
-        let page_size = query.page_size.clamp(5, 40);
+        let (page_index, page_size, coin_filter) = validate_square_feed_query(query)?;
         match query.tab {
             SquareFeedTab::Discover => {
-                let coin_filter = normalize_coin_filter(query.coin.as_deref());
                 // Binance's /community/list ignores `coin` server-side; request a full page window
                 // when filtering by coin so local strict filtering keeps as many matching posts as possible.
                 let request_size = if coin_filter.is_some() { 40 } else { page_size };
@@ -906,7 +942,17 @@ impl SquareClient {
         page_size: u32,
     ) -> Result<SquareCommentsPage, BinanceNetError> {
         let valid_id = validate_post_id(post_id)?;
-        let safe_page = page_index.max(1);
+        if !(1..=1_000).contains(&page_index) {
+            return Err(BinanceNetError::InvalidPayload(
+                "评论分页页码须在 1 至 1000 之间".into(),
+            ));
+        }
+        if !(1..=50).contains(&page_size) {
+            return Err(BinanceNetError::InvalidPayload(
+                "评论每页条数须在 1 至 50 之间".into(),
+            ));
+        }
+        let safe_page = page_index;
         let safe_size = page_size.clamp(5, 40);
         let body = json!({
             "contentId": valid_id,
@@ -1729,5 +1775,89 @@ mod tests {
             "extreme timestamp must be bounded to reasonable seconds, got {}",
             extreme_post.published_at_sec
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_640_square_boundary_validation_and_safe_verification_cast() {
+        let base = spawn_square_stub(
+            "200 OK",
+            r#"{"code":"000000","data":{"vos":[],"hasMore":false}}"#.into(),
+        )
+        .await;
+        let pool = Arc::new(
+            EndpointPool::new(vec![base], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
+                .expect("pool"),
+        );
+        let client = SquareClient::new(pool);
+
+        // Non-empty invalid coin must fail instead of falling back to unfiltered full feed
+        let bad_coin = client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: 20,
+                coin: Some("INVALID!!@@##".repeat(100)),
+            })
+            .await
+            .expect_err("invalid non-empty coin must be rejected");
+        assert!(bad_coin.to_string().len() < 300, "error must truncate oversized input");
+
+        // Out-of-bounds pagination must fail explicitly
+        assert!(client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 0,
+                page_size: 20,
+                coin: None,
+            })
+            .await
+            .is_err());
+        assert!(client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: u32::MAX,
+                page_size: 20,
+                coin: None,
+            })
+            .await
+            .is_err());
+        assert!(client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: 0,
+                coin: None,
+            })
+            .await
+            .is_err());
+        assert!(client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: u32::MAX,
+                coin: None,
+            })
+            .await
+            .is_err());
+
+        // Oversized invalid post_id must truncate echoed input
+        let huge_id = "bad!".repeat(3000);
+        let pid_err = validate_post_id(&huge_id).expect_err("invalid post id");
+        assert!(
+            pid_err.to_string().len() < 256,
+            "validate_post_id error must be bounded, got len {}",
+            pid_err.to_string().len()
+        );
+
+        // Large verification type must not wrap to negative via `as i32`
+        let item = json!({
+            "id": "post-ver",
+            "content": "test",
+            "authorName": "test",
+            "date": 1_750_000_000,
+            "authorVerificationType": 5_000_000_000_i64,
+        });
+        let post = parse_square_post(&item).expect("parse post");
+        assert!(post.author_verified);
     }
 }

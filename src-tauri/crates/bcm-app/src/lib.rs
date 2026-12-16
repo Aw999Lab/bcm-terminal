@@ -1081,6 +1081,28 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            #[cfg(target_os = "android")]
+            {
+                struct AppAndroidKeystoreBridge(tauri::AppHandle);
+                impl bcm_storage::AndroidKeystoreBridge for AppAndroidKeystoreBridge {
+                    fn wrap_key(&self, alias: &str, plain_key: &[u8; 32]) -> Result<Vec<u8>, String> {
+                        use tauri_plugin_bcm_android::BcmAndroidExt;
+                        self.0.bcm_android().wrap_master_key(alias, plain_key)
+                    }
+
+                    fn unwrap_key(
+                        &self,
+                        alias: &str,
+                        wrapped_blob: &[u8],
+                    ) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+                        use tauri_plugin_bcm_android::BcmAndroidExt;
+                        self.0.bcm_android().unwrap_master_key(alias, wrapped_blob)
+                    }
+                }
+                bcm_storage::register_android_keystore_bridge(Arc::new(
+                    AppAndroidKeystoreBridge(app.handle().clone()),
+                ));
+            }
             let preacquired = setup_lock.lock().ok().and_then(|mut g| g.take());
             let (state, _resolution) = initialize_app_core_state_for_startup_with_lock(
                 app.path().app_data_dir().map_err(|e| e.to_string()),

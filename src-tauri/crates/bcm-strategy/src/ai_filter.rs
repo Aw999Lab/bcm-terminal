@@ -205,7 +205,12 @@ async fn fetch_okx_swap_funding_rate_pct_with_clients(
     if !resp.status().is_success() {
         return None;
     }
-    let root: Value = resp.json().await.ok()?;
+    let root: Value = bcm_binance::read_response_json_limited(
+        resp,
+        bcm_binance::MAX_ONCHAIN_RESPONSE_BYTES,
+    )
+    .await
+    .ok()?;
     let rate_str = root
         .get("data")?
         .get(0)?
@@ -595,7 +600,12 @@ pub async fn evaluate_with_ai_full_context_with_proxy(
         );
     }
 
-    let Ok(root) = resp.json::<Value>().await else {
+    let Ok(root) = bcm_binance::read_response_json_limited::<Value>(
+        resp,
+        bcm_binance::MAX_ONCHAIN_RESPONSE_BYTES,
+    )
+    .await
+    else {
         return merge_crowding_guard(
             AiVerdict {
                 decision: AiDecision::Allow,

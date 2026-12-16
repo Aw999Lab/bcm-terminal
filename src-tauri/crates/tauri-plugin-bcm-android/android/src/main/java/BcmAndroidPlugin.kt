@@ -14,6 +14,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -29,8 +32,25 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
+import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+@InvokeArg
+class WrapMasterKeyArgs {
+    lateinit var alias: String
+    lateinit var keyB64: String
+}
+
+@InvokeArg
+class UnwrapMasterKeyArgs {
+    lateinit var alias: String
+    lateinit var wrappedB64: String
+}
 
 @InvokeArg
 class PostAlertArgs {
@@ -517,6 +537,107 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(JSObject().apply { put("posted", true) })
         } catch (ex: Exception) {
             invoke.reject("发送系统通知失败: ${ex.message ?: "unknown"}")
+        }
+    }
+
+    private fun getOrCreateKeystoreSecretKey(alias: String): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (ks.containsAlias(alias)) {
+            val existing = (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+            if (existing != null) {
+                return existing
+            }
+        }
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    @Command
+    fun wrapMasterKey(invoke: Invoke) {
+        var plainBytes: ByteArray? = null
+        try {
+            val args = invoke.parseArgs(WrapMasterKeyArgs::class.java)
+            if (args.alias.isBlank()) {
+                invoke.reject("Android Keystore alias 不能为空")
+                return
+            }
+            plainBytes = Base64.decode(args.keyB64, Base64.DEFAULT)
+            if (plainBytes.size != 32) {
+                invoke.reject("主密钥长度必须为 32 字节")
+                return
+            }
+            val secretKey = getOrCreateKeystoreSecretKey(args.alias)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val iv = cipher.iv
+            if (iv.size !in 12..16) {
+                invoke.reject("Android Keystore IV 长度异常")
+                return
+            }
+            val ct = cipher.doFinal(plainBytes)
+            val out = ByteArray(1 + iv.size + ct.size)
+            out[0] = iv.size.toByte()
+            System.arraycopy(iv, 0, out, 1, iv.size)
+            System.arraycopy(ct, 0, out, 1 + iv.size, ct.size)
+            val wrappedB64 = Base64.encodeToString(out, Base64.NO_WRAP)
+            invoke.resolve(JSObject().apply { put("wrappedB64", wrappedB64) })
+        } catch (ex: Exception) {
+            invoke.reject("Android Keystore 加密主密钥失败: ${ex.message ?: "unknown"}")
+        } finally {
+            plainBytes?.fill(0)
+        }
+    }
+
+    @Command
+    fun unwrapMasterKey(invoke: Invoke) {
+        var plainBytes: ByteArray? = null
+        try {
+            val args = invoke.parseArgs(UnwrapMasterKeyArgs::class.java)
+            if (args.alias.isBlank()) {
+                invoke.reject("Android Keystore alias 不能为空")
+                return
+            }
+            val raw = Base64.decode(args.wrappedB64, Base64.DEFAULT)
+            if (raw.size < 14) {
+                invoke.reject("封装密钥格式无效")
+                return
+            }
+            val ivLen = raw[0].toInt() and 0xFF
+            if (ivLen !in 12..16 || raw.size <= 1 + ivLen) {
+                invoke.reject("封装密钥 IV 长度无效")
+                return
+            }
+            val iv = raw.copyOfRange(1, 1 + ivLen)
+            val ct = raw.copyOfRange(1 + ivLen, raw.size)
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val secretKey = (ks.getEntry(args.alias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+                ?: run {
+                    invoke.reject("Android Keystore 中未找到密钥别名")
+                    return
+                }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            plainBytes = cipher.doFinal(ct)
+            if (plainBytes.size != 32) {
+                invoke.reject("解封后的主密钥长度异常")
+                return
+            }
+            val keyB64 = Base64.encodeToString(plainBytes, Base64.NO_WRAP)
+            invoke.resolve(JSObject().apply { put("keyB64", keyB64) })
+        } catch (ex: Exception) {
+            invoke.reject("Android Keystore 解密主密钥失败: ${ex.message ?: "unknown"}")
+        } finally {
+            plainBytes?.fill(0)
         }
     }
 }

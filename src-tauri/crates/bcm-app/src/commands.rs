@@ -917,7 +917,61 @@ impl AlertOverflowState {
     }
 }
 
+fn snapshot_meme_positions(
+    positions: &[bcm_strategy::PaperMemePosition],
+) -> Vec<(String, f64, f64, f64, bool, bool)> {
+    positions
+        .iter()
+        .map(|p| {
+            (
+                p.id.clone(),
+                p.current_price_usd,
+                p.peak_price_usd,
+                p.stop_loss_price_usd,
+                p.doubled_principal_out,
+                p.quad_take_profit_done,
+            )
+        })
+        .collect()
+}
+
+fn meme_positions_mutated(
+    prev: &[(String, f64, f64, f64, bool, bool)],
+    next: &[bcm_strategy::PaperMemePosition],
+) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    next.iter().any(|p| {
+        prev.iter()
+            .find(|(id, ..)| id == &p.id)
+            .is_none_or(|(_, old_px, old_peak, old_sl, old_dbl, old_quad)| {
+                (p.current_price_usd - old_px).abs() > old_px * 1e-4
+                    || (p.peak_price_usd - old_peak).abs() > old_peak * 1e-9
+                    || (p.stop_loss_price_usd - old_sl).abs() > old_sl * 1e-9
+                    || p.doubled_principal_out != *old_dbl
+                    || p.quad_take_profit_done != *old_quad
+            })
+    })
+}
+
+fn validate_non_empty_id(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(format!("{label} 不能为空且长度不得超过 128 个字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn validate_settings_bounds(settings: &AppSettings) -> Result<(), String> {
+    if let Some(ref mode) = settings.alert_sound_mode {
+        if !matches!(
+            mode.as_str(),
+            "chime_and_voice" | "chime_only" | "urgent_alarm" | "voice_only"
+        ) {
+            return Err("告警提示音模式无效，仅支持 chime_and_voice / chime_only / urgent_alarm / voice_only".into());
+        }
+    }
     if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
         return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
     }
@@ -1115,6 +1169,7 @@ pub struct AppCoreState {
     pub startup_warnings: StdRwLock<Vec<String>>,
     pub(crate) coinglass_api_key_cache: StdRwLock<Option<CachedCoinglassSecret>>,
     pub(crate) coinglass_api_key_cache_gen: AtomicU64,
+    pub secret_storage_backend: StdRwLock<String>,
     pub settings_persistence_locked: AtomicBool,
     pub custom_proxy_secret_locked: AtomicBool,
     pub anomaly_cfg_persistence_locked: AtomicBool,
@@ -1930,7 +1985,7 @@ impl AppCoreState {
 
     fn collect_storage_recovery_warnings(
         storage: &Storage,
-        key_status: MasterKeyStatus,
+        key_status: &MasterKeyStatus,
     ) -> (bool, Vec<String>) {
         let mut warnings = Vec::new();
         let newer_ver = storage.newer_schema_version();
@@ -1949,6 +2004,13 @@ impl AppCoreState {
             );
         }
         let has_secrets = storage.has_any_secrets().unwrap_or(false);
+        if key_status.degraded_to_keyfile {
+            push_bounded_startup_warning(
+                &mut warnings,
+                "当前系统凭据库（Keychain / Secret Service / Keystore）不可用或已锁定，主密钥已降级为同目录 0600 密钥文件 (bcm_v2.master.key) 保管；建议启用系统凭据库以获得更高安全保护"
+                    .to_string(),
+            );
+        }
         if has_secrets && key_status.quarantined_corrupt_key {
             push_bounded_startup_warning(
                 &mut warnings,
@@ -1957,7 +2019,7 @@ impl AppCoreState {
         } else if has_secrets && key_status.created_new_key {
             push_bounded_startup_warning(
                 &mut warnings,
-                "检测到本地数据库已有加密密钥记录，但缺少对应的主密钥文件（已新建 bcm_v2.master.key），常见于跨设备仅迁移数据库文件；原密文已保留，请从旧设备拷贝 bcm_v2.master.key 至应用数据目录并重启，或在设置中重新保存密钥",
+                "检测到本地数据库已有加密密钥记录，但缺少对应的主密钥文件（已新建主密钥 / bcm_v2.master.key），常见于跨设备仅迁移数据库文件；原密文已保留，请从旧设备迁移主密钥后重启，或在设置中重新保存密钥",
             );
         }
         (newer_ver.is_some(), warnings)
@@ -1973,7 +2035,7 @@ impl AppCoreState {
         key_status: MasterKeyStatus,
     ) -> Result<Self, String> {
         let (newer_schema_locked, mut startup_warnings) =
-            Self::collect_storage_recovery_warnings(&storage, key_status);
+            Self::collect_storage_recovery_warnings(&storage, &key_status);
         let mut initial_strategy_logs: VecDeque<StrategyLogEntry> = VecDeque::new();
         let mut initial_meme_error: Option<String> = None;
 
@@ -2035,6 +2097,7 @@ impl AppCoreState {
         }
         let meme_persistence_locked = meme_locked || newer_schema_locked;
 
+        let backend_name = key_status.backend_name;
         Ok(Self {
             storage_slot: StdRwLock::new(storage),
             egress_cooldowns,
@@ -2142,6 +2205,7 @@ impl AppCoreState {
             startup_warnings: StdRwLock::new(startup_warnings),
             coinglass_api_key_cache: StdRwLock::new(None),
             coinglass_api_key_cache_gen: AtomicU64::new(0),
+            secret_storage_backend: StdRwLock::new(backend_name),
             settings_persistence_locked: AtomicBool::new(settings_persistence_locked),
             custom_proxy_secret_locked: AtomicBool::new(custom_proxy_secret_locked),
             anomaly_cfg_persistence_locked: AtomicBool::new(anomaly_cfg_persistence_locked),
@@ -2238,7 +2302,7 @@ impl AppCoreState {
                     .map_err(|e| sanitize_db_error_summary(&e.to_string()))?,
             );
             let (newer_locked, recovery_warnings) =
-                Self::collect_storage_recovery_warnings(&disk_storage, key_status);
+                Self::collect_storage_recovery_warnings(&disk_storage, &key_status);
             let core = Self::hydrate_core_tables(&disk_storage);
             let strategy_hydrated = Self::hydrate_strategy_state(&disk_storage, now_ms);
             let meme_hydrated = Self::hydrate_meme_state(&disk_storage);
@@ -2275,6 +2339,7 @@ impl AppCoreState {
                 strategy_hydrated,
                 meme_hydrated,
                 rebuilt_pools,
+                key_status.backend_name,
             ))
         })
         .await
@@ -2294,6 +2359,7 @@ impl AppCoreState {
             (strat_cfg, strat_port, strat_locked, strat_warn),
             (meme_cfg, meme_port, meme_locked, meme_warn),
             rebuilt_pools,
+            backend_name,
         ) = match loaded {
             Ok(v) => v,
             Err(summary) => {
@@ -2374,6 +2440,9 @@ impl AppCoreState {
             .store(strat_locked || newer_locked, Ordering::SeqCst);
         self.meme_persistence_locked
             .store(meme_locked || newer_locked, Ordering::SeqCst);
+        if let Ok(mut b) = self.secret_storage_backend.write() {
+            *b = backend_name;
+        }
         if let Ok(mut s) = self.db_error_summary.write() {
             *s = None;
         }
@@ -2833,6 +2902,7 @@ impl AppCoreState {
         query: &SquareFeedQuery,
         max_age_ms: i64,
     ) -> Result<(SquareFeedPage, bool), BinanceNetError> {
+        bcm_binance::validate_square_feed_query(query)?;
         let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let key = Self::normalize_square_feed_key(query);
         let now_ms = SystemTime::now()
@@ -4503,24 +4573,24 @@ impl AppCoreState {
     }
 
     pub fn delete_price_alert_rule_sync(&self, id: &str) -> Result<Vec<PriceAlertRule>, String> {
+        let valid_id = validate_non_empty_id(id, "预警规则 ID")?;
         self.ensure_db_writable()?;
         let _op_guard = self
             .price_alert_rules_op_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         self.active_storage()
-            .delete_price_alert_rule(id)
+            .delete_price_alert_rule(&valid_id)
             .map_err(|e| e.to_string())?;
-        let trimmed = id.trim();
         if let Ok(mut pending) = self.pending_price_rule_updates.lock() {
-            pending.remove(trimmed);
+            pending.remove(&valid_id);
         }
         let mut cache = self
             .price_alert_rules_cache
             .write()
             .unwrap_or_else(|p| p.into_inner());
         let list_mut = Arc::make_mut(&mut *cache);
-        list_mut.retain(|r| r.id.trim() != trimmed);
+        list_mut.retain(|r| r.id.trim() != valid_id);
         Ok((**cache).clone())
     }
 
@@ -4798,6 +4868,7 @@ impl AppCoreState {
         &self,
         portfolio_id: &str,
     ) -> Result<Vec<WatchedTraderRecord>, String> {
+        let valid_pid = validate_non_empty_id(portfolio_id, "带单员 ID")?;
         self.ensure_db_writable()?;
         let next = {
             let mut cache = self
@@ -4805,18 +4876,17 @@ impl AppCoreState {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             self.active_storage()
-                .remove_watched_trader(portfolio_id)
+                .remove_watched_trader(&valid_pid)
                 .map_err(|e| e.to_string())?;
-            let trimmed = portfolio_id.trim();
-            cache.retain(|w| w.portfolio_id != trimmed);
+            cache.retain(|w| w.portfolio_id != valid_pid);
             if let Ok(mut w) = self.latest_trader_snapshots.try_write() {
-                w.remove(trimmed);
+                w.remove(&valid_pid);
             }
             if let Ok(mut w) = self.latest_trader_snapshot_epochs.try_write() {
-                w.remove(trimmed);
+                w.remove(&valid_pid);
             }
             if let Ok(mut w) = self.trader_snapshot_cache.try_write() {
-                w.retain(|(pid, _), _| pid != trimmed);
+                w.retain(|(pid, _), _| pid != &valid_pid);
             }
             cache.clone()
         };
@@ -5212,7 +5282,11 @@ impl AppCoreState {
             binance_testnet_api_key_masked,
             binance_testnet_api_secret_masked,
             ai_filter_api_key_masked,
-            secret_storage_backend: secret_storage_backend_name().to_string(),
+            secret_storage_backend: self
+                .secret_storage_backend
+                .read()
+                .map(|b| b.clone())
+                .unwrap_or_else(|_| secret_storage_backend_name().to_string()),
             undecryptable_keys: (!failed_keys.is_empty()).then_some(failed_keys),
         })
     }
@@ -6971,12 +7045,13 @@ pub async fn remove_watched_square_creator(
     author_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
+    let valid_author_id = sanitize_ui_result(validate_non_empty_id(&author_id, "广场博主 ID"))?;
     sanitize_ui_result(state.ensure_db_writable())?;
     let storage = state.active_storage();
     sanitize_ui_result(
         tokio::task::spawn_blocking(move || {
             storage
-                .remove_watched_square_creator(&author_id)
+                .remove_watched_square_creator(&valid_author_id)
                 .map_err(|e| e.to_string())?;
             storage
                 .list_watched_square_creators()
@@ -8927,19 +9002,9 @@ impl AppCoreState {
                 staged_cands = Some(cands.clone());
                 staged_scan_ms = Some(now_ms);
                 staged_err = Some(None);
-                let prev_prices: Vec<(String, f64)> = next_port
-                    .open_positions
-                    .iter()
-                    .map(|p| (p.id.clone(), p.current_price_usd))
-                    .collect();
+                let prev_snap = snapshot_meme_positions(&next_port.open_positions);
                 let mtm_events = next_port.mark_to_market(&price_map, &live_cfg, now_ms);
-                let price_moved = next_port.open_positions.iter().any(|p| {
-                    prev_prices
-                        .iter()
-                        .find(|(id, _)| id == &p.id)
-                        .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
-                });
-                if !mtm_events.is_empty() || price_moved {
+                if !mtm_events.is_empty() || meme_positions_mutated(&prev_snap, &next_port.open_positions) {
                     dirty = true;
                     log_events.extend(mtm_events);
                 }
@@ -8985,19 +9050,11 @@ impl AppCoreState {
                 let safe_err = sanitize_error_for_ui(&err);
                 staged_err = Some(Some(safe_err));
                 if !price_map.is_empty() {
-                    let prev_prices: Vec<(String, f64)> = next_port
-                        .open_positions
-                        .iter()
-                        .map(|p| (p.id.clone(), p.current_price_usd))
-                        .collect();
+                    let prev_snap = snapshot_meme_positions(&next_port.open_positions);
                     let mtm_events = next_port.mark_to_market(&price_map, &live_cfg, now_ms);
-                    let price_moved = next_port.open_positions.iter().any(|p| {
-                        prev_prices
-                            .iter()
-                            .find(|(id, _)| id == &p.id)
-                            .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
-                    });
-                    if !mtm_events.is_empty() || price_moved {
+                    if !mtm_events.is_empty()
+                        || meme_positions_mutated(&prev_snap, &next_port.open_positions)
+                    {
                         dirty = true;
                         log_events.extend(mtm_events);
                     }
@@ -9066,19 +9123,9 @@ impl AppCoreState {
         if next_port.open_positions.is_empty() {
             return Ok(false);
         }
-        let prev_prices: Vec<(String, f64)> = next_port
-            .open_positions
-            .iter()
-            .map(|p| (p.id.clone(), p.current_price_usd))
-            .collect();
+        let prev_snap = snapshot_meme_positions(&next_port.open_positions);
         let mtm_events = next_port.mark_to_market(&price_map, &live_cfg, now_ms);
-        let price_moved = next_port.open_positions.iter().any(|p| {
-            prev_prices
-                .iter()
-                .find(|(id, _)| id == &p.id)
-                .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
-        });
-        let dirty = !mtm_events.is_empty() || price_moved;
+        let dirty = !mtm_events.is_empty() || meme_positions_mutated(&prev_snap, &next_port.open_positions);
         if dirty {
             if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
                 return Ok(false);
@@ -9138,21 +9185,41 @@ impl AppCoreState {
                     }
                 }
             };
-            let outcome = match (dex_base, rugcheck_base, goplus_base) {
-                (Some(d), Some(r), Some(g)) => {
-                    scan_golden_dogs_with_report_and_proxy(
-                        cfg.chain,
-                        &cfg,
-                        now_ms,
-                        d,
-                        r,
-                        g,
-                        &proxy_mode,
-                    )
-                    .await
+            let outcome = if let Some(secs) = pr.rate_limited_retry_secs {
+                bcm_strategy::OnchainScanOutcome {
+                    result: Err(format!(
+                        "DexScreener 链上报价触发 HTTP 429 限流，已跳过本轮扫链，请等待 {secs}s 后重试"
+                    )),
+                    rate_limited_retry_secs: Some(secs),
                 }
-                _ => scan_golden_dogs_with_report_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await,
+            } else {
+                match (dex_base, rugcheck_base, goplus_base) {
+                    (Some(d), Some(r), Some(g)) => {
+                        scan_golden_dogs_with_report_and_proxy(
+                            cfg.chain,
+                            &cfg,
+                            now_ms,
+                            d,
+                            r,
+                            g,
+                            &proxy_mode,
+                        )
+                        .await
+                    }
+                    _ => {
+                        scan_golden_dogs_with_report_proxy(cfg.chain, &cfg, now_ms, &proxy_mode)
+                            .await
+                    }
+                }
             };
+            if let Some(secs) = outcome.rate_limited_retry_secs {
+                self.append_strategy_log(
+                    "WARN",
+                    "MEME",
+                    format!("DexScreener 手动扫链触发 HTTP 429 限流，建议退避 {secs}s"),
+                )
+                .await;
+            }
             (outcome.result, pr)
         };
         if let Some(ref price_err) = price_report.error {
@@ -9179,7 +9246,7 @@ impl AppCoreState {
                     .await;
                 if res.is_ok() {
                     if let Some(price_err) = price_report.error {
-                        *self.meme_last_error.write().await = Some(price_err);
+                        *self.meme_last_error.write().await = Some(sanitize_error_for_ui(&price_err));
                     }
                 }
                 res
@@ -16728,5 +16795,129 @@ mod tests {
             .expect("refetch after epoch bump");
         assert!(r3.starts_with("data:image/jpeg;base64,"));
         assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_issue_607_trailing_stop_micro_tick_persists_and_mtm_error_is_sanitized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("meme_607.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("open");
+
+        let mut cand = bcm_strategy::sample_sandbox_candidates(1_750_000_000_000)[0].clone();
+        cand.price_usd = 1.0;
+        cand.audit.buy_tax_pct = 0.0;
+        cand.audit.sell_tax_pct = 0.0;
+        {
+            let mut port = state.meme_sniper_portfolio.write().await;
+            let mut pos = port
+                .snipe_buy(&cand, &bcm_strategy::MemeSniperConfig::default(), 1_750_000_000_000)
+                .expect("snipe");
+            // Simulate already doubled principal out and peak just below 2.5x (`2.49995`),
+            // so a tiny <= 0.01% uptick (`2.5001`, within 1e-4 price tolerance) crosses 2.5x trailing stop!
+            pos.doubled_principal_out = true;
+            pos.entry_price_usd = 1.0;
+            pos.current_price_usd = 2.49995;
+            pos.peak_price_usd = 2.49995;
+            pos.stop_loss_price_usd = 1.05;
+            port.open_positions = vec![pos];
+            state
+                .write_meme_snapshot_to_storage(&bcm_strategy::MemeSniperConfig::default(), &port)
+                .await
+                .expect("seed");
+        }
+
+        let mut pm = HashMap::new();
+        pm.insert(
+            bcm_strategy::chain_address_key(&cand.chain, &cand.token_address),
+            2.5001,
+        );
+        let dirty = state
+            .apply_meme_mtm_only_outcome(pm, 1_750_000_030_000, None)
+            .await
+            .expect("mtm");
+        assert!(
+            dirty,
+            "crossing 2.5x trailing stop on <=0.01% micro tick must mark dirty=true and persist stop_loss_price_usd"
+        );
+        drop(state);
+
+        let reopened = AppCoreState::open_at(&db_path).expect("reopen");
+        let dash = reopened.get_meme_radar_dashboard_state().await;
+        assert!(
+            dash.portfolio.open_positions[0].stop_loss_price_usd > 1.70,
+            "updated 2.5x trailing stop_loss_price_usd must persist to SQLite, got {}",
+            dash.portfolio.open_positions[0].stop_loss_price_usd
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_640_commands_reject_invalid_sound_mode_square_bounds_and_delete_ids() {
+        let state = AppCoreState::new_in_memory().expect("mem");
+        let bad_sound = AppSettings {
+            alert_sound_mode: Some("invalid_huge_mode".repeat(50)),
+            ..AppSettings::default()
+        };
+        assert!(
+            state.save_settings_sync(bad_sound).is_err(),
+            "save_settings_sync must reject non-allowlisted alert_sound_mode"
+        );
+
+        let valid_sound = AppSettings {
+            alert_sound_mode: Some("urgent_alarm".into()),
+            ..AppSettings::default()
+        };
+        assert!(state.save_settings_sync(valid_sound).is_ok());
+
+        assert!(state.delete_price_alert_rule_sync("").is_err());
+        assert!(state.delete_price_alert_rule_sync(&"x".repeat(200)).is_err());
+        assert!(state.remove_watched_trader_sync("   ").is_err());
+        assert!(state.remove_watched_trader_sync(&"1".repeat(200)).is_err());
+
+        let client = state.square_client().await;
+        assert!(
+            state
+                .get_or_fetch_square_feed_with_client(
+                    &client,
+                    &SquareFeedQuery {
+                        tab: SquareFeedTab::Discover,
+                        page_index: 1,
+                        page_size: 20,
+                        coin: Some("BAD!@#COIN".into()),
+                    },
+                    60_000,
+                )
+                .await
+                .is_err(),
+            "get_or_fetch_square_feed must reject invalid non-empty coin filter"
+        );
+    }
+
+    #[test]
+    fn test_issue_415_degraded_keyring_warning_and_backend_name_propagation() {
+        let storage = Arc::new(
+            Storage::open_in_memory(bcm_storage::platform_cipher_in_memory().expect("cipher"))
+                .expect("mem"),
+        );
+        let status = bcm_storage::MasterKeyStatus {
+            created_new_key: false,
+            quarantined_corrupt_key: false,
+            migrated_from_keyfile: false,
+            degraded_to_keyfile: true,
+            backend_name: bcm_storage::DEGRADED_KEYFILE_BACKEND_NAME.to_string(),
+        };
+        let state = AppCoreState::from_storage_with_recovery(storage, status).expect("state");
+        let sec = state.get_secret_status_sync().expect("secret status");
+        assert_eq!(
+            sec.secret_storage_backend,
+            bcm_storage::DEGRADED_KEYFILE_BACKEND_NAME
+        );
+        let warns = state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("degraded keyring must emit startup warning");
+        assert!(
+            warns.iter().any(|w| w.contains("系统凭据库") && w.contains("降级")),
+            "expected degraded keyring warning, got: {warns:?}"
+        );
     }
 }
