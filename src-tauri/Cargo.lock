@@ -357,12 +357,14 @@ dependencies = [
  "bcm-storage",
  "ring",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "ts-rs",
  "windows-sys 0.61.2",
+ "zbus",
  "zeroize",
 ]
 
@@ -3849,6 +3851,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-plugin",
+ "zeroize",
 ]
 
 [[package]]

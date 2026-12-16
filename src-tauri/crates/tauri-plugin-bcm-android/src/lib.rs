@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use tauri::{plugin::TauriPlugin, Manager, Runtime};
+use zeroize::Zeroizing;
 
 #[cfg(target_os = "android")]
 use tauri::plugin::PluginHandle;
@@ -53,6 +54,90 @@ pub struct AndroidAlertPayload {
 #[derive(Debug, Deserialize)]
 struct PostAlertResult {
     posted: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WrapMasterKeyPayload<'a> {
+    alias: &'a str,
+    key_b64: &'a str,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WrapMasterKeyResult {
+    wrapped_b64: String,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnwrapMasterKeyPayload<'a> {
+    alias: &'a str,
+    wrapped_b64: &'a str,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnwrapMasterKeyResult {
+    key_b64: String,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn b64_encode(input: &[u8]) -> Zeroizing<String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Zeroizing::new(String::with_capacity(input.len().div_ceil(3) * 4));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 0x3F] as char);
+        out.push(TABLE[(n >> 12) & 0x3F] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 0x3F] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 0x3F] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(any(target_os = "android", test))]
+fn b64_decode(input: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let (chunks, rem) = clean.as_chunks::<4>();
+    if !rem.is_empty() {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(chunks.len() * 3));
+    for chunk in chunks {
+        let a = val(chunk[0]).ok_or_else(|| "invalid base64 char".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "invalid base64 char".to_string())?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        let c = if c_pad { 0 } else { val(chunk[2]).ok_or_else(|| "invalid base64 char".to_string())? };
+        let d = if d_pad { 0 } else { val(chunk[3]).ok_or_else(|| "invalid base64 char".to_string())? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if !c_pad {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !d_pad {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 pub struct BcmAndroid<R: Runtime> {
@@ -182,6 +267,63 @@ impl<R: Runtime> BcmAndroid<R> {
     ) -> Result<bool, String> {
         Ok(false)
     }
+
+    #[cfg(target_os = "android")]
+    pub fn wrap_master_key(&self, alias: &str, key_bytes: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let key_b64 = b64_encode(key_bytes);
+        let res: WrapMasterKeyResult = self
+            .mobile_handle
+            .run_mobile_plugin(
+                "wrapMasterKey",
+                WrapMasterKeyPayload {
+                    alias,
+                    key_b64: &key_b64,
+                },
+            )
+            .map_err(|e| format!("Android Keystore 封装主密钥失败: {e}"))?;
+        let raw = b64_decode(&res.wrapped_b64)?;
+        Ok(raw.to_vec())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn wrap_master_key(&self, _alias: &str, _key_bytes: &[u8; 32]) -> Result<Vec<u8>, String> {
+        Err("Android Keystore is only supported on Android".into())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn unwrap_master_key(
+        &self,
+        alias: &str,
+        wrapped_blob: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
+        let wrapped_b64 = b64_encode(wrapped_blob);
+        let res: UnwrapMasterKeyResult = self
+            .mobile_handle
+            .run_mobile_plugin(
+                "unwrapMasterKey",
+                UnwrapMasterKeyPayload {
+                    alias,
+                    wrapped_b64: &wrapped_b64,
+                },
+            )
+            .map_err(|e| format!("Android Keystore 解封主密钥失败: {e}"))?;
+        let raw = b64_decode(&res.key_b64)?;
+        if raw.len() != 32 {
+            return Err("Android Keystore 解封后的主密钥长度异常".into());
+        }
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&raw);
+        Ok(out)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn unwrap_master_key(
+        &self,
+        _alias: &str,
+        _wrapped_blob: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
+        Err("Android Keystore is only supported on Android".into())
+    }
 }
 
 pub trait BcmAndroidExt<R: Runtime> {
@@ -244,6 +386,10 @@ mod tests {
         assert!(kt_plugin.contains("appResumed"));
         assert!(kt_plugin.contains("appPaused"));
         assert!(kt_plugin.contains("unregisterNetworkChangeMonitor"));
+        assert!(kt_plugin.contains("AndroidKeyStore"));
+        assert!(kt_plugin.contains("AES/GCM/NoPadding"));
+        assert!(kt_plugin.contains("wrapMasterKey"));
+        assert!(kt_plugin.contains("unwrapMasterKey"));
 
         let kt_service = include_str!("../android/src/main/java/BcmMonitorForegroundService.kt");
         assert!(kt_service.contains("FOREGROUND_SERVICE_TYPE_DATA_SYNC"));
@@ -275,5 +421,13 @@ mod tests {
         assert!(json.contains(r#""ignoringBatteryOptimizations":false"#));
         assert!(json.contains(r#""sdkInt":34"#));
         assert!(json.contains(r#""lastStopReason":"timeout_data_sync_6h""#));
+    }
+
+    #[test]
+    fn test_issue_415_base64_roundtrip_for_android_keystore_bridge() {
+        let sample = [0x5Au8; 32];
+        let enc = super::b64_encode(&sample);
+        let dec = super::b64_decode(&enc).expect("decode");
+        assert_eq!(dec.as_slice(), &sample);
     }
 }

@@ -628,8 +628,8 @@ impl ShortTermElfEngine {
             headline: headline.clone(),
             detail: detail.clone(),
             price,
-            delta_pct,
-            notional_usdt,
+            delta_pct: delta_pct.filter(|v| v.is_finite()),
+            notional_usdt: notional_usdt.filter(|v| v.is_finite()),
             phone_triggered: phone_urgent,
             timestamp_ms: ts,
         };
@@ -917,24 +917,25 @@ impl ShortTermElfEngine {
         };
 
         // 2) RapidPump / RapidDump (1m & 5m)
-        let pump_1m = if min_1m.is_finite() && min_1m > 0.0 {
-            (price - min_1m) / min_1m * 100.0
-        } else {
-            0.0
+        let calc_pct_move = |diff: f64, base: f64| -> Option<f64> {
+            if !diff.is_finite() || !base.is_finite() || base <= 0.0 {
+                return None;
+            }
+            let pct = (diff / base) * 100.0;
+            pct.is_finite().then_some(pct)
         };
-        let pump_5m = if min_5m.is_finite() && min_5m > 0.0 {
-            (price - min_5m) / min_5m * 100.0
-        } else {
-            0.0
-        };
-        if pump_1m >= config.rapid_move_1m_pct || pump_5m >= config.rapid_move_5m_pct {
-            let (win_lbl, pct) = if pump_1m >= config.rapid_move_1m_pct {
-                ("1m", pump_1m)
+        let pump_1m = calc_pct_move(price - min_1m, min_1m);
+        let pump_5m = calc_pct_move(price - min_5m, min_5m);
+        let pump_1m_hit = pump_1m.is_some_and(|p| p >= config.rapid_move_1m_pct);
+        let pump_5m_hit = pump_5m.is_some_and(|p| p >= config.rapid_move_5m_pct);
+        if pump_1m_hit || pump_5m_hit {
+            let (win_lbl, pct) = if pump_1m_hit {
+                ("1m", pump_1m.unwrap_or(0.0))
             } else {
-                ("5m", pump_5m)
+                ("5m", pump_5m.unwrap_or(0.0))
             };
             let key = format!("elf:{sym}:pump");
-            if self.try_claim_cooldown(&key, ts, cd_ms) {
+            if pct.is_finite() && self.try_claim_cooldown(&key, ts, cd_ms) {
                 out.push(self.build_emission(
                     AnomalyKind::RapidPump,
                     &sym,
@@ -955,24 +956,18 @@ impl ShortTermElfEngine {
             }
         }
 
-        let dump_1m = if max_1m.is_finite() && max_1m > 0.0 {
-            (max_1m - price) / max_1m * 100.0
-        } else {
-            0.0
-        };
-        let dump_5m = if max_5m.is_finite() && max_5m > 0.0 {
-            (max_5m - price) / max_5m * 100.0
-        } else {
-            0.0
-        };
-        if dump_1m >= config.rapid_move_1m_pct || dump_5m >= config.rapid_move_5m_pct {
-            let (win_lbl, pct) = if dump_1m >= config.rapid_move_1m_pct {
-                ("1m", dump_1m)
+        let dump_1m = calc_pct_move(max_1m - price, max_1m);
+        let dump_5m = calc_pct_move(max_5m - price, max_5m);
+        let dump_1m_hit = dump_1m.is_some_and(|p| p >= config.rapid_move_1m_pct);
+        let dump_5m_hit = dump_5m.is_some_and(|p| p >= config.rapid_move_5m_pct);
+        if dump_1m_hit || dump_5m_hit {
+            let (win_lbl, pct) = if dump_1m_hit {
+                ("1m", dump_1m.unwrap_or(0.0))
             } else {
-                ("5m", dump_5m)
+                ("5m", dump_5m.unwrap_or(0.0))
             };
             let key = format!("elf:{sym}:dump");
-            if self.try_claim_cooldown(&key, ts, cd_ms) {
+            if pct.is_finite() && self.try_claim_cooldown(&key, ts, cd_ms) {
                 out.push(self.build_emission(
                     AnomalyKind::RapidDump,
                     &sym,
@@ -1189,7 +1184,7 @@ impl ShortTermElfEngine {
 
         // 5) VolumeSurge
         if let Some(mult) = vol_surge_ratio {
-            if mult >= config.volume_surge_mult {
+            if mult.is_finite() && mult >= config.volume_surge_mult {
                 let key = format!("elf:{sym}:vol_surge");
                 if self.try_claim_cooldown(&key, ts, cd_ms) {
                     let is_bull = price >= prev_p;
@@ -3324,6 +3319,41 @@ mod tests {
                 .iter()
                 .any(|e| e.item.kind == AnomalyKind::RapidPump),
             "rapid pump cooldown must survive skewed derivatives batch"
+        );
+    }
+
+    #[test]
+    fn test_issue_640_subnormal_price_does_not_emit_inf_rapid_move() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = Vec::new();
+        let t0 = 1_750_000_000_000;
+
+        // Tick 0: anomalous subnormal price ~1e-308
+        let _ = engine.ingest_ticker(
+            &mk_tick("SUBUSDT", 1e-308, 1e-308, 1e-308, 1e6, t0),
+            &cfg,
+            &mut rules,
+        );
+        // Tick 1: normal price 100.0 -> (100.0 - 1e-308) / 1e-308 * 100.0 overflows f64 to +inf
+        let emissions = engine.ingest_ticker(
+            &mk_tick("SUBUSDT", 100.0, 100.0, 1e-308, 1e6, t0 + 1_000),
+            &cfg,
+            &mut rules,
+        );
+        for e in &emissions {
+            assert!(
+                !e.item.headline.contains("inf") && !e.item.headline.contains("NaN"),
+                "headline must never contain +inf/NaN: {}",
+                e.item.headline
+            );
+            if let Some(d) = e.item.delta_pct {
+                assert!(d.is_finite(), "delta_pct must be finite, got {d}");
+            }
+        }
+        assert!(
+            !emissions.iter().any(|e| e.item.kind == AnomalyKind::RapidPump),
+            "non-finite overflow rapid move must not emit RapidPump"
         );
     }
 }

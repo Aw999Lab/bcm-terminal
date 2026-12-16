@@ -2,8 +2,9 @@ pub mod dpapi;
 
 pub use dpapi::{
     platform_cipher_for_db, platform_cipher_for_db_with_status, platform_cipher_in_memory,
-    secret_storage_backend_name, DpapiCipher, LocalKeyAeadCipher, LocalKeyAeadInit,
-    MasterKeyStatus,
+    register_android_keystore_bridge, secret_storage_backend_name, AndroidKeystoreBridge,
+    DpapiCipher, LocalKeyAeadCipher, LocalKeyAeadInit, MasterKeyStatus,
+    DEGRADED_KEYFILE_BACKEND_NAME,
 };
 
 use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
@@ -4277,5 +4278,184 @@ mod tests {
             .mark_price_alert_rules_triggered_batch(&[("future-cond-1".into(), true, 2000)])
             .expect("update triggered");
         assert_eq!(updated, vec!["future-cond-1".to_string()]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_issue_415_os_keyring_migration_sandbox_isolation_and_degraded_fallback() {
+        use std::collections::HashMap;
+        use std::sync::Mutex as StdMutex;
+
+        struct MockKeyring {
+            store: StdMutex<HashMap<String, [u8; 32]>>,
+            fail_all: bool,
+        }
+
+        impl dpapi::OsKeyringBackend for MockKeyring {
+            fn backend_label(&self) -> &'static str {
+                "Mock OS Keychain (硬件凭据库)"
+            }
+
+            fn load_key(
+                &self,
+                account_id: &str,
+                _db_path: &Path,
+            ) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+                if self.fail_all {
+                    return Err("keyring locked".into());
+                }
+                let g = self.store.lock().unwrap();
+                Ok(g.get(account_id).copied().map(Zeroizing::new))
+            }
+
+            fn store_key(
+                &self,
+                account_id: &str,
+                _db_path: &Path,
+                key: &[u8; 32],
+            ) -> Result<(), String> {
+                if self.fail_all {
+                    return Err("keyring locked".into());
+                }
+                let mut g = self.store.lock().unwrap();
+                g.insert(account_id.to_string(), *key);
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let keyring = MockKeyring {
+            store: StdMutex::new(HashMap::new()),
+            fail_all: false,
+        };
+
+        // 1) Fresh DB creates master key directly in OS keyring without writing `.master.key`
+        let fresh_db = dir.path().join("fresh.sqlite3");
+        let (cipher1, st1) =
+            dpapi::platform_cipher_for_db_with_keyring(&fresh_db, Some(&keyring))
+                .expect("fresh keyring cipher");
+        assert!(st1.created_new_key);
+        assert!(!st1.degraded_to_keyfile);
+        assert_eq!(st1.backend_name, "Mock OS Keychain (硬件凭据库)");
+        assert!(
+            !fresh_db.with_extension("master.key").exists(),
+            "fresh DB must NOT write plaintext .master.key when OS keyring succeeds"
+        );
+        {
+            let store = Storage::open(&fresh_db, cipher1).expect("open fresh");
+            store.set_secret("feishu_webhook", "https://open.feishu.cn/hook/abc").expect("set");
+        }
+        let (cipher1_reopen, st1_reopen) =
+            dpapi::platform_cipher_for_db_with_keyring(&fresh_db, Some(&keyring))
+                .expect("reopen keyring cipher");
+        assert!(!st1_reopen.created_new_key);
+        let reopened = Storage::open(&fresh_db, cipher1_reopen).expect("reopen");
+        assert_eq!(
+            reopened.get_secret("feishu_webhook").unwrap().as_deref().map(|s| s.as_str()),
+            Some("https://open.feishu.cn/hook/abc")
+        );
+
+        // 2) Legacy DB with `.master.key` migrates losslessly to OS keyring & wipes old file
+        let legacy_db = dir.path().join("legacy.sqlite3");
+        let legacy_key_path = legacy_db.with_extension("master.key");
+        let legacy_cipher = Arc::new(
+            LocalKeyAeadCipher::from_or_create_key_file(&legacy_key_path).expect("legacy key"),
+        );
+        assert!(legacy_key_path.exists());
+        {
+            let store = Storage::open(&legacy_db, legacy_cipher).expect("seed legacy");
+            store.set_secret("pushplus_token", "pp_legacy_123").expect("set legacy secret");
+        }
+        let (migrated_cipher, mig_st) =
+            dpapi::platform_cipher_for_db_with_keyring(&legacy_db, Some(&keyring))
+                .expect("migrate legacy");
+        assert!(mig_st.migrated_from_keyfile);
+        assert!(!mig_st.degraded_to_keyfile);
+        assert!(
+            !legacy_key_path.exists(),
+            "legacy .master.key must be securely deleted after migration"
+        );
+        let migrated_store = Storage::open(&legacy_db, migrated_cipher).expect("open migrated");
+        assert_eq!(
+            migrated_store.get_secret("pushplus_token").unwrap().as_deref().map(|s| s.as_str()),
+            Some("pp_legacy_123")
+        );
+
+        // 3) Sandbox profile isolation (`profiles/dogfood/bcm_v2.sqlite3` gets distinct keyring account)
+        let dogfood_db = dir.path().join("profiles").join("dogfood").join("bcm_v2.sqlite3");
+        let (_dog_cipher, dog_st) =
+            dpapi::platform_cipher_for_db_with_keyring(&dogfood_db, Some(&keyring))
+                .expect("dogfood cipher");
+        assert!(dog_st.created_new_key);
+        assert_ne!(
+            dpapi::keyring_account_id(&fresh_db),
+            dpapi::keyring_account_id(&dogfood_db),
+            "dogfood profile DB must have distinct keyring account id"
+        );
+
+        // 4) Unavailable/locked OS keyring degrades cleanly to `.master.key` with explicit degraded flag
+        let degraded_db = dir.path().join("degraded.sqlite3");
+        let broken_keyring = MockKeyring {
+            store: StdMutex::new(HashMap::new()),
+            fail_all: true,
+        };
+        let (deg_cipher, deg_st) =
+            dpapi::platform_cipher_for_db_with_keyring(&degraded_db, Some(&broken_keyring))
+                .expect("degraded fallback");
+        assert!(deg_st.degraded_to_keyfile);
+        assert_eq!(deg_st.backend_name, DEGRADED_KEYFILE_BACKEND_NAME);
+        assert!(degraded_db.with_extension("master.key").exists());
+        let deg_store = Storage::open(&degraded_db, deg_cipher).expect("open degraded");
+        deg_store.set_secret("ntfy_topic_url", "https://ntfy.sh/test-topic").expect("set");
+
+        // 5) Migrated DB with existing secrets must fail-closed when OS keyring later errors/locks,
+        //    never silently minting a divergent `.master.key`
+        let split_err =
+            dpapi::platform_cipher_for_db_with_keyring(&legacy_db, Some(&broken_keyring))
+                .err()
+                .expect("locked keyring with existing secrets must fail closed");
+        assert!(
+            !legacy_db.with_extension("master.key").exists(),
+            "must NOT mint a divergent .master.key on keyring error: {split_err}"
+        );
+
+        // 6) Sealed blob on disk (Android) failing unwrap must fail closed without minting `.master.key`
+        let sealed_db = dir.path().join("sealed.sqlite3");
+        std::fs::write(sealed_db.with_extension("master.key.sealed"), b"wrapped-blob")
+            .expect("write sealed");
+        assert!(
+            dpapi::platform_cipher_for_db_with_keyring(&sealed_db, Some(&broken_keyring)).is_err()
+        );
+        assert!(!sealed_db.with_extension("master.key").exists());
+
+        // 7) If store_key succeeds but immediate read-back verification fails, fail closed instead of
+        //    falling back to minting a different `.master.key`
+        struct FlakyReadbackKeyring;
+        impl dpapi::OsKeyringBackend for FlakyReadbackKeyring {
+            fn backend_label(&self) -> &'static str {
+                "FlakyReadback"
+            }
+            fn load_key(
+                &self,
+                _account_id: &str,
+                _db_path: &Path,
+            ) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+                Ok(None)
+            }
+            fn store_key(
+                &self,
+                _account_id: &str,
+                _db_path: &Path,
+                _key: &[u8; 32],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let rb_db = dir.path().join("readback_fail.sqlite3");
+        assert!(
+            dpapi::platform_cipher_for_db_with_keyring(&rb_db, Some(&FlakyReadbackKeyring))
+                .is_err()
+        );
+        assert!(!rb_db.with_extension("master.key").exists());
     }
 }

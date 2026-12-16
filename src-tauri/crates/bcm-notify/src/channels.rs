@@ -346,7 +346,9 @@ async fn verify_provider_response(
         )));
     }
 
-    let text = resp.text().await.map_err(map_reqwest_err)?;
+    let text = bcm_binance::read_response_text_limited(resp, bcm_binance::MAX_NOTIFY_RESPONSE_BYTES)
+        .await
+        .map_err(NotifyError::HttpFailed)?;
     if text.trim().is_empty() {
         return Err(NotifyError::HttpFailed(
             "通知服务返回空响应，请稍后重试或核对密钥是否有效".into(),
@@ -452,5 +454,38 @@ mod tests {
         assert!(validate_ntfy_topic_url("ab").is_err());
         assert!(validate_ntfy_topic_url("https://ntfy.sh/").is_err());
         assert!(validate_ntfy_topic_url("https://ntfy.sh/a/b").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_issue_640_notify_verify_provider_response_rejects_oversized_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5242880\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                });
+            }
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("send");
+        let err = verify_provider_response(resp, &["code"], &[0])
+            .await
+            .expect_err("oversized notify response must fail");
+        assert!(
+            err.to_string().contains("超出上限"),
+            "expected size limit error, got: {err}"
+        );
+        srv.abort();
     }
 }

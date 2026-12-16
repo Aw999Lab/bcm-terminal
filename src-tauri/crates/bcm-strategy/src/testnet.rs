@@ -477,13 +477,18 @@ impl TestnetExecutor {
             self.shared_time.clock.record_failure();
             return Err(format!("Testnet 校时 HTTP {}", resp.status()));
         }
-        let json: Value = match resp.json().await {
+        let json: Value = match bcm_binance::read_response_json_limited(
+            resp,
+            bcm_binance::MAX_ONCHAIN_RESPONSE_BYTES,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(e) => {
                 self.shared_time.clock.record_failure();
                 return Err(format!(
                     "Testnet 校时响应解析失败: {}",
-                    bcm_core::sanitize_error_for_ui(&e.without_url().to_string())
+                    bcm_core::sanitize_error_for_ui(&e)
                 ));
             }
         };
@@ -646,10 +651,15 @@ impl TestnetExecutor {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let parsed_retry_after = parse_retry_after_header_secs(resp.headers(), now_unix_secs);
-            let body_text = resp.text().await.map_err(|e| {
-                let _ = e.without_url();
+            let body_text = bcm_binance::read_response_text_limited(
+                resp,
+                bcm_binance::MAX_ONCHAIN_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|err| {
                 SignedRequestError::TransportUncertain(format!(
-                    "Testnet 响应读取失败（HTTP {status}），请稍后重试"
+                    "Testnet 响应读取失败（HTTP {status}）: {}",
+                    bcm_core::sanitize_error_for_ui(&err)
                 ))
             })?;
 
@@ -890,8 +900,8 @@ impl TestnetExecutor {
         let confirmed = resp
             .get("leverage")
             .and_then(parse_num)
-            .map(|v| v.round() as u32)
-            .filter(|&v| v >= 1)
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.round().clamp(1.0, 125.0) as u32)
             .unwrap_or(lev);
         Ok(confirmed)
     }
@@ -4950,5 +4960,58 @@ mod tests {
             "expected partial_reduce_fill=(50.0, 1.25), got {err:?}"
         );
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_640_testnet_set_leverage_clamps_extreme_response_and_caps_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/fapi/v1/leverage") {
+                        let body = r#"{"leverage":999999999999}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/fapi/v1/time") {
+                        let body = r#"{"serverTime":1750000000000}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52428800\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let lev = exec
+            .set_leverage("k", "s", "BTCUSDT", 10)
+            .await
+            .expect("set_leverage");
+        assert!(
+            (1..=125).contains(&lev),
+            "set_leverage must clamp extreme response into 1..=125, got {lev}"
+        );
+
+        let err = exec
+            .fetch_usdt_balance_info("k", "s")
+            .await
+            .expect_err("oversized 50MB response must fail");
+        assert!(
+            err.contains("超出上限"),
+            "expected size limit error, got: {err}"
+        );
+        srv.abort();
     }
 }

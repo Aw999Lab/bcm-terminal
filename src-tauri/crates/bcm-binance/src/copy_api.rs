@@ -150,7 +150,8 @@ pub fn validate_portfolio_id(raw: &str) -> Result<&str, BinanceNetError> {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
         return Err(BinanceNetError::InvalidPayload(format!(
-            "invalid portfolio_id: {raw}"
+            "invalid portfolio_id: {}",
+            bcm_core::truncate_for_error(raw, 48)
         )));
     }
     Ok(pid)

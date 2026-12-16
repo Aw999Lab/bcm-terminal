@@ -767,6 +767,17 @@ fn redact_token_for_ui(token: &str) -> String {
     }
 }
 
+/// Truncates arbitrary input strings safely on UTF-8 char boundaries for error reporting.
+pub fn truncate_for_error(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 /// Sanitizes error strings before returning them to the UI so proxy credentials and local file paths never leak.
 pub fn sanitize_error_for_ui(raw: &str) -> String {
     let tokens: Vec<String> = raw

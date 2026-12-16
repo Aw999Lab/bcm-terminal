@@ -54,7 +54,8 @@ pub fn validate_symbol(raw: &str) -> Result<String, BinanceNetError> {
     let s = raw.trim().to_ascii_uppercase();
     if s.is_empty() || s.len() > 24 || !s.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(BinanceNetError::InvalidPayload(format!(
-            "invalid contract symbol: {raw}"
+            "invalid contract symbol: {}",
+            bcm_core::truncate_for_error(raw, 48)
         )));
     }
     Ok(s)
@@ -663,11 +664,13 @@ impl DerivativesClient {
             eprintln!("[bcm-binance] CoinGlass HTTP status error: {status}");
             return Err(format!("CoinGlass 接口返回 HTTP {status}"));
         }
-        let json: Value = resp.json().await.map_err(|e| {
-            let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
-            eprintln!("[bcm-binance] CoinGlass JSON parse failed: {clean}");
-            "CoinGlass 响应格式异常，请稍后重试".to_string()
-        })?;
+        let json: Value = crate::read_response_json_limited(resp, crate::MAX_ONCHAIN_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                let clean = bcm_core::redact_url_userinfo(&e);
+                eprintln!("[bcm-binance] CoinGlass JSON parse/read failed: {clean}");
+                format!("CoinGlass 响应读取或解析异常: {clean}")
+            })?;
         let code = json.get("code").and_then(|v| v.as_str());
         if code != Some("0") {
             let raw_msg = json.get("msg").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -2637,6 +2640,38 @@ mod tests {
             1,
             "concurrent cold CoinGlass lookups must coalesce into 1 upstream request"
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_640_coinglass_oversized_response_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52428800\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+        let err = client
+            .fetch_coinglass_1h_liq_map_with_base(&format!("http://{addr}"), "test-cg-key", 100_000, false)
+            .await
+            .expect_err("oversized 50MB CoinGlass response must fail");
+        assert!(err.contains("超出上限"), "expected size cap error, got: {err}");
         srv.abort();
     }
 }

@@ -9,6 +9,58 @@ use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
+pub const MAX_HTTP_TEXT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_HTTP_ERROR_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_NOTIFY_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MAX_ONCHAIN_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads an HTTP response body with a strict `Content-Length` + streaming byte cap to prevent OOM
+/// from malicious proxies or runaway upstream payloads.
+pub async fn read_response_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(format!(
+                "HTTP 响应体体积超出上限 ({content_len} > {max_bytes} 字节)"
+            ));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(summarize_reqwest_error)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "HTTP 响应体流式读取超出上限 ({max_bytes} 字节)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Reads a UTF-8 HTTP text response body with a strict byte cap.
+pub async fn read_response_text_limited(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_limited(resp, max_bytes).await?;
+    String::from_utf8(bytes).map_err(|_| "HTTP 响应体不是合法 UTF-8 文本".to_string())
+}
+
+/// Reads and deserializes a JSON HTTP response body with a strict byte cap.
+pub async fn read_response_json_limited<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let bytes = read_response_bytes_limited(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("JSON 响应解析失败: {e}"))
+}
+
 pub const DEFAULT_FAPI_ENDPOINTS: &[&str] = &[
     "https://fapi.binance.com",
     "https://www.binance.com",
@@ -2097,9 +2149,9 @@ impl ProxyHttpClients {
             }
         };
 
-        resp.text()
+        read_response_text_limited(resp, MAX_HTTP_TEXT_RESPONSE_BYTES)
             .await
-            .map_err(|e| BinanceNetError::Transport(summarize_reqwest_error(e)))
+            .map_err(BinanceNetError::Transport)
     }
 }
 
@@ -2907,7 +2959,9 @@ impl EndpointPool {
         }
         if code_u16 == 400 || code_u16 == 401 || code_u16 == 403 {
             let header_retry_after = Self::parse_429_retry_after_secs(resp.headers());
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_response_text_limited(resp, MAX_HTTP_ERROR_BODY_BYTES)
+                .await
+                .map_err(|msg| (BinanceNetError::Transport(msg), None))?;
             if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(api_code) = err_json.get("code").and_then(|v| v.as_i64()) {
                     let msg = err_json
@@ -3000,10 +3054,9 @@ impl EndpointPool {
             ));
         }
 
-        let text = resp
-            .text()
+        let text = read_response_text_limited(resp, MAX_HTTP_TEXT_RESPONSE_BYTES)
             .await
-            .map_err(|e| (BinanceNetError::Transport(summarize_reqwest_error(e)), None))?;
+            .map_err(|msg| (BinanceNetError::Transport(msg), None))?;
         let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
             (
                 BinanceNetError::InvalidPayload(format!("响应格式不是合法 JSON：{e}")),
@@ -5803,5 +5856,71 @@ mod macos_proxy_tests {
 
         proxy_srv.abort();
         direct_srv.abort();
+    }
+}
+
+#[cfg(test)]
+mod response_limit_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_issue_640_oversized_http_response_rejected_without_unbounded_alloc() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/chunked") {
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(headers.as_bytes()).await;
+                        let chunk_payload = vec![b' '; 65536];
+                        let chunk_hdr = format!("{:x}\r\n", chunk_payload.len());
+                        for _ in 0..160 {
+                            if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+                                || sock.write_all(&chunk_payload).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    } else {
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(headers.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(3),
+        )
+        .expect("pool");
+
+        let err_cl = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("100MB Content-Length response must be rejected");
+        assert!(
+            err_cl.to_string().contains("超出上限"),
+            "expected Content-Length limit error, got: {err_cl}"
+        );
+
+        let err_chunked = pool
+            .get_json("/chunked")
+            .await
+            .expect_err("chunked >8MB response must be rejected");
+        assert!(
+            err_chunked.to_string().contains("超出上限"),
+            "expected streaming limit error, got: {err_chunked}"
+        );
+        srv.abort();
     }
 }

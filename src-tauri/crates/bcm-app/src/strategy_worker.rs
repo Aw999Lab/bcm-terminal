@@ -3663,6 +3663,14 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
     }
 }
 
+fn should_emit_meme_mtm_update(
+    dirty: bool,
+    prev_err: Option<&str>,
+    next_err: Option<&str>,
+) -> bool {
+    dirty || prev_err != next_err || next_err.is_some()
+}
+
 pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) -> Option<Duration> {
     run_meme_radar_cycle_with_urls(Some(app), state, None, None, None).await
 }
@@ -3747,27 +3755,35 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
             }
         }
         log_missing_meme_mtm_if_needed(state, &price_report.missing_keys).await;
-        let apply_res = {
+        let sanitized_err = price_report
+            .error
+            .as_deref()
+            .map(bcm_core::sanitize_error_for_ui);
+        let (apply_res, should_emit) = {
             let _cycle_guard = state.meme_cycle_lock.lock().await;
             if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
                 return None;
             }
+            let prev_err = state.meme_last_error.read().await.clone();
             if state.meme_scan_seq.load(Ordering::SeqCst) == start_scan_seq {
-                *state.meme_last_error.write().await = price_report.error.clone();
+                *state.meme_last_error.write().await = sanitized_err.clone();
             }
-            state
+            let res = state
                 .apply_meme_mtm_only_outcome(price_report.prices, now_ms, Some(start_epoch))
-                .await
+                .await;
+            let emit_needed = match &res {
+                Ok(dirty) => should_emit_meme_mtm_update(
+                    *dirty,
+                    prev_err.as_deref(),
+                    sanitized_err.as_deref(),
+                ),
+                Err(_) => false,
+            };
+            (res, emit_needed)
         };
         match apply_res {
-            Ok(true) => {
-                if let Some(handle) = app {
-                    let snapshot = state.get_meme_radar_dashboard_state().await;
-                    let _ = handle.emit("meme-radar-updated", &snapshot);
-                }
-            }
-            Ok(false) => {
-                if price_report.error.is_some() {
+            Ok(_) => {
+                if should_emit {
                     if let Some(handle) = app {
                         let snapshot = state.get_meme_radar_dashboard_state().await;
                         let _ = handle.emit("meme-radar-updated", &snapshot);
@@ -3801,6 +3817,34 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
             None => fetch_token_prices_usd_with_report_proxy(&price_pairs, &proxy_mode).await,
         }
     };
+    if let Some(secs) = price_report.rate_limited_retry_secs {
+        {
+            let _cycle_guard = state.meme_cycle_lock.lock().await;
+            if state.meme_epoch.load(Ordering::SeqCst) == start_epoch
+                && state.meme_scan_seq.load(Ordering::SeqCst) == start_scan_seq
+            {
+                let _ = state
+                    .apply_meme_mtm_only_outcome(price_report.prices, now_ms, Some(start_epoch))
+                    .await;
+                if let Some(ref price_err) = price_report.error {
+                    *state.meme_last_error.write().await =
+                        Some(bcm_core::sanitize_error_for_ui(price_err));
+                }
+            }
+        }
+        if let Some(handle) = app {
+            let snapshot = state.get_meme_radar_dashboard_state().await;
+            let _ = handle.emit("meme-radar-updated", &snapshot);
+        }
+        state
+            .append_strategy_log(
+                "WARN",
+                "MEME",
+                format!("DexScreener 持仓估价触发 HTTP 429 限流，跳过本轮扫链并退避 {secs}s"),
+            )
+            .await;
+        return Some(Duration::from_secs(secs));
+    }
     let scan_outcome = match (dex_base, rugcheck_base, goplus_base) {
         (Some(d), Some(r), Some(g)) => {
             scan_golden_dogs_with_report_and_proxy(cfg.chain, &cfg, now_ms, d, r, g, &proxy_mode)
@@ -3859,7 +3903,7 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
         {
             eprintln!("[bcm-app] meme_radar_cycle outcome error: {err}");
         } else if let Some(price_err) = price_report.error {
-            *state.meme_last_error.write().await = Some(price_err);
+            *state.meme_last_error.write().await = Some(bcm_core::sanitize_error_for_ui(&price_err));
         }
     }
     if let Some(handle) = app {
@@ -7397,5 +7441,99 @@ mod tests {
             0,
             "Paper mode with AI filter disabled must not decrypt AI or Testnet secrets"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_607_mtm_error_sanitize_recovery_emit_and_429_skip_scan() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hit_boosts = Arc::new(AtomicUsize::new(0));
+        let hit_boosts_srv = hit_boosts.clone();
+        let mtm_429 = Arc::new(AtomicBool::new(true));
+        let mtm_429_srv = mtm_429.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hb = hit_boosts_srv.clone();
+                let m429 = mtm_429_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/token-boosts/") || first_line.contains("/token-profiles/") {
+                        hb.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if m429.load(Ordering::SeqCst) {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 33\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"[{"chainId":"solana","pairAddress":"P1","baseToken":{"address":"So11111111111111111111111111111111111111112","symbol":"SOLM","name":"SolMeme"},"priceUsd":"0.001","liquidity":{"usd":50000}}]"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("mem"));
+        {
+            let mut cfg = state.meme_sniper_config.write().await;
+            cfg.auto_scan_enabled = true;
+        }
+        {
+            let mut mp = state.meme_sniper_portfolio.write().await;
+            mp.open_positions.push(bcm_strategy::PaperMemePosition {
+                id: "pos-607".into(),
+                chain: "solana".into(),
+                token_address: "So11111111111111111111111111111111111111112".into(),
+                symbol: "SOLM".into(),
+                name: "SolMeme".into(),
+                entry_price_usd: 0.001,
+                current_price_usd: 0.001,
+                qty: 20_000.0,
+                cost_usdt: 20.0,
+                realized_usdt: 0.0,
+                doubled_principal_out: false,
+                quad_take_profit_done: false,
+                peak_price_usd: 0.001,
+                stop_loss_price_usd: 0.0005,
+                buy_tax_pct: 0.0,
+                sell_tax_pct: 0.0,
+                unrealized_pnl_usdt: 0.0,
+                unrealized_pnl_pct: 0.0,
+                dex_url: String::new(),
+                opened_at_ms: 1_000,
+            });
+            mp.recompute_equity();
+        }
+
+        let base = format!("http://{addr}");
+        let backoff = run_meme_radar_cycle_with_urls(
+            None,
+            &state,
+            Some(&base),
+            Some(&base),
+            Some(&base),
+        )
+        .await;
+        assert_eq!(backoff, Some(Duration::from_secs(33)));
+        assert_eq!(
+            hit_boosts.load(Ordering::SeqCst),
+            0,
+            "MTM 429 must skip scan_golden_dogs on the same DexScreener domain"
+        );
+
+        // Verify recovery from Some(error) -> None triggers UI update emit even when dirty=false
+        assert!(should_emit_meme_mtm_update(false, Some("old err"), None));
+        assert!(!should_emit_meme_mtm_update(false, None, None));
+
+        srv.abort();
     }
 }
