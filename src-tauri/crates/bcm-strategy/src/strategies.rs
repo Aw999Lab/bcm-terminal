@@ -109,12 +109,16 @@ impl PrecomputedIndicators {
 }
 
 fn clamp_long_stop(close: f64, raw_stop: f64) -> f64 {
-    let floor = (close * 0.05).max(1e-8);
-    let clamped = raw_stop.max(floor);
+    let floor = close * 0.05;
+    let clamped = if raw_stop.is_finite() {
+        raw_stop.max(floor)
+    } else {
+        close * 0.99
+    };
     if RiskGuard::validate_stop_loss(PositionSideLabel::Long, close, clamped).is_ok() {
         clamped
     } else {
-        (close * 0.99).max(1e-8)
+        close * 0.99
     }
 }
 
@@ -128,17 +132,21 @@ fn clamp_short_stop(close: f64, raw_stop: f64) -> f64 {
     if RiskGuard::validate_stop_loss(PositionSideLabel::Short, close, clamped).is_ok() {
         clamped
     } else {
-        (close * 1.01).max(close + 1e-8)
+        close * 1.01
     }
 }
 
 fn clamp_short_take_profit(close: f64, raw_tp: f64) -> f64 {
-    let floor = (close * 0.05).max(1e-8);
-    let clamped = raw_tp.max(floor);
+    let floor = close * 0.05;
+    let clamped = if raw_tp.is_finite() {
+        raw_tp.max(floor)
+    } else {
+        close * 0.99
+    };
     if RiskGuard::validate_take_profit(PositionSideLabel::Short, close, clamped).is_ok() {
         clamped
     } else {
-        (close * 0.99).max(1e-8)
+        close * 0.99
     }
 }
 
@@ -329,7 +337,7 @@ fn evaluate_signal_from_values(
     {
         return hold(MarketRegime::Warmup, "行情或指标数据异常/零波动，暂停信号");
     }
-    let atr_pct = (atr / bar.close.max(1e-9)) * 100.0;
+    let atr_pct = (atr / bar.close) * 100.0;
 
     let regime = if atr_pct > 4.0 {
         MarketRegime::ExtremeVolatility
@@ -420,8 +428,11 @@ fn evaluate_signal_from_values(
 
             if ema20 > ema50 && bar.close > prev_high && rsi < 82.0 {
                 let stop = clamp_long_stop(bar.close, bar.close - 2.0 * atr);
-                // Keep fixed take-profit (~3R) strictly beyond 2R partial-breakeven (even after 0.03% entry slippage in ultra-low ATR)
-                let tp_dist = (6.0 * atr).max(4.0 * atr + bar.close * 0.0015);
+                let eff_risk = (bar.close - stop).max(0.0);
+                // Keep fixed take-profit (~3R) strictly beyond 2R partial-breakeven (even after 0.03% entry slippage or ULP stop fallback)
+                let tp_dist = (6.0 * atr)
+                    .max(3.0 * eff_risk)
+                    .max(2.0 * eff_risk + bar.close * 0.0015);
                 let tp = bar.close + tp_dist;
                 return StrategySignal {
                     action: SignalAction::OpenLong,
@@ -437,7 +448,10 @@ fn evaluate_signal_from_values(
             }
             if ema20 < ema50 && bar.close < prev_low && rsi > 18.0 {
                 let stop = clamp_short_stop(bar.close, bar.close + 2.0 * atr);
-                let tp_dist = (6.0 * atr).max(4.0 * atr + bar.close * 0.0015);
+                let eff_risk = (stop - bar.close).max(0.0);
+                let tp_dist = (6.0 * atr)
+                    .max(3.0 * eff_risk)
+                    .max(2.0 * eff_risk + bar.close * 0.0015);
                 let tp = clamp_short_take_profit(bar.close, bar.close - tp_dist);
                 return StrategySignal {
                     action: SignalAction::OpenShort,
@@ -482,7 +496,7 @@ fn evaluate_signal_from_values(
 
             if touched_lower && rsi <= 34.0 && bar.close > bar.open && bar.close < bb_mid {
                 let stop = clamp_long_stop(bar.close, (bar.low.min(prev_bar.low)) - 0.8 * atr);
-                let risk_dist = (bar.close - stop).max(1e-8);
+                let risk_dist = (bar.close - stop).max(0.0);
                 let min_tp_dist = (2.2 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
                 let tp = bb_mid.max(bar.close + min_tp_dist);
                 return StrategySignal {
@@ -499,7 +513,7 @@ fn evaluate_signal_from_values(
             }
             if touched_upper && rsi >= 66.0 && bar.close < bar.open && bar.close > bb_mid {
                 let stop = clamp_short_stop(bar.close, (bar.high.max(prev_bar.high)) + 0.8 * atr);
-                let risk_dist = (stop - bar.close).max(1e-8);
+                let risk_dist = (stop - bar.close).max(0.0);
                 let min_tp_dist = (2.2 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
                 let tp = clamp_short_take_profit(bar.close, bb_mid.min(bar.close - min_tp_dist));
                 return StrategySignal {
@@ -544,10 +558,10 @@ fn evaluate_signal_from_values(
             {
                 return hold(regime, "事件驱动区间行情数据异常，暂停信号");
             }
-            let span = (range_high - range_low).max(1e-9);
+            let span = (range_high - range_low).max(bar.close * 1e-9).max(1e-18);
             let pos_pct = (((bar.close - range_low) / span) * 100.0).clamp(0.0, 100.0);
-            let short_chg_pct = (bar.close / bars[short_idx].close.max(1e-9) - 1.0) * 100.0;
-            let macro_chg_pct = (bar.close / bars[win_start].close.max(1e-9) - 1.0) * 100.0;
+            let short_chg_pct = (bar.close / bars[short_idx].close - 1.0) * 100.0;
+            let macro_chg_pct = (bar.close / bars[win_start].close - 1.0) * 100.0;
 
             if let Some(side) = open_side {
                 let take_profit_exit = match side {
@@ -597,7 +611,8 @@ fn evaluate_signal_from_values(
                 let raw_stop = bar.low.min(prev_bar.low) - 0.6 * atr;
                 let risk_dist = (bar.close - raw_stop).clamp(0.8 * atr, 3.0 * atr);
                 let stop = clamp_long_stop(bar.close, bar.close - risk_dist);
-                let tp_dist = (2.5 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
+                let eff_risk = (bar.close - stop).max(0.0);
+                let tp_dist = (2.5 * eff_risk).max(2.0 * eff_risk + bar.close * 0.0015);
                 let tp = bar.close + tp_dist;
                 let tag = if setup_a_panic {
                     format!("熬鹰接恐慌 (短线 {short_chg_pct:.1}%, 区间分位 {pos_pct:.0}%)")
@@ -628,7 +643,8 @@ fn evaluate_signal_from_values(
                 let raw_stop = bar.high.max(prev_bar.high) + 0.6 * atr;
                 let risk_dist = (raw_stop - bar.close).clamp(0.8 * atr, 3.0 * atr);
                 let stop = clamp_short_stop(bar.close, bar.close + risk_dist);
-                let tp_dist = (2.5 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
+                let eff_risk = (stop - bar.close).max(0.0);
+                let tp_dist = (2.5 * eff_risk).max(2.0 * eff_risk + bar.close * 0.0015);
                 let tp = clamp_short_take_profit(bar.close, bar.close - tp_dist);
                 let tag = if setup_b_euphoria {
                     format!("熬鹰反亢奋 (短线 +{short_chg_pct:.1}%, 区间分位 {pos_pct:.0}%)")
@@ -659,9 +675,11 @@ fn evaluate_signal_from_values(
             }
             let event_bias = event_cfg.map(|e| e.bias).unwrap_or(EventCatalystBias::Neutral);
             let macro_start = end_idx.saturating_sub(48);
-            let macro_anchor = bars[macro_start].close.max(1e-8);
-            let macro_chg_pct = (bar.close / macro_anchor - 1.0) * 100.0;
-            let allow_long = event_bias != EventCatalystBias::Bearish && macro_chg_pct > -20.0;
+            let raw_macro_anchor = bars[macro_start].close;
+            let allow_long = raw_macro_anchor.is_finite()
+                && raw_macro_anchor > 0.0
+                && event_bias != EventCatalystBias::Bearish
+                && ((bar.close / raw_macro_anchor - 1.0) * 100.0) > -20.0;
             let allow_short = event_bias != EventCatalystBias::Bullish;
             let prev_window = &bars[end_idx - 20..end_idx];
             let prev_high = prev_window
@@ -684,8 +702,15 @@ fn evaluate_signal_from_values(
                 .iter()
                 .map(|b| b.low)
                 .fold(f64::INFINITY, f64::min);
+            if !prev_high.is_finite()
+                || !prev_low.is_finite()
+                || !recent_high_8.is_finite()
+                || !recent_low_8.is_finite()
+            {
+                return hold(regime, "裸K结构区间行情数据异常，暂停信号");
+            }
 
-            let range = (bar.high - bar.low).max(1e-9);
+            let range = (bar.high - bar.low).max(bar.close * 1e-9).max(1e-18);
             let body = (bar.close - bar.open).abs();
             let lower_wick = bar.open.min(bar.close) - bar.low;
             let upper_wick = bar.high - bar.open.max(bar.close);
@@ -759,7 +784,9 @@ fn evaluate_signal_from_values(
                 let raw_stop = bar.low - 0.35 * atr;
                 let risk_dist = (bar.close - raw_stop).clamp(0.5 * atr, 2.2 * atr);
                 let stop = clamp_long_stop(bar.close, bar.close - risk_dist);
-                let tp = (bar.close + 2.5 * risk_dist).max(prev_high);
+                let eff_risk = (bar.close - stop).max(0.0);
+                let tp_dist = (2.5 * eff_risk).max(2.0 * eff_risk + bar.close * 0.0015);
+                let tp = (bar.close + tp_dist).max(prev_high);
                 return StrategySignal {
                     action: SignalAction::OpenLong,
                     stop_price: Some(stop),
@@ -786,9 +813,11 @@ fn evaluate_signal_from_values(
                 let raw_stop = bar.high + 0.35 * atr;
                 let risk_dist = (raw_stop - bar.close).clamp(0.5 * atr, 2.2 * atr);
                 let stop = clamp_short_stop(bar.close, bar.close + risk_dist);
+                let eff_risk = (stop - bar.close).max(0.0);
+                let tp_dist = (2.5 * eff_risk).max(2.0 * eff_risk + bar.close * 0.0015);
                 let tp = clamp_short_take_profit(
                     bar.close,
-                    (bar.close - 2.5 * risk_dist).min(prev_low),
+                    (bar.close - tp_dist).min(prev_low),
                 );
                 return StrategySignal {
                     action: SignalAction::OpenShort,
@@ -812,6 +841,7 @@ fn evaluate_signal_from_values(
                     .fold(f64::NEG_INFINITY, f64::max);
                 let prev_vol_ok = avg_vol <= 0.0 || prev_bar.volume >= avg_vol * 1.20;
                 let breakout_retest = allow_long
+                    && prior_break_level.is_finite()
                     && prev_bar.close > prior_break_level
                     && prev_vol_ok
                     && bar.low <= prior_break_level * 1.008
@@ -822,7 +852,9 @@ fn evaluate_signal_from_values(
                     let raw_stop = bar.low.min(prior_break_level) - 0.4 * atr;
                     let risk_dist = (bar.close - raw_stop).clamp(0.5 * atr, 2.2 * atr);
                     let stop = clamp_long_stop(bar.close, bar.close - risk_dist);
-                    let tp = bar.close + 2.5 * risk_dist;
+                    let eff_risk = (bar.close - stop).max(0.0);
+                    let tp_dist = (2.5 * eff_risk).max(2.0 * eff_risk + bar.close * 0.0015);
+                    let tp = bar.close + tp_dist;
                     return StrategySignal {
                         action: SignalAction::OpenLong,
                         stop_price: Some(stop),
@@ -1479,5 +1511,210 @@ mod tests {
             Some(&bearish),
         );
         assert_eq!(sig_bear.action, SignalAction::Hold);
+    }
+
+    #[test]
+    fn test_issue_604_liquidity_sweep_low_atr_tp_stays_beyond_entry_and_2r() {
+        // Setup A (Long) in ultra-low ATR: prev_low = 99.99, prev_high = 100.01, bar.close = 100.0
+        let mut bars_a = Vec::new();
+        for i in 0..55 {
+            let p = 100.0 + ((i % 2) as f64) * 0.004;
+            let mut b = make_bar(i * 60_000, p, 100.01, 99.99, p);
+            b.volume = 100.0;
+            bars_a.push(b);
+        }
+        // Sweep below prev_low (99.99) with long lower wick, close at 100.0
+        let mut sweep_a = make_bar(55 * 60_000, 99.996, 100.002, 99.985, 100.0);
+        sweep_a.volume = 180.0;
+        bars_a.push(sweep_a);
+
+        let sig_a = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars_a,
+            bars_a.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig_a.action, SignalAction::OpenLong, "Setup A expected OpenLong: {sig_a:?}");
+        let stop_a = sig_a.stop_price.expect("setup A stop");
+        let tp_a = sig_a.take_profit_price.expect("setup A tp");
+        let entry_a = 100.0 * 1.0003;
+        let target_2r_a = entry_a + 2.0 * (entry_a - stop_a);
+        assert!(
+            tp_a > entry_a && tp_a > target_2r_a,
+            "Setup A low-ATR TP ({tp_a}) must stay strictly above entry ({entry_a}) and 2R ({target_2r_a})"
+        );
+
+        // Setup B (Short) in ultra-low ATR: prev_high = 100.01, prev_low = 99.99, bar.close = 100.0
+        let mut bars_b = Vec::new();
+        for i in 0..55 {
+            let p = 100.0 - ((i % 2) as f64) * 0.004;
+            let mut b = make_bar(i * 60_000, p, 100.01, 99.99, p);
+            b.volume = 100.0;
+            bars_b.push(b);
+        }
+        let mut sweep_b = make_bar(55 * 60_000, 100.004, 100.015, 99.998, 100.0);
+        sweep_b.volume = 180.0;
+        bars_b.push(sweep_b);
+
+        let sig_b = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars_b,
+            bars_b.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig_b.action, SignalAction::OpenShort, "Setup B expected OpenShort: {sig_b:?}");
+        let stop_b = sig_b.stop_price.expect("setup B stop");
+        let tp_b = sig_b.take_profit_price.expect("setup B tp");
+        let entry_b = 100.0 * 0.9997;
+        let target_2r_b = entry_b - 2.0 * (stop_b - entry_b);
+        assert!(
+            tp_b < entry_b && tp_b < target_2r_b,
+            "Setup B low-ATR TP ({tp_b}) must stay strictly below entry ({entry_b}) and 2R ({target_2r_b})"
+        );
+
+        // Setup C (Long breakout retest) in ultra-low ATR
+        let mut bars_c = Vec::new();
+        for i in 0..54 {
+            let p = 100.0 + ((i % 2) as f64) * 0.002;
+            let mut b = make_bar(i * 60_000, p, 100.005, 99.995, p);
+            b.volume = 100.0;
+            bars_c.push(b);
+        }
+        // Bar 54 breaks out above prior 20-bar high (100.005) with >= 1.2x avg vol
+        let mut brk = make_bar(54 * 60_000, 100.002, 100.012, 100.001, 100.010);
+        brk.volume = 200.0;
+        bars_c.push(brk);
+        // Bar 55 retests 100.005 without triggering sweep_low (prev_low = 99.995) and closes green above 100.005
+        let mut ret = make_bar(55 * 60_000, 100.005, 100.012, 100.003, 100.011);
+        ret.volume = 90.0;
+        bars_c.push(ret);
+
+        let sig_c = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars_c,
+            bars_c.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig_c.action, SignalAction::OpenLong, "Setup C expected OpenLong: {sig_c:?}");
+        let stop_c = sig_c.stop_price.expect("setup C stop");
+        let tp_c = sig_c.take_profit_price.expect("setup C tp");
+        let entry_c = 100.011 * 1.0003;
+        let target_2r_c = entry_c + 2.0 * (entry_c - stop_c);
+        assert!(
+            tp_c > entry_c && tp_c > target_2r_c,
+            "Setup C low-ATR TP ({tp_c}) must stay strictly above entry ({entry_c}) and 2R ({target_2r_c})"
+        );
+    }
+
+    #[test]
+    fn test_issue_604_liquidity_sweep_nan_macro_anchor_and_micro_price_clamps() {
+        // 1. Non-finite macro_anchor (NaN / <= 0) must block Long entries instead of clamping to 1e-8
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 60_000, base, base + 1.0, 98.5, base + 0.1);
+            b.volume = 100.0;
+            bars.push(b);
+        }
+        let mut sweep_low_bar = make_bar(60 * 60_000, 98.8, 99.6, 97.2, 99.3);
+        sweep_low_bar.volume = 180.0;
+        bars.push(sweep_low_bar);
+
+        let macro_idx = (bars.len() - 1).saturating_sub(48);
+        // (1a) Direct evaluate_signal_from_values with NaN macro_anchor
+        bars[macro_idx].close = f64::NAN;
+        let sig_nan_macro = evaluate_signal_from_values(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            bars.len() - 1,
+            None,
+            None,
+            0.0,
+            0,
+            None,
+            100.0,
+            100.0,
+            1.5,
+            45.0,
+            20.0,
+        );
+        assert_eq!(
+            sig_nan_macro.action,
+            SignalAction::Hold,
+            "NaN macro_anchor must block Long entry, got {sig_nan_macro:?}"
+        );
+        // (1b) evaluate_signal_at with non-positive (0.0) macro_anchor
+        bars[macro_idx].close = 0.0;
+        let sig_zero_macro = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(
+            sig_zero_macro.action,
+            SignalAction::Hold,
+            "zero macro_anchor must block Long entry, got {sig_zero_macro:?}"
+        );
+
+        // 2. Ultra-micro-price (<= 1e-8) clamp_long_stop & clamp_short_take_profit must remain valid
+        let micro_close = 1e-9;
+        let micro_long_stop = clamp_long_stop(micro_close, micro_close * 0.9);
+        assert!(
+            RiskGuard::validate_stop_loss(PositionSideLabel::Long, micro_close, micro_long_stop).is_ok(),
+            "micro-price long stop ({micro_long_stop}) must remain < close ({micro_close})"
+        );
+        let micro_short_tp = clamp_short_take_profit(micro_close, micro_close * 0.8);
+        assert!(
+            RiskGuard::validate_take_profit(PositionSideLabel::Short, micro_close, micro_short_tp).is_ok(),
+            "micro-price short tp ({micro_short_tp}) must remain < close ({micro_close})"
+        );
+        let micro_short_stop = clamp_short_stop(micro_close, micro_close);
+        assert!(
+            RiskGuard::validate_stop_loss(PositionSideLabel::Short, micro_close, micro_short_stop).is_ok()
+                && micro_short_stop < micro_close * 2.0,
+            "micro-price short stop ({micro_short_stop}) must stay proportional near close ({micro_close})"
+        );
+
+        // 3. TrendBreakout with ULP-underflow ATR (1e-12 on 100_000.0) must keep short TP beyond 2R
+        let mut tiny_bars = Vec::new();
+        for i in 0..55 {
+            let p = 100_000.0 - (i as f64) * 1e-10;
+            tiny_bars.push(make_bar(i * 60_000, p, p, p - 1e-12, p));
+        }
+        let last_close = 100_000.0 - 55.0 * 1e-10 - 1e-10;
+        tiny_bars.push(make_bar(55 * 60_000, last_close, last_close, last_close - 1e-12, last_close));
+        let sig_ulp = evaluate_signal_from_values(
+            StrategyPreset::TrendBreakout,
+            &tiny_bars,
+            tiny_bars.len() - 1,
+            None,
+            None,
+            0.0,
+            0,
+            None,
+            99_999.9,
+            100_000.0,
+            1e-12,
+            30.0,
+            25.0,
+        );
+        assert_eq!(sig_ulp.action, SignalAction::OpenShort);
+        let ulp_stop = sig_ulp.stop_price.unwrap();
+        let ulp_tp = sig_ulp.take_profit_price.unwrap();
+        let ulp_entry = last_close * 0.9997;
+        let ulp_2r = ulp_entry - 2.0 * (ulp_stop - ulp_entry);
+        assert!(
+            ulp_tp < ulp_2r,
+            "ULP fallback short TP ({ulp_tp}) must remain strictly beyond 2R ({ulp_2r})"
+        );
     }
 }
