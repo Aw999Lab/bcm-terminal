@@ -50,6 +50,7 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
   });
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
+  const [canScrollOverflow, setCanScrollOverflow] = useState(false);
 
   const pinned = tipMode === 2;
   const open = tipMode !== 0;
@@ -83,10 +84,15 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
   };
 
   useLayoutEffect(() => {
-    if (!open) return;
-    const measured = popRef.current?.getBoundingClientRect().height ?? 0;
+    if (!open) {
+      setCanScrollOverflow(false);
+      return;
+    }
+    const el = popRef.current;
+    const measured = el?.getBoundingClientRect().height ?? 0;
     updatePosition(measured > 0 ? measured : undefined);
-  }, [open, placement, text, label]);
+    setCanScrollOverflow(Boolean(pinned && el && el.scrollHeight > el.clientHeight + 1));
+  }, [open, pinned, placement, text, label]);
 
   useEffect(() => {
     const syncMode = (next: TipState) => {
@@ -110,7 +116,7 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
     if (!open) return;
     const onDocDown = (ev: MouseEvent) => {
       const target = ev.target as Node | null;
-      if (btnRef.current?.contains(target)) return;
+      if (btnRef.current?.contains(target) || (pinned && popRef.current?.contains(target))) return;
       updateSharedTipState({ pinnedId: null, hoverId: null });
     };
     const onDocFocusIn = (ev: FocusEvent) => {
@@ -196,6 +202,9 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
                 left: coords.left,
                 maxHeight: 'calc(100dvh - 24px)',
                 overflowY: 'auto',
+                ...(pinned && canScrollOverflow
+                  ? { pointerEvents: 'auto', overscrollBehavior: 'contain' }
+                  : {}),
               }}
             >
               <div className="bn-help-tip-title">{label}</div>

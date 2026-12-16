@@ -2332,13 +2332,51 @@ impl TestnetExecutor {
             }
         }
 
+        let mut actions = Vec::new();
+        let mut fills = Vec::new();
+        let mut errors = Vec::new();
+        let mut failed_set = HashSet::new();
+        let mut pre_cancelled_syms = HashSet::new();
+
+        // During full emergency Kill Switch (`target_positions.is_none()`), cancel any resting
+        // or just-submitted open orders on known symbols BEFORE querying open positions so a
+        // pending order cannot fill right after `/fapi/v2/positionRisk` returns.
+        if target_positions.is_none() {
+            for raw in extra_cancel_symbols {
+                let sym = raw.trim().to_ascii_uppercase();
+                if sym.is_empty() || !pre_cancelled_syms.insert(sym.clone()) {
+                    continue;
+                }
+                if let Err(err) = self
+                    .cancel_symbol_open_orders_for_side(api_key, api_secret, &sym, None, false)
+                    .await
+                {
+                    errors.push(format!("撤销 {sym} 挂单失败: {err}"));
+                    failed_set.insert(sym);
+                }
+            }
+        }
+
         let positions = self
             .fetch_open_positions(api_key, api_secret)
             .await
-            .map_err(|err| CloseSymbolsError {
-                actions: Vec::new(),
-                failed_symbols: normalized_target_syms.clone(),
-                message: err,
+            .map_err(|err| {
+                let mut failed_symbols = Vec::from_iter(failed_set.iter().cloned());
+                for sym in &normalized_target_syms {
+                    if !failed_symbols.contains(sym) {
+                        failed_symbols.push(sym.clone());
+                    }
+                }
+                let message = if errors.is_empty() {
+                    err
+                } else {
+                    format!("{}; {err}", errors.join("; "))
+                };
+                CloseSymbolsError {
+                    actions: Vec::new(),
+                    failed_symbols,
+                    message,
+                }
             })?;
 
         let positions_to_close: Vec<TestnetPosition> = if target_positions.is_some() {
@@ -2359,10 +2397,10 @@ impl TestnetExecutor {
         let cancel_source: Vec<String> = if target_positions.is_some() {
             normalized_target_syms.clone()
         } else {
-            extra_cancel_symbols
+            positions_to_close
                 .iter()
-                .cloned()
-                .chain(positions_to_close.iter().map(|p| p.symbol.clone()))
+                .map(|p| p.symbol.clone())
+                .filter(|s| !pre_cancelled_syms.contains(&s.trim().to_ascii_uppercase()))
                 .collect()
         };
         for raw in cancel_source {
@@ -2372,11 +2410,6 @@ impl TestnetExecutor {
             }
         }
 
-        let mut actions = Vec::new();
-        let mut fills = Vec::new();
-        let mut errors = Vec::new();
-        let mut failed_set = HashSet::new();
-
         let needs_hedge_check = !positions_to_close.is_empty()
             || target_positions.is_some_and(|targets| targets.iter().any(|(_, s)| s.is_some()));
         let is_hedge = if !needs_hedge_check {
@@ -2385,19 +2418,26 @@ impl TestnetExecutor {
             match self.fetch_is_hedge_mode(api_key, api_secret).await {
                 Ok(v) => v,
                 Err(err) => {
-                    let mut failed_symbols = Vec::new();
+                    let mut failed_symbols = Vec::from_iter(failed_set.iter().cloned());
                     for sym in &cancel_set {
-                        failed_symbols.push(sym.clone());
+                        if !failed_symbols.contains(sym) {
+                            failed_symbols.push(sym.clone());
+                        }
                     }
                     for pos in &positions_to_close {
                         if !failed_symbols.contains(&pos.symbol) {
                             failed_symbols.push(pos.symbol.clone());
                         }
                     }
+                    let msg = if errors.is_empty() {
+                        err.to_string()
+                    } else {
+                        format!("{}; {err}", errors.join("; "))
+                    };
                     return Err(CloseSymbolsError {
                         actions,
                         failed_symbols,
-                        message: err.to_string(),
+                        message: msg,
                     });
                 }
             }

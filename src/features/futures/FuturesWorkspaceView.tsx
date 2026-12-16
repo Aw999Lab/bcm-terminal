@@ -1102,6 +1102,42 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
   const hasOrderBookRows = askRows.length > 0 || bidRows.length > 0;
   const showOrderBookError = Boolean(chartError) && !hasOrderBookRows;
   const showWsStatusBanner = isOffline || streamStale || wsReconnecting || Boolean(wsLastError);
+  const [copiedPriceFeedback, setCopiedPriceFeedback] = useState<{
+    price: string;
+    ok: boolean;
+  } | null>(null);
+  const copyPriceTimerRef = useRef<number | null>(null);
+  const copyPriceSeqRef = useRef(0);
+  const obMountedRef = useRef(true);
+
+  useEffect(() => {
+    obMountedRef.current = true;
+    return () => {
+      obMountedRef.current = false;
+      copyPriceSeqRef.current += 1;
+      if (copyPriceTimerRef.current !== null) {
+        window.clearTimeout(copyPriceTimerRef.current);
+        copyPriceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyMarketPrice = useCallback(async (priceStr: string) => {
+    if (!priceStr || priceStr === '--') return;
+    if (copyPriceTimerRef.current !== null) {
+      window.clearTimeout(copyPriceTimerRef.current);
+      copyPriceTimerRef.current = null;
+    }
+    const seq = ++copyPriceSeqRef.current;
+    const ok = await copyTextToClipboard(priceStr);
+    if (!obMountedRef.current || seq !== copyPriceSeqRef.current) return;
+    setCopiedPriceFeedback({ price: priceStr, ok });
+    copyPriceTimerRef.current = window.setTimeout(() => {
+      if (obMountedRef.current && seq === copyPriceSeqRef.current) {
+        setCopiedPriceFeedback(null);
+      }
+    }, ok ? 1600 : 2400);
+  }, []);
 
   return (
     <div className="mid-ob-col">
@@ -1114,12 +1150,32 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: 6,
           }}
         >
           <span className="bn-pill-tab active">订单簿</span>
-          <span className="num" style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-            {activeSymbolNorm}
-          </span>
+          {copiedPriceFeedback ? (
+            <span
+              role="status"
+              className="num"
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                color: copiedPriceFeedback.ok ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {copiedPriceFeedback.ok
+                ? `已复制 ${copiedPriceFeedback.price}`
+                : '复制失败，请手动复制'}
+            </span>
+          ) : (
+            <span className="num" style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+              {activeSymbolNorm}
+            </span>
+          )}
         </div>
         {showWsStatusBanner && (
           <div
@@ -1266,7 +1322,22 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
                   const qtyStr = formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision);
                   const totalStr = formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision);
                   return (
-                    <div key={`ask-${row.price}`} className="ob-row">
+                    <div
+                      key={`ask-${row.price}`}
+                      role="button"
+                      tabIndex={0}
+                      className="ob-row ob-row-interactive"
+                      aria-label={`复制卖盘价格 ${priceStr}`}
+                      title={`点击或按 Enter 复制卖盘价格 ${priceStr}`}
+                      onClick={() => void handleCopyMarketPrice(priceStr)}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e) || hasModifierKey(e)) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void handleCopyMarketPrice(priceStr);
+                        }
+                      }}
+                    >
                       <div
                         className="ob-bar"
                         style={{
@@ -1377,7 +1448,22 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
                   const qtyStr = formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision);
                   const totalStr = formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision);
                   return (
-                    <div key={`bid-${row.price}`} className="ob-row">
+                    <div
+                      key={`bid-${row.price}`}
+                      role="button"
+                      tabIndex={0}
+                      className="ob-row ob-row-interactive"
+                      aria-label={`复制买盘价格 ${priceStr}`}
+                      title={`点击或按 Enter 复制买盘价格 ${priceStr}`}
+                      onClick={() => void handleCopyMarketPrice(priceStr)}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e) || hasModifierKey(e)) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void handleCopyMarketPrice(priceStr);
+                        }
+                      }}
+                    >
                       <div
                         className="ob-bar"
                         style={{
@@ -1562,7 +1648,19 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
               return (
                 <div
                   key={`${tr.id}-${tr.timestamp_ms}`}
-                  className="ob-trade-row"
+                  role="button"
+                  tabIndex={0}
+                  className="ob-trade-row ob-row-interactive"
+                  aria-label={`复制最新成交价格 ${priceStr}`}
+                  title={`点击或按 Enter 复制最新成交价格 ${priceStr}`}
+                  onClick={() => void handleCopyMarketPrice(priceStr)}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e) || hasModifierKey(e)) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleCopyMarketPrice(priceStr);
+                    }
+                  }}
                 >
                   <span
                     style={{
@@ -1682,8 +1780,12 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
       decimalsFromStep(symbolSpec.step_size),
     ),
   );
+  const hasSizingInputError = Boolean(capitalValidationError || stopLossValidationError);
   const suggestedQtyNumStr =
-    refPrice > 0 && isFiniteNumber(sizingResult.suggested_qty) && sizingResult.suggested_qty > 0
+    !hasSizingInputError &&
+    refPrice > 0 &&
+    isFiniteNumber(sizingResult.suggested_qty) &&
+    sizingResult.suggested_qty > 0
       ? formatFixed(sizingResult.suggested_qty, qtyDisplayDecimals)
       : null;
 
@@ -1806,10 +1908,32 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
         <div className="bn-field num">
           <input
             aria-label="我的参考本金"
+            aria-keyshortcuts="ArrowUp ArrowDown"
+            title="支持 ↑/↓ 步进调节本金（按住 Shift 每次 ±1000）"
             maxLength={16}
             style={{ textAlign: 'right' }}
             value={capitalInput}
             onChange={(e) => onChangeCapitalInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+              if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+              e.preventDefault();
+              e.stopPropagation();
+              const parsed = parseStrictDecimal(stripThousandCommas(capitalInput));
+              const cur = Number.isFinite(parsed) && parsed > 0 ? parsed : 1000;
+              const step = e.shiftKey
+                ? 1000
+                : e.key === 'ArrowDown'
+                  ? cur <= 100
+                    ? 10
+                    : 100
+                  : cur < 100
+                    ? 10
+                    : 100;
+              const delta = e.key === 'ArrowUp' ? step : -step;
+              const next = Math.min(MAX_COPY_CAPITAL_USDT, Math.max(1, Math.round(cur + delta)));
+              onChangeCapitalInput(String(next));
+            }}
           />
           <span>USDT</span>
         </div>
@@ -1841,6 +1965,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
               type="button"
               aria-label={`跟单比例 ${Math.round(r * 100)}%`}
               aria-pressed={Math.abs(copyRatio - r) < 1e-6}
+              aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End"
               className={`d-stop ${copyRatio >= r ? 'active' : ''}`}
               onClick={() => onChangeCopyRatio(r)}
               onKeyDown={(e) => {
@@ -1892,10 +2017,27 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
         <div className="bn-field num" style={{ height: 34 }}>
           <input
             aria-label="止损幅度假设"
+            aria-keyshortcuts="ArrowUp ArrowDown"
+            title="支持 ↑/↓ 以 0.5% 精调步进（按住 Shift 每次 ±5%）"
             maxLength={8}
             style={{ textAlign: 'right' }}
             value={stopLossPctInput}
             onChange={(e) => onChangeStopLossPctInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+              if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+              e.preventDefault();
+              e.stopPropagation();
+              const parsed = parseStrictDecimal(stopLossPctInput);
+              const cur = Number.isFinite(parsed) && parsed >= 0 ? parsed : 2;
+              const step = e.shiftKey ? 5 : 0.5;
+              const delta = e.key === 'ArrowUp' ? step : -step;
+              const next = Math.min(
+                MAX_STOP_LOSS_PCT,
+                Math.max(0, Number((cur + delta).toFixed(2))),
+              );
+              onChangeStopLossPctInput(String(next));
+            }}
           />
           <span>%</span>
         </div>
@@ -1919,7 +2061,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
       >
         <div className="f-sizer-row">
           <span className="f-sizer-label">带单员保证金余额</span>
-          <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
+          <span style={{ marginLeft: 'auto', textAlign: 'right', minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
             {activeBenchSnap && isFiniteNumber(activeBenchSnap.margin_balance_usdt)
               ? `${formatLocaleNumber(activeBenchSnap.margin_balance_usdt, { maximumFractionDigits: 2 })} USDT`
               : '--'}
@@ -1949,10 +2091,10 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
                 ~{formatFixed(rawBenchEffLev, 2)}x
               </b>
             ) : (
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (当前空仓，暂不开仓)</span>
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, marginLeft: 'auto', textAlign: 'right', minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>0.00x (当前空仓，暂不开仓)</span>
             )
           ) : (
-            <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>未选带单员 (按 1.00x 估算)</span>
+            <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, marginLeft: 'auto', textAlign: 'right', minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>未选带单员 (按 1.00x 估算)</span>
           )}
         </div>
         {activeBenchSymPos && isFiniteNumber(symbolEffLev) && symbolEffLev > 0 && (
@@ -1965,9 +2107,9 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
                 placement="left"
               />
             </span>
-            <span style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>
+            <span style={{ marginLeft: 'auto', textAlign: 'right', minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
               <b style={{ color: 'var(--color-PrimaryYellow)' }}>{formatFixed(symbolEffLev, 2)}x</b>
-              {capitalNum > 0 && (
+              {!hasSizingInputError && capitalNum > 0 && (
                 <span style={{ color: 'var(--color-SecondaryText)', marginLeft: 4 }}>
                   (实开 {formatFixed(sizingResult.effective_ratio_leverage, 2)}x)
                 </span>
@@ -2081,8 +2223,8 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
         <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
           <span className="f-sizer-label">建议开仓数量</span>
           {!activeBenchSnap && <span className="micro-badge">演示估算</span>}
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
-            <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, textAlign: 'right' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 'auto', minWidth: 0, maxWidth: '100%', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, textAlign: 'right', minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
               {suggestedQtyNumStr ? `${suggestedQtyNumStr} ${qtyUnitLabel}` : '--'}
             </b>
             {suggestedQtyNumStr && (
@@ -2101,8 +2243,8 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
         </div>
         <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
           <span className="f-sizer-label">折合名义价值</span>
-          <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
-            {isFiniteNumber(sizingResult.suggested_notional_usdt)
+          <span style={{ marginLeft: 'auto', textAlign: 'right', minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+            {!hasSizingInputError && isFiniteNumber(sizingResult.suggested_notional_usdt)
               ? `${formatLocaleNumber(sizingResult.suggested_notional_usdt, {
                   maximumFractionDigits: 2,
                 })} ${minNotionalUnitLabel}`
@@ -2113,6 +2255,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           <span className="f-sizer-label">止损风险额</span>
           {(() => {
             const hasRisk =
+              !hasSizingInputError &&
               isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
               !isDisplayZero(sizingResult.stop_loss_risk_usdt, 2) &&
               sizingResult.stop_loss_risk_usdt > 0;
@@ -2122,9 +2265,14 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
                   color: hasRisk ? 'var(--color-Sell)' : 'var(--color-SecondaryText)',
                   marginLeft: 'auto',
                   textAlign: 'right',
+                  minWidth: 0,
+                  maxWidth: '100%',
+                  overflowWrap: 'anywhere',
+                  wordBreak: 'break-word',
                 }}
               >
-                {isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
+                {!hasSizingInputError &&
+                isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
                 isFiniteNumber(sizingResult.stop_loss_capital_pct)
                   ? `${hasRisk ? '-' : ''}${formatLocaleNumber(sizingResult.stop_loss_risk_usdt, {
                       maximumFractionDigits: 2,
@@ -2157,6 +2305,10 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
                       : 'var(--color-SecondaryText)',
                 marginLeft: 'auto',
                 textAlign: 'right',
+                minWidth: 0,
+                maxWidth: '100%',
+                overflowWrap: 'anywhere',
+                wordBreak: 'break-word',
               }}
             >
               {diff.verdict === 'flat'
@@ -6474,11 +6626,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       );
   const hasSelectedBenchmark = Boolean(activeBenchSnap);
 
+  const effectiveSizingCapital = capitalValidationError || stopLossValidationError ? 0 : capitalNum;
+
   const sizingResult = useMemo(
     () =>
       calculateCopySizing(
         {
-          user_capital_usdt: capitalNum,
+          user_capital_usdt: effectiveSizingCapital,
           trader_margin_balance_usdt: activeBenchSnap?.margin_balance_usdt ?? 0,
           trader_position_notional_usdt: traderPosNotional,
           trader_effective_leverage: sizingTraderEffLev,
@@ -6491,7 +6645,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         symbolSpec,
       ),
     [
-      capitalNum,
+      effectiveSizingCapital,
       activeBenchSnap?.margin_balance_usdt,
       traderPosNotional,
       sizingTraderEffLev,

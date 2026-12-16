@@ -219,4 +219,44 @@ describe('HelpTip (#195)', () => {
     const pop = screen.getByRole('tooltip');
     expect(pop.parentElement).toBe(document.body);
   });
+
+  it('enables pointer-events: auto on a pinned HelpTip only when content overflows vertically so users can scroll (#637)', async () => {
+    const user = userEvent.setup();
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get() {
+        return this.classList?.contains('bn-help-tip-pop') ? 900 : 100;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get() {
+        return this.classList?.contains('bn-help-tip-pop') ? 320 : 100;
+      },
+    });
+    try {
+      render(
+        <HelpTip
+          label="超长解释"
+          text={'第一行说明\n'.repeat(40)}
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: '解释：超长解释' }));
+      const pop = screen.getByRole('tooltip');
+      expect(pop.style.pointerEvents).toBe('auto');
+    } finally {
+      if (origScrollHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeight);
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollHeight;
+      }
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight;
+      }
+    }
+  });
 });

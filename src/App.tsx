@@ -25,12 +25,21 @@ import type {
   WatchedSquareCreatorRecord,
   WatchedTraderRecord,
 } from './bridge/types';
+import {
+  hasBlockingOverlayOpen,
+  isEditableKeyboardTarget,
+  isImeComposing,
+  isInteractiveKeyTarget,
+  trapFocusKeyDown,
+} from './design-system/a11y';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
 import { clearFrontendMediaProxyCache, MediaProxyProvider } from './utils/mediaProxy';
 import { lazyWithRetry } from './design-system/lazyWithRetry';
 import { HelpTip } from './design-system/HelpTip';
 import {
   BinanceLogoSvg,
+  CloseIcon,
+  KeyboardShortcutsIcon,
   MobileTabIcon,
   SettingsHexIcon,
   ThemeMoonIcon,
@@ -538,10 +547,20 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const settingsUnlockWarningsRef = useRef<string[]>([]);
   const anomalyUnlockWarningsRef = useRef<string[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const drawerOpenRef = useRef(drawerOpen);
+  drawerOpenRef.current = drawerOpen;
+  const squareLightboxOpenRef = useRef(squareLightboxOpen);
+  squareLightboxOpenRef.current = squareLightboxOpen;
+  const shortcutHelpOpenRef = useRef(shortcutHelpOpen);
+  shortcutHelpOpenRef.current = shortcutHelpOpen;
+  const shortcutDialogRef = useRef<HTMLDivElement | null>(null);
+  const shortcutCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const shortcutPrevFocusRef = useRef<HTMLElement | null>(null);
   const appShellRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
   const topBannersRef = useRef<HTMLDivElement | null>(null);
-  const blockingShellInert = drawerOpen || squareLightboxOpen;
+  const blockingShellInert = drawerOpen || squareLightboxOpen || shortcutHelpOpen;
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -2375,6 +2394,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const openDrawer = useCallback((tab: DrawerTabKind = 'notify') => {
     setSquareCloseLightboxSeq((n) => n + 1);
     setSquareLightboxOpen(false);
+    setShortcutHelpOpen(false);
     setDrawerTab(tab);
     setDrawerMounted(true);
     setDrawerOpen(true);
@@ -2921,6 +2941,102 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
 
+  useEffect(() => {
+    if (!shortcutHelpOpen) return;
+    shortcutPrevFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    shortcutCloseBtnRef.current?.focus({ preventScroll: true });
+    const onShortcutModalKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeComposing(ev)) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        setShortcutHelpOpen(false);
+        return;
+      }
+      if (ev.key === 'Tab' && shortcutDialogRef.current) {
+        trapFocusKeyDown(ev, shortcutDialogRef.current);
+      }
+    };
+    window.addEventListener('keydown', onShortcutModalKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onShortcutModalKeyDown, true);
+      const prev = shortcutPrevFocusRef.current;
+      shortcutPrevFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, [shortcutHelpOpen]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onGlobalKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeComposing(ev)) return;
+      const targetEl = ev.target as Element | null;
+
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+        if (ev.key === ',' || ev.code === 'Comma') {
+          if (isEditableKeyboardTarget(targetEl)) return;
+          if (squareLightboxOpenRef.current || shortcutHelpOpenRef.current) return;
+          if (drawerOpenRef.current) {
+            ev.preventDefault();
+            handleCloseDrawer();
+            return;
+          }
+          if (!hasBlockingOverlayOpen()) {
+            ev.preventDefault();
+            openDrawer('notify');
+          }
+          return;
+        }
+        if (hasBlockingOverlayOpen() || isEditableKeyboardTarget(targetEl)) {
+          return;
+        }
+        if (ev.key === '1' || ev.code === 'Digit1') {
+          ev.preventDefault();
+          setSection('futures');
+        } else if (ev.key === '2' || ev.code === 'Digit2') {
+          ev.preventDefault();
+          setSection('copy');
+        } else if (ev.key === '3' || ev.code === 'Digit3') {
+          ev.preventDefault();
+          handleSelectDataSection();
+        } else if (ev.key === '4' || ev.code === 'Digit4') {
+          ev.preventDefault();
+          handleSelectSquareSection();
+        } else if (ev.key === '5' || ev.code === 'Digit5') {
+          ev.preventDefault();
+          setSection('academy');
+        } else if (ev.key === '6' || ev.code === 'Digit6') {
+          ev.preventDefault();
+          setSection('strategy');
+        }
+        return;
+      }
+
+      if (ev.key === '?' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (shortcutHelpOpenRef.current) {
+          ev.preventDefault();
+          setShortcutHelpOpen(false);
+          return;
+        }
+        if (
+          hasBlockingOverlayOpen() ||
+          isInteractiveKeyTarget(targetEl) ||
+          isInteractiveKeyTarget(document.activeElement)
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        setShortcutHelpOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [handleCloseDrawer, handleSelectDataSection, handleSelectSquareSection, openDrawer]);
+
   const undecryptableSummary = useMemo(
     () => summarizeUndecryptableKeys(secretStatus?.undecryptable_keys),
     [secretStatus?.undecryptable_keys],
@@ -3010,6 +3126,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 type="button"
                 className={`bn-nav-item ${section === 'futures' ? 'active' : ''}`}
                 aria-current={section === 'futures' ? 'page' : undefined}
+                aria-keyshortcuts="Alt+1"
+                title="合约工作台 (Alt+1)"
                 onClick={() => setSection('futures')}
               >
                 合约
@@ -3018,6 +3136,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 type="button"
                 className={`bn-nav-item ${section === 'copy' ? 'active' : ''}`}
                 aria-current={section === 'copy' ? 'page' : undefined}
+                aria-keyshortcuts="Alt+2"
+                title="跟单交易 (Alt+2)"
                 onClick={() => setSection('copy')}
               >
                 跟单交易
@@ -3026,6 +3146,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 type="button"
                 className={`bn-nav-item ${section === 'data' ? 'active' : ''}`}
                 aria-current={section === 'data' ? 'page' : undefined}
+                aria-keyshortcuts="Alt+3"
+                title="数据与异动 (Alt+3)"
                 onClick={handleSelectDataSection}
               >
                 数据与异动
@@ -3034,6 +3156,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 type="button"
                 className={`bn-nav-item ${section === 'square' ? 'active' : ''}`}
                 aria-current={section === 'square' ? 'page' : undefined}
+                aria-keyshortcuts="Alt+4"
+                title="币安广场 (Alt+4)"
                 onClick={handleSelectSquareSection}
               >
                 广场
@@ -3042,6 +3166,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 type="button"
                 className={`bn-nav-item ${section === 'academy' ? 'active' : ''}`}
                 aria-current={section === 'academy' ? 'page' : undefined}
+                aria-keyshortcuts="Alt+5"
+                title="交易学院 (Alt+5)"
                 onClick={() => setSection('academy')}
               >
                 学院
@@ -3050,6 +3176,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 type="button"
                 className={`bn-nav-item ${section === 'strategy' ? 'active' : ''}`}
                 aria-current={section === 'strategy' ? 'page' : undefined}
+                aria-keyshortcuts="Alt+6"
+                title="AI 策略 (Alt+6)"
                 onClick={() => setSection('strategy')}
               >
                 AI 策略
@@ -3131,8 +3259,19 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           <button
             type="button"
             className="util-icon"
+            aria-label="快捷键速查 (?)"
+            title="全终端键盘快捷键速查 (?)"
+            aria-keyshortcuts="?"
+            onClick={() => setShortcutHelpOpen((v) => !v)}
+          >
+            <KeyboardShortcutsIcon />
+          </button>
+          <button
+            type="button"
+            className="util-icon"
             aria-label="系统设置（通知、网络代理、只读 API 与版本更新）"
-            title="系统设置（通知、网络代理、只读 API 与版本更新）"
+            title="系统设置（通知、网络代理、只读 API 与版本更新 · Alt+,）"
+            aria-keyshortcuts="Alt+Comma"
             onClick={() => openDrawer('notify')}
           >
             <SettingsHexIcon />
@@ -4086,6 +4225,100 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             />
           </Suspense>
         </ErrorBoundary>
+      )}
+      {shortcutHelpOpen && (
+        <div
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShortcutHelpOpen(false);
+            }
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 92,
+            background: 'rgba(11, 14, 17, 0.72)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <div
+            ref={shortcutDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="全终端键盘快捷键速查"
+            style={{
+              width: '100%',
+              maxWidth: 520,
+              maxHeight: '85dvh',
+              overflowY: 'auto',
+              background: 'var(--color-CardBg)',
+              border: '1px solid var(--color-Line)',
+              borderRadius: 12,
+              padding: '16px 18px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              color: 'var(--color-PrimaryText)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>全终端键盘快捷键速查</div>
+              <button
+                ref={shortcutCloseBtnRef}
+                type="button"
+                className="util-icon"
+                aria-label="关闭快捷键速查"
+                onClick={() => setShortcutHelpOpen(false)}
+              >
+                <CloseIcon />
+              </button>
+            </div>
+            <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+              {[
+                ['Alt + 1~6', '直达 合约 / 跟单 / 异动 / 广场 / 学院 / AI 策略'],
+                ['Alt + ,', '快速呼出或收起设置与免梯网络抽屉'],
+                ['?', '打开或关闭本快捷键速查弹窗'],
+                ['/ 或 Ctrl/Cmd + K', '各工作区快速聚焦搜索框（Esc 清空并失焦）'],
+                ['Esc 或 Alt + ←', '从带单员详情 / 广场帖子详情快速返回列表'],
+                ['盘口 / 成交 Enter 或点击', '一键复制卖盘、买盘或最新成交价格'],
+                ['算仓 ↑ / ↓（Shift 加速）', '精调参考本金、止损幅度及跟单比例档位'],
+                ['1~6 / C / M / + / - / 0 / [ / ]', '合约 K 线切周期、准星、均线、缩放、复位与轮换合约'],
+                ['策略标的框 Enter', '直接拉取币安实盘 K 线并对比 6 套策略回测'],
+              ].map(([keys, desc]) => (
+                <div
+                  key={keys}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    padding: '6px 0',
+                    borderBottom: '1px solid var(--color-LineSubtle)',
+                  }}
+                >
+                  <code
+                    style={{
+                      background: 'var(--color-Input)',
+                      border: '1px solid var(--color-Line)',
+                      borderRadius: 4,
+                      padding: '2px 7px',
+                      color: 'var(--color-PrimaryYellow)',
+                      fontSize: 11,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {keys}
+                  </code>
+                  <span style={{ color: 'var(--color-SecondaryText)', textAlign: 'right' }}>{desc}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
     </div>
     </MediaProxyProvider>

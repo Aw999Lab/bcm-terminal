@@ -6,7 +6,12 @@ import {
   saveSecretsAtomically,
   summarizeUndecryptableKeys,
 } from '../../bridge/secretFormat';
-import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
+import {
+  handleTablistKeyDown,
+  hasModifierKey,
+  interactiveRowProps,
+  isImeComposing,
+} from '../../design-system/a11y';
 import { ErrorBoundary } from '../../design-system/ErrorBoundary';
 import { HelpTip } from '../../design-system/HelpTip';
 import { lazyWithRetry } from '../../design-system/lazyWithRetry';
@@ -282,8 +287,8 @@ function formatStrategyLogTag(symbol: string): string {
 
 function isBlurTargetingAction(
   relatedTarget: EventTarget | null,
-  pendingAction: 'save' | 'reset' | null,
-  action: 'save' | 'reset',
+  pendingAction: 'save' | 'reset' | 'backtest' | null,
+  action: 'save' | 'reset' | 'backtest',
 ): boolean {
   return (
     pendingAction === action ||
@@ -429,7 +434,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const [tnTestResult, setTnTestResult] = useState<string | null>(null);
   const [testingTestnet, setTestingTestnet] = useState(false);
   const [mutatingStrategy, setMutatingStrategy] = useState(false);
-  const pendingActionRef = useRef<'save' | 'reset' | null>(null);
+  const pendingActionRef = useRef<'save' | 'reset' | 'backtest' | null>(null);
   const dirtyDraftRef = useRef(false);
   const dirtyResetCapitalRef = useRef(false);
   const strategyReqSeq = useRef(0);
@@ -542,7 +547,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     mutationError,
   ]);
 
-  const markPendingAction = (action: 'save' | 'reset') => {
+  const markPendingAction = (action: 'save' | 'reset' | 'backtest') => {
     pendingActionRef.current = action;
     window.setTimeout(() => {
       if (pendingActionRef.current === action) {
@@ -768,6 +773,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     interval?: string;
     limit?: number;
   }) => {
+    pendingActionRef.current = null;
     if (comparePendingRef.current) return;
     clearBannerError();
     setStatusMessage(null);
@@ -900,7 +906,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   };
 
   const handleRiskInputBlur = (field: RiskNumericField, relatedTarget: EventTarget | null) => {
-    if (!draftConfig || isBlurTargetingAction(relatedTarget, pendingActionRef.current, 'save')) {
+    if (
+      !draftConfig ||
+      isBlurTargetingAction(relatedTarget, pendingActionRef.current, 'save') ||
+      isBlurTargetingAction(relatedTarget, pendingActionRef.current, 'backtest')
+    ) {
       return;
     }
     const spec = RISK_FIELD_SPECS[field];
@@ -1723,12 +1733,21 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <input
               aria-label="回测合约标的"
+              aria-keyshortcuts="Enter"
+              title="输入合约后按 Enter 直接拉取实盘 K 线并对比 6 套策略"
               list="as-bt-symbol-options"
               type="text"
               maxLength={FUTURES_SYMBOL_INPUT_MAX_LEN}
               placeholder="如 BTCUSDT / SOLUSDT"
               value={btSymbol}
               onChange={(e) => setBtSymbol(e.target.value.slice(0, FUTURES_SYMBOL_INPUT_MAX_LEN).toUpperCase())}
+              onKeyDown={(e) => {
+                if (isImeComposing(e) || hasModifierKey(e)) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleCompareBacktest();
+                }
+              }}
               style={{
                 width: 132,
                 background: 'var(--color-Input)',
@@ -1786,8 +1805,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </select>
             <button
               type="button"
+              data-strategy-action="backtest"
               className="bn-btn-yellow"
               disabled={comparing}
+              onPointerDown={() => markPendingAction('backtest')}
+              onMouseDown={() => markPendingAction('backtest')}
               onClick={() => void handleCompareBacktest()}
               style={{ padding: '7px 14px', fontSize: 12, fontWeight: 700 }}
             >

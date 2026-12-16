@@ -774,8 +774,6 @@ export const SquareView = memo(function SquareView({
       if (
         ev.defaultPrevented ||
         isImeComposing(ev) ||
-        ev.key !== 'Escape' ||
-        hasModifierKey(ev) ||
         lightboxOpenRef.current ||
         hasBlockingOverlayOpen() ||
         hasOpenHelpTip() ||
@@ -783,7 +781,10 @@ export const SquareView = memo(function SquareView({
       ) {
         return;
       }
-      if (mobileFiltersOpenRef.current) {
+      const isEscape = ev.key === 'Escape' && !hasModifierKey(ev);
+      const isAltBack =
+        ev.key === 'ArrowLeft' && ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey;
+      if (isEscape && mobileFiltersOpenRef.current) {
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation?.();
@@ -791,7 +792,7 @@ export const SquareView = memo(function SquareView({
         mobileFilterBtnRef.current?.focus();
         return;
       }
-      if (confirmUnwatchKeyRef.current !== null) {
+      if (isEscape && confirmUnwatchKeyRef.current !== null) {
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation?.();
@@ -802,6 +803,7 @@ export const SquareView = memo(function SquareView({
         return;
       }
       if (
+        (isEscape || isAltBack) &&
         detailPostRef.current !== null &&
         !isEditableKeyboardTarget(ev.target as Element | null)
       ) {

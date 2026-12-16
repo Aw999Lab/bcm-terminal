@@ -39,6 +39,8 @@ describe('priceFormat', () => {
     expect(formatSmartPrice(0.152)).toBe('0.15200');
     expect(formatSmartPrice(0.0085123, undefined, '1000PEPEUSDT')).toBe('0.0085123');
     expect(formatSmartPrice(0.0000123)).toBe('0.00001230');
+    expect(formatSmartPrice(0.00000000000001)).toBe('0.00000000000001');
+    expect(formatSmartPrice(0.00000000001234)).toBe('0.00000000001234');
 
     // Paired endpoints crossing a magnitude boundary keep identical decimal places via shared override
     const shared = smartPriceDecimals(100.1);

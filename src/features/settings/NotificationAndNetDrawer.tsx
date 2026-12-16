@@ -703,9 +703,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     setProbing(false);
     mobileActionPendingRef.current = false;
     setCustomProxyDraftSelected(false);
-    if (latestSettingsRef.current.proxy_mode.kind === 'custom_proxy') {
-      setCustomProxyUrl(latestSettingsRef.current.proxy_mode.url);
-    }
+    setCustomProxyUrl(
+      latestSettingsRef.current.proxy_mode.kind === 'custom_proxy'
+        ? latestSettingsRef.current.proxy_mode.url
+        : 'http://127.0.0.1:7890',
+    );
+    setPushplusInput('');
+    setFeishuInput('');
+    setMiaotixingInput('');
+    setNtfyInput('');
+    setWxAppTokenInput('');
+    setWxUidInput('');
+    setCoinglassKeyInput('');
+    setBnReadOnlyKeyInput('');
+    setBnReadOnlySecretInput('');
+    setCooldownText(String(latestSettingsRef.current.phone_cooldown_secs));
+    setGlobalPhoneCooldownText(String(latestSettingsRef.current.global_phone_cooldown_secs ?? 60));
+    setTextCooldownText(String(latestSettingsRef.current.text_cooldown_secs ?? 30));
   }, [open]);
 
   useEffect(() => {

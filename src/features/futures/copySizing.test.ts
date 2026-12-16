@@ -661,5 +661,22 @@ describe('copySizerPrefs persistence (#133)', () => {
     // 6) Tiny step_size < 1e-10 must not truncate to 0
     expect(quantizeToStep(3.5e-11, 1e-11, 0)).toBeCloseTo(3e-11, 20);
     expect(quantizeToStep(2.5e-13, 1e-13, 0)).toBeCloseTo(2e-13, 22);
+
+    // 7) Huge value / step (> Number.MAX_SAFE_INTEGER) must not overshoot or lose integer precision (#637)
+    const hugePepeQty = 247837837837837;
+    expect(quantizeToStep(hugePepeQty, 0.001, 3)).toBe(hugePepeQty);
+    expect(quantizeToStep(247837837837837.55, 0.001, 3)).toBe(247837837837837.55);
+    const ultraQty = 1e17;
+    const ultraQuantized = quantizeToStep(ultraQty, 0.001, 3);
+    expect(ultraQuantized).toBeGreaterThan(0);
+    expect(ultraQuantized).toBeLessThanOrEqual(ultraQty);
+    const highRatioQty = 12345678901234.567;
+    const highRatioQuantized = quantizeToStep(highRatioQty, 0.0001, 4);
+    expect(highRatioQuantized).toBeLessThanOrEqual(highRatioQty);
+    expect(highRatioQuantized).toBeCloseTo(12345678901234.566, 2);
+    // Sub-unit value with ultra-tiny step (< 1e-16) must not infinitely recurse
+    const tinyStepSubUnit = quantizeToStep(0.5, 1e-17, 17);
+    expect(tinyStepSubUnit).toBeGreaterThan(0);
+    expect(tinyStepSubUnit).toBeLessThanOrEqual(0.5);
   });
 });

@@ -1095,13 +1095,13 @@ pub struct AppCoreState {
     pub futures_stream_gen: Arc<AtomicU64>,
     pub futures_ws_status_tx: watch::Sender<FuturesWsStatus>,
     pub futures_status_emit_lock: Arc<Mutex<()>>,
-    pub futures_stream_lock: tokio::sync::Mutex<()>,
+    pub futures_stream_lock: Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub anomaly_ws_cancel: Mutex<Option<CancellationToken>>,
     pub anomaly_stream_gen: Arc<AtomicU64>,
     pub anomaly_status_emit_lock: Arc<Mutex<()>>,
-    pub ws_stream_lock: tokio::sync::Mutex<()>,
+    pub ws_stream_lock: Mutex<()>,
     pub network_epoch: AtomicU64,
     pub network_epoch_notify: Arc<Notify>,
     pub proxy_probe_cancel: Mutex<Option<CancellationToken>>,
@@ -2149,13 +2149,13 @@ impl AppCoreState {
             futures_stream_gen: Arc::new(AtomicU64::new(0)),
             futures_ws_status_tx,
             futures_status_emit_lock: Arc::new(Mutex::new(())),
-            futures_stream_lock: tokio::sync::Mutex::new(()),
+            futures_stream_lock: Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
             anomaly_ws_cancel: Mutex::new(None),
             anomaly_stream_gen: Arc::new(AtomicU64::new(0)),
             anomaly_status_emit_lock: Arc::new(Mutex::new(())),
-            ws_stream_lock: tokio::sync::Mutex::new(()),
+            ws_stream_lock: Mutex::new(()),
             network_epoch: AtomicU64::new(0),
             network_epoch_notify: Arc::new(Notify::new()),
             proxy_probe_cancel: Mutex::new(None),
@@ -3546,27 +3546,6 @@ impl AppCoreState {
             return Ok(hit);
         }
 
-        if max_age_ms > 0 {
-            let allow_persisted_reuse = req_epoch == 0
-                || self.latest_trader_snapshot_epoch(&key.0).await == Some(req_epoch);
-            if allow_persisted_reuse {
-                if let Some(persisted) = self.load_latest_trader_snapshot(&key.0).await {
-                    let pos_ts = persisted.effective_positions_fetched_at_ms();
-                    if persisted.time_range == key.1
-                        && now_ms.saturating_sub(pos_ts) <= max_age_ms
-                    {
-                        self.record_fresh_trader_snapshot_for_epoch(
-                            &persisted,
-                            pos_ts,
-                            Some(req_epoch),
-                        )
-                        .await;
-                        return Ok(persisted);
-                    }
-                }
-            }
-        }
-
         let pid_lock = acquire_inflight_lock(&self.trader_snapshot_inflight, key.0.clone()).await;
         let _permit = pid_lock.lock().await;
 
@@ -3579,6 +3558,27 @@ impl AppCoreState {
             Self::fresh_cached_snapshot_from_map(&guard, &key, now_after, max_age_ms)
         } {
             return Ok(hit);
+        }
+
+        if max_age_ms > 0 {
+            let allow_persisted_reuse = req_epoch == 0
+                || self.latest_trader_snapshot_epoch(&key.0).await == Some(req_epoch);
+            if allow_persisted_reuse {
+                if let Some(persisted) = self.load_latest_trader_snapshot(&key.0).await {
+                    let pos_ts = persisted.effective_positions_fetched_at_ms();
+                    if persisted.time_range == key.1
+                        && now_after.saturating_sub(pos_ts) <= max_age_ms
+                    {
+                        self.record_fresh_trader_snapshot_for_epoch(
+                            &persisted,
+                            pos_ts,
+                            Some(req_epoch),
+                        )
+                        .await;
+                        return Ok(persisted);
+                    }
+                }
+            }
         }
 
         let base_for_range_switch = {
@@ -3673,7 +3673,6 @@ impl AppCoreState {
         self.subscribe_futures_stream_with_seq(symbol, interval, seq)
     }
 
-    /// Must only be called outside a Tokio runtime (e.g. `spawn_blocking` or sync unit tests).
     #[cfg(test)]
     pub(crate) fn subscribe_futures_stream_with_seq(
         &self,
@@ -3683,7 +3682,10 @@ impl AppCoreState {
     ) -> Result<(), String> {
         let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
         let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
-        let _stream_guard = self.futures_stream_lock.blocking_lock();
+        let _stream_guard = self
+            .futures_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.subscribe_futures_stream_locked(sym, int, seq);
         Ok(())
     }
@@ -3696,7 +3698,10 @@ impl AppCoreState {
     ) -> Result<(), String> {
         let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
         let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
-        let _stream_guard = self.futures_stream_lock.lock().await;
+        let _stream_guard = self
+            .futures_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.subscribe_futures_stream_locked(sym, int, seq);
         Ok(())
     }
@@ -3732,12 +3737,6 @@ impl AppCoreState {
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
         self.restart_futures_ws_stream_locked(proxy, same_sub);
-    }
-
-    /// Must only be called outside a Tokio runtime (e.g. Tauri `.setup()` or sync tests).
-    pub(crate) fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
-        let _stream_guard = self.futures_stream_lock.blocking_lock();
-        self.restart_futures_ws_stream_locked(proxy_mode, true);
     }
 
     fn restart_futures_ws_stream_locked(
@@ -4241,7 +4240,10 @@ impl AppCoreState {
     }
 
     pub async fn restart_anomaly_ws_stream_async(&self, proxy_mode: ProxyMode) {
-        let _stream_guard = self.ws_stream_lock.lock().await;
+        let _stream_guard = self
+            .ws_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.restart_anomaly_ws_stream_locked(proxy_mode);
     }
 
@@ -4303,18 +4305,22 @@ impl AppCoreState {
         ));
     }
 
-    /// Must only be called outside a Tokio runtime (e.g. Tauri `.setup()` or sync tests).
+    /// Safe to call from both synchronous `.setup()` and asynchronous Tokio contexts.
     pub(crate) fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
-        let _stream_guard = self.ws_stream_lock.blocking_lock();
+        let _stream_guard = self
+            .ws_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _futures_guard = self
+            .futures_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.restart_ws_stream_inner(proxy_mode.clone());
-        self.restart_futures_ws_stream(proxy_mode);
+        self.restart_futures_ws_stream_locked(proxy_mode, true);
     }
 
     pub async fn restart_ws_stream_async(&self, proxy_mode: ProxyMode) {
-        let _stream_guard = self.ws_stream_lock.lock().await;
-        let _futures_guard = self.futures_stream_lock.lock().await;
-        self.restart_ws_stream_inner(proxy_mode.clone());
-        self.restart_futures_ws_stream_locked(proxy_mode, true);
+        self.restart_ws_stream(proxy_mode);
     }
 
     fn restart_ws_stream_inner(&self, proxy_mode: ProxyMode) {
@@ -4949,6 +4955,26 @@ impl AppCoreState {
         };
         self.signal_watched_traders_changed();
         Ok(next)
+    }
+
+    /// Removes a watched trader while holding the per-trader inflight lock so concurrent
+    /// poller/snapshot fetches cannot resurrect memory caches or orphan DB rows.
+    pub async fn remove_watched_trader_and_purge(
+        self: &Arc<Self>,
+        portfolio_id: &str,
+    ) -> Result<Vec<WatchedTraderRecord>, String> {
+        let valid_pid = validate_non_empty_id(portfolio_id, "带单员 ID")?;
+        let pid_lock = acquire_inflight_lock(&self.trader_snapshot_inflight, valid_pid.clone()).await;
+        let _permit = pid_lock.lock().await;
+        let storage_state = Arc::clone(self);
+        let pid_for_sync = valid_pid.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            storage_state.remove_watched_trader_sync(&pid_for_sync)
+        })
+        .await
+        .map_err(|e| format!("移除监控带单员任务异常: {e}"))??;
+        self.purge_trader_memory_caches(&valid_pid).await;
+        Ok(res)
     }
 
     pub fn begin_proxy_probe_token(&self) -> CancellationToken {
@@ -7547,26 +7573,7 @@ pub async fn remove_watched_trader(
     portfolio_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
-    let trimmed = portfolio_id.trim().to_string();
-    let st = state.inner().clone();
-    let pid_for_sync = trimmed.clone();
-    let res = sanitize_ui_result(
-        tokio::task::spawn_blocking(move || st.remove_watched_trader_sync(&pid_for_sync))
-            .await
-            .map_err(|e| format!("移除监控带单员任务异常: {e}"))?,
-    )?;
-    state.latest_trader_snapshots.write().await.remove(&trimmed);
-    state
-        .latest_trader_snapshot_epochs
-        .write()
-        .await
-        .remove(&trimmed);
-    state
-        .trader_snapshot_cache
-        .write()
-        .await
-        .retain(|(pid, _), _| pid != &trimmed);
-    Ok(res)
+    sanitize_ui_result(state.inner().remove_watched_trader_and_purge(&portfolio_id).await)
 }
 
 #[tauri::command]
@@ -9518,10 +9525,10 @@ impl AppCoreState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let (cfg, closed_paper, open_syms, pending_closes) = {
+        let (cfg, closed_paper, open_syms, pending_closes, ks_epoch) = {
             let mut guard = self.strategy_config.write().await;
             let mut paper = self.paper_portfolio.write().await;
-            self.bump_strategy_epoch();
+            let ks_epoch = self.bump_strategy_epoch();
             guard.auto_enabled = false;
             let syms: Vec<String> = paper
                 .open_positions
@@ -9530,10 +9537,14 @@ impl AppCoreState {
                 .collect();
             let pending = paper.pending_testnet_closes.clone();
             let closed = paper.emergency_close_all("用户触发紧急一键全平 (Kill Switch)", now_ms);
-            (guard.clone(), closed, syms, pending)
+            (guard.clone(), closed, syms, pending, ks_epoch)
         };
         {
-            // Short lock only to let any in-memory strategy_op_lock critical section settle; never held across HTTP.
+            // Maintain global lock ordering (strategy_cycle_lock -> strategy_op_lock) and never
+            // hold one lock while acquiring the other.
+            let _cycle_guard = self.strategy_cycle_lock.lock().await;
+        }
+        {
             let _op_guard = self.strategy_op_lock.lock().await;
         }
         self.testnet_failed_bar_guard.write().await.clear();
@@ -9545,6 +9556,7 @@ impl AppCoreState {
         .await;
 
         let mut testnet_close_err: Option<String> = None;
+        let mut testnet_actions: Vec<String> = Vec::new();
         if cfg.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
             let storage = self.active_storage();
             let (key_res, sec_res) = tokio::task::spawn_blocking(move || {
@@ -9577,14 +9589,7 @@ impl AppCoreState {
                                 .await
                             {
                                 Ok(actions) => {
-                                    if !pending_closes.is_empty() {
-                                        let _op_guard = self.strategy_op_lock.lock().await;
-                                        let mut paper = self.paper_portfolio.write().await;
-                                        paper.remove_pending_testnet_closes(&pending_closes);
-                                    }
-                                    for act in actions {
-                                        self.append_strategy_log("WARN", "TESTNET", act).await;
-                                    }
+                                    testnet_actions = actions;
                                 }
                                 Err(err) => {
                                     testnet_close_err = Some(err);
@@ -9601,24 +9606,59 @@ impl AppCoreState {
                 }
                 _ => {}
             }
-            if let Some(ref err) = testnet_close_err {
-                let safe_err = sanitize_error_for_ui(err);
-                {
-                    let _op_guard = self.strategy_op_lock.lock().await;
+        }
+
+        for act in testnet_actions {
+            self.append_strategy_log("WARN", "TESTNET", act).await;
+        }
+        if let Some(ref err) = testnet_close_err {
+            let safe_err = sanitize_error_for_ui(err);
+            self.append_strategy_log(
+                "ERROR",
+                "TESTNET",
+                format!("Testnet Kill Switch 清仓报错: {safe_err}"),
+            )
+            .await;
+        }
+
+        let mut stale_epoch_skipped = false;
+        let persist_res = {
+            let _op_guard = self.strategy_op_lock.lock().await;
+            if self.strategy_epoch.load(Ordering::SeqCst) != ks_epoch {
+                stale_epoch_skipped = true;
+                Ok(())
+            } else {
+                if testnet_close_err.is_none() && !pending_closes.is_empty() {
+                    let mut paper = self.paper_portfolio.write().await;
+                    paper.remove_pending_testnet_closes(&pending_closes);
+                }
+                if let Some(ref err) = testnet_close_err {
+                    let safe_err = sanitize_error_for_ui(err);
                     let mut paper = self.paper_portfolio.write().await;
                     paper.trigger_persistent_circuit_breaker(format!(
                         "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {safe_err}"
                     ));
                 }
-                self.append_strategy_log(
-                    "ERROR",
-                    "TESTNET",
-                    format!("Testnet Kill Switch 清仓报错: {safe_err}"),
-                )
-                .await;
+                if let Err(e) = self.ensure_db_writable() {
+                    Err(e)
+                } else if self.strategy_persistence_locked.load(Ordering::SeqCst) {
+                    Err("策略启动加载异常，已锁定磁盘写回以保护原存档不被默认值覆盖；请先重置模拟盘".into())
+                } else {
+                    let cur_cfg = self.strategy_config.read().await.clone();
+                    let cur_port = self.paper_portfolio.read().await.clone();
+                    self.write_strategy_snapshot_to_storage(&cur_cfg, &cur_port).await
+                }
             }
+        };
+        if stale_epoch_skipped {
+            self.append_strategy_log(
+                "WARN",
+                "SYSTEM",
+                "Kill Switch 同步返回期间检测到策略配置或模拟盘已并发重置，已跳过旧状态写回以保留最新账本".into(),
+            )
+            .await;
         }
-        if let Err(persist_err) = self.persist_strategy_state().await {
+        if let Err(persist_err) = persist_res {
             let safe_persist = sanitize_error_for_ui(&persist_err);
             self.append_strategy_log(
                 "ERROR",
@@ -9626,18 +9666,25 @@ impl AppCoreState {
                 format!("紧急 Kill Switch 已在内存立即止损停机，但状态写盘失败（重启后可能恢复旧存档）: {safe_persist}"),
             )
             .await;
-            if let Some(tn_err) = testnet_close_err {
+            if let Some(ref tn_err) = testnet_close_err {
+                let safe_tn = sanitize_error_for_ui(tn_err);
                 return Err(format!(
-                    "模拟盘已立即在内存中停止并熔断，但 Testnet 清仓报错 ({tn_err}) 且状态写盘失败: {safe_persist}"
+                    "模拟盘已立即在内存中停止并熔断，但 Testnet 清仓报错 ({safe_tn}) 且状态写盘失败: {safe_persist}"
                 ));
             }
             return Err(format!(
                 "模拟盘已立即在内存中停止并熔断，但状态写盘失败（重启后可能恢复旧存档）: {safe_persist}"
             ));
         }
-        if let Some(err) = testnet_close_err {
+        if let Some(ref err) = testnet_close_err {
+            let safe_err = sanitize_error_for_ui(err);
+            if stale_epoch_skipped {
+                return Err(format!(
+                    "Testnet Kill Switch 清仓报错，请立即人工检查测试网持仓（期间策略状态已被并发重置）: {safe_err}"
+                ));
+            }
             return Err(format!(
-                "模拟盘已停止并熔断，但 Testnet 清仓报错，请立即人工检查测试网持仓: {err}"
+                "模拟盘已停止并熔断，但 Testnet 清仓报错，请立即人工检查测试网持仓: {safe_err}"
             ));
         }
         Ok(self.get_strategy_dashboard_state().await)
@@ -10994,6 +11041,16 @@ mod tests {
     fn test_restart_ws_stream_without_tokio_reactor_succeeds() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let tmp = temp_dir.path().join("bcm_ws_reactor_test.sqlite3");
+        let state = AppCoreState::open_at(&tmp).expect("open disk state");
+        state.restart_ws_stream(ProxyMode::default());
+        state.shutdown.cancel();
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn test_issue_639_restart_ws_stream_inside_tokio_runtime_does_not_panic() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let tmp = temp_dir.path().join("bcm_ws_inside_tokio_test.sqlite3");
         let state = AppCoreState::open_at(&tmp).expect("open disk state");
         state.restart_ws_stream(ProxyMode::default());
         state.shutdown.cancel();
@@ -18260,6 +18317,221 @@ mod tests {
                 false,
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_639_kill_switch_cross_http_reset_does_not_corrupt_new_portfolio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ks_http_race_639.sqlite3");
+        let state = std::sync::Arc::new(AppCoreState::open_at(&db_path).expect("open"));
+        state
+            .active_storage()
+            .set_secret("binance_testnet_api_key", "tn_key_639")
+            .expect("set key");
+        state
+            .active_storage()
+            .set_secret("binance_testnet_api_secret", "tn_sec_639")
+            .expect("set sec");
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                auto_enabled: false,
+                symbols: vec!["BTCUSDT".into()],
+                ..StrategyConfig::default()
+            })
+            .await
+            .expect("seed cfg");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let tn_url = format!("http://{addr}");
+
+        let http_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_http = std::sync::Arc::new(tokio::sync::Notify::new());
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_srv = http_entered.clone();
+        let release_srv = release_http.clone();
+        let released_srv = released.clone();
+
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = listener.accept().await {
+                let entered = entered_srv.clone();
+                let release = release_srv.clone();
+                let is_released = released_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    let (status, body) = if line.contains("/fapi/v1/time") {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(1_796_450_000_000);
+                        ("200 OK", format!(r#"{{"serverTime":{now_ms}}}"#))
+                    } else {
+                        if !is_released.load(std::sync::atomic::Ordering::SeqCst) {
+                            entered.notify_one();
+                            while !is_released.load(std::sync::atomic::Ordering::SeqCst) {
+                                release.notified().await;
+                            }
+                        }
+                        (
+                            "500 Internal Server Error",
+                            r#"{"code":-1000,"msg":"mock timeout"}"#.to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state_ks = state.clone();
+        let tn_url_ks = tn_url.clone();
+        let ks_handle = tokio::spawn(async move {
+            state_ks
+                .trigger_strategy_kill_switch_with_testnet_url(Some(&tn_url_ks))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), http_entered.notified())
+            .await
+            .expect("kill switch must reach Testnet HTTP");
+
+        state
+            .reset_paper_portfolio_sync(5_000.0)
+            .await
+            .expect("concurrent reset_paper_portfolio must succeed during Kill Switch HTTP");
+
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        release_http.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(3), ks_handle)
+            .await
+            .expect("kill switch join");
+        srv.abort();
+
+        let paper = state.paper_portfolio.read().await;
+        assert!(
+            (paper.initial_capital_usdt - 5_000.0).abs() < 1e-6,
+            "new reset portfolio capital must remain 5000.0, got {}",
+            paper.initial_capital_usdt
+        );
+        assert!(
+            !paper.kill_switch_triggered,
+            "stale Kill Switch must NOT re-trigger kill_switch_triggered on new portfolio"
+        );
+        assert!(
+            paper.circuit_breaker_reason.is_none(),
+            "stale Kill Switch HTTP error must NOT inject circuit_breaker_reason into new portfolio: {:?}",
+            paper.circuit_breaker_reason
+        );
+        drop(paper);
+
+        drop(state);
+        let reopened = AppCoreState::open_at(&db_path).expect("reopen");
+        let reopened_paper = reopened.paper_portfolio.read().await;
+        assert!((reopened_paper.initial_capital_usdt - 5_000.0).abs() < 1e-6);
+        assert!(!reopened_paper.kill_switch_triggered);
+        assert!(reopened_paper.circuit_breaker_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_issue_639_remove_watched_trader_and_purge_clears_inflight_snapshot_and_db() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("unwatch_purge_639.sqlite3");
+        let state = std::sync::Arc::new(AppCoreState::open_at(&db_path).expect("open"));
+        let pid = "p_unwatch_639";
+        state
+            .upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: pid.into(),
+                nickname: "并发删除测试员".into(),
+                avatar_url: None,
+                tier: bcm_core::WatchTier::StandardSilent,
+                alerts_enabled: false,
+                phone_call_enabled: false,
+                added_at_ms: 1_796_450_000_000,
+            })
+            .expect("seed trader");
+        let snap = TraderFullSnapshot {
+            portfolio_id: pid.into(),
+            nickname: "并发删除测试员".into(),
+            avatar_url: None,
+            status: bcm_core::PortfolioStatus::Active,
+            position_show: true,
+            time_range: "30D".into(),
+            current_copy_count: 1,
+            max_copy_count: 100,
+            total_copy_count: 1,
+            close_lead_count: 0,
+            aum_usdt: 10_000.0,
+            copy_aum_usdt: 5_000.0,
+            margin_balance_usdt: 1_000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 10.0,
+            roi_30d: 10.0,
+            pnl_30d: 100.0,
+            mdd_30d: 2.0,
+            win_rate_30d: 55.0,
+            sharp_ratio: None,
+            win_orders: 1,
+            total_orders: 2,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: bcm_core::compute_three_tier_leverage(1_000.0, &[]),
+            positions: vec![],
+            timeline: vec![],
+            recent_orders: vec![],
+            position_history: vec![],
+            fetched_at_ms: 10_000,
+            positions_fetched_at_ms: Some(10_000),
+        };
+
+        // Hold per-trader inflight lock to simulate an active snapshot fetch/poll in progress.
+        let pid_lock = acquire_inflight_lock(&state.trader_snapshot_inflight, pid.to_string()).await;
+        let guard = pid_lock.lock().await;
+        let state_remove = state.clone();
+        let remove_handle =
+            tokio::spawn(async move { state_remove.remove_watched_trader_and_purge(pid).await });
+
+        // Simulate in-flight snapshot write completing just before releasing lock
+        state.save_trader_snapshot_if_not_stale(&snap).await;
+        drop(guard);
+
+        let remaining = remove_handle
+            .await
+            .expect("join remove")
+            .expect("remove succeeds");
+        assert!(remaining.is_empty());
+        assert!(
+            state
+                .active_storage()
+                .load_trader_snapshot_json(pid)
+                .expect("load db")
+                .is_none(),
+            "removed trader must leave zero rows in trader_snapshots"
+        );
+        assert!(
+            state.latest_trader_snapshots.read().await.get(pid).is_none(),
+            "removed trader must leave zero entries in latest_trader_snapshots"
+        );
+        assert!(
+            state
+                .trader_snapshot_cache
+                .read()
+                .await
+                .iter()
+                .all(|((p, _), _)| p != pid),
+            "removed trader must leave zero entries in trader_snapshot_cache"
         );
     }
 }
