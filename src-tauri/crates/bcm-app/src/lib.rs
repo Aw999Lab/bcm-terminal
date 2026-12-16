@@ -1,6 +1,7 @@
 pub mod anomaly_worker;
 pub mod commands;
 pub mod copy_poller;
+pub mod feishu_alarm;
 pub mod sandbox_bridge;
 pub mod square_poller;
 pub mod strategy_worker;
@@ -183,7 +184,11 @@ pub(crate) fn is_command_allowed_for_window(window_label: &str, command: &str) -
     match window_label {
         "alert-overlay" => matches!(
             command,
-            "get_overlay_theme" | "get_overlay_pending_alerts" | "dismiss_alert_overlay"
+            "get_overlay_theme"
+                | "get_overlay_pending_alerts"
+                | "dismiss_alert_overlay"
+                | "get_feishu_alarm_state"
+                | "stop_feishu_alarm"
         ),
         "main" => true,
         _ => false,
@@ -1610,6 +1615,8 @@ pub fn run() {
 
             copy_poller::spawn_copy_monitor_poller(app.handle().clone(), state.clone());
             anomaly_worker::spawn_anomaly_monitor(app.handle().clone(), state.clone());
+            feishu_alarm::spawn_feishu_alarm_ack_server(app.handle().clone(), state.clone());
+            feishu_alarm::spawn_feishu_alarm_worker(app.handle().clone(), state.clone());
             square_poller::spawn_square_monitor_poller(app.handle().clone(), state.clone());
             strategy_worker::spawn_strategy_worker(app.handle().clone(), state.clone());
             strategy_worker::spawn_meme_radar_worker(app.handle().clone(), state.clone());
@@ -1735,6 +1742,8 @@ pub fn run() {
             commands::get_initial_ticks,
             commands::trigger_demo_alert,
             commands::dismiss_alert_overlay,
+            commands::get_feishu_alarm_state,
+            commands::stop_feishu_alarm,
             commands::query_copy_lobby,
             commands::get_cached_copy_lobby,
             commands::get_trader_snapshot,

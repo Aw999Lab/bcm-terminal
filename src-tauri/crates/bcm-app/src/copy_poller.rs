@@ -5,8 +5,8 @@ use bcm_binance::{
 };
 use bcm_core::{
     build_operation_timeline, compute_three_tier_leverage, diff_positions_for_alerts,
-    reconstruct_hidden_positions, AlertEvent, PortfolioStatus, ThreeTierLeverage, TraderPosition,
-    WatchTier,
+    diff_trader_margin_for_alerts, reconstruct_hidden_positions, AlertEvent, PortfolioStatus,
+    ThreeTierLeverage, TraderPosition, WatchTier,
 };
 use bcm_storage::{Storage, WatchedTraderRecord};
 use futures_util::future::join_all;
@@ -79,8 +79,15 @@ impl FragmentCoalescer {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TraderBaseline {
+    positions: Vec<TraderPosition>,
+    margin_balance_usdt: f64,
+    position_show: bool,
+}
+
 pub struct PollerAlertTracker {
-    live_baselines: HashMap<String, Vec<TraderPosition>>,
+    live_baselines: HashMap<String, TraderBaseline>,
     coalescer: FragmentCoalescer,
 }
 
@@ -99,7 +106,21 @@ impl PollerAlertTracker {
     pub fn seed_baseline_if_absent(&mut self, portfolio_id: &str, positions: &[TraderPosition]) {
         self.live_baselines
             .entry(portfolio_id.to_string())
-            .or_insert_with(|| positions.to_vec());
+            .or_insert_with(|| TraderBaseline {
+                positions: positions.to_vec(),
+                margin_balance_usdt: 0.0,
+                position_show: true,
+            });
+    }
+
+    pub fn seed_baseline_from_snap(&mut self, portfolio_id: &str, snap: &TraderFullSnapshot) {
+        self.live_baselines
+            .entry(portfolio_id.to_string())
+            .or_insert_with(|| TraderBaseline {
+                positions: snap.positions.clone(),
+                margin_balance_usdt: snap.margin_balance_usdt,
+                position_show: snap.position_show,
+            });
     }
 
     pub fn ingest_poll(
@@ -107,9 +128,12 @@ impl PollerAlertTracker {
         trader: &WatchedTraderRecord,
         snap: &TraderFullSnapshot,
     ) -> Vec<(AlertEvent, bool)> {
-        let Some(prev_positions) = self
-            .live_baselines
-            .insert(trader.portfolio_id.clone(), snap.positions.clone())
+        let next_base = TraderBaseline {
+            positions: snap.positions.clone(),
+            margin_balance_usdt: snap.margin_balance_usdt,
+            position_show: snap.position_show,
+        };
+        let Some(prev_base) = self.live_baselines.insert(trader.portfolio_id.clone(), next_base)
         else {
             // Initial hydration in this process: record baseline silently without firing stale alerts
             return Vec::new();
@@ -119,14 +143,31 @@ impl PollerAlertTracker {
             return Vec::new();
         }
 
-        let alerts = diff_positions_for_alerts(
+        let ts_ms = snap.effective_positions_fetched_at_ms();
+        let mut alerts = diff_positions_for_alerts(
             &trader.portfolio_id,
             &snap.nickname,
-            &prev_positions,
+            &prev_base.positions,
             &snap.positions,
             trader.phone_call_enabled,
-            snap.effective_positions_fetched_at_ms(),
+            ts_ms,
         );
+        if alerts.is_empty() {
+            if let Some(margin_ev) = diff_trader_margin_for_alerts(
+                &trader.portfolio_id,
+                &snap.nickname,
+                &prev_base.positions,
+                prev_base.margin_balance_usdt,
+                prev_base.position_show,
+                &snap.positions,
+                snap.margin_balance_usdt,
+                snap.position_show,
+                trader.phone_call_enabled,
+                ts_ms,
+            ) {
+                alerts.push(margin_ev);
+            }
+        }
 
         alerts
             .into_iter()
@@ -317,7 +358,7 @@ pub fn try_seed_from_fresh_cache(
     {
         return false;
     }
-    alert_tracker.seed_baseline_if_absent(&trader.portfolio_id, &snap.positions);
+    alert_tracker.seed_baseline_from_snap(&trader.portfolio_id, snap);
     if !window.allow_last_polled_seed {
         return false;
     }
@@ -902,6 +943,7 @@ async fn run_single_trader_poll(
             for (ev, first_in_burst) in emitted {
                 present_alert_on_host(app_handle, &state, &ev, first_in_burst);
                 if first_in_burst {
+                    state.trigger_feishu_alarm_if_enabled(Some(app_handle), ev.clone());
                     state.spawn_alert_dispatch(ev);
                 }
             }

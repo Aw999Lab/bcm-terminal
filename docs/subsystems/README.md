@@ -44,9 +44,9 @@
 
 ---
 
-## 3. Tauri IPC 命令全量索引（共 75 个命令）
+## 3. Tauri IPC 命令全量索引（共 77 个命令）
 
-全部命令均在 `src-tauri/crates/bcm-app/src/lib.rs` 的 `generate_handler!` 注册，并受 `invoke_with_window_acl` 窗口权限校验保护（`alert-overlay` 仅允许标记为「浮窗允许」的 3 个命令）。
+全部命令均在 `src-tauri/crates/bcm-app/src/lib.rs` 的 `generate_handler!` 注册，并受 `invoke_with_window_acl` 窗口权限校验保护（`alert-overlay` 仅允许标记为「浮窗允许」的 5 个命令）。
 
 ### 3.1 系统配置、密钥与数据库自检（10 个）
 - `get_settings`：读取基础配置与网络代理策略（向前端返回时自动脱敏代理凭据）。
@@ -60,7 +60,7 @@
 - `reset_corrupt_anomaly_config_and_unlock`：备份损坏的 `kv_anomaly_config` 后重置为默认值并解除只读锁定。
 - `open_external_url`：通过白名单校验后调用 `tauri-plugin-opener` 打开受信任外部链接。
 
-### 3.2 网络测速、全局行情与浮窗通知（10 个）
+### 3.2 网络测速、全局行情与浮窗通知（12 个）
 - `probe_endpoints`：主动探测全部币安 FAPI/BAPI 节点连通性与延迟。
 - `get_endpoint_health`：获取当前节点健康状态快照。
 - `test_channel`：测试指定通知通道（飞书、PushPlus、WxPusher、喵提醒、ntfy、TTS、弹窗、语音电话）。
@@ -70,7 +70,9 @@
 - `trigger_demo_alert`：触发一条本地演示告警信号（用于验证弹窗与音频）。
 - `get_overlay_theme`（浮窗允许）：供 `#alert-overlay` 读取当前深/浅主题。
 - `get_overlay_pending_alerts`（浮窗允许）：供 `#alert-overlay` 拉取待展示告警队列。
-- `dismiss_alert_overlay`（浮窗允许）：关闭并确认 `#alert-overlay` 告警（可选跳转至对应交易对）。
+- `dismiss_alert_overlay`（浮窗允许）：关闭并确认 `#alert-overlay` 告警（可选跳转至对应交易对，同时停止正在响铃的飞书持续闹钟）。
+- `get_feishu_alarm_state`（浮窗允许）：获取当前飞书强提醒持续连响闹钟状态（是否响铃、响铃次数、间隔及最新触发事件）。
+- `stop_feishu_alarm`（浮窗允许）：手动立即停止飞书持续连响闹钟并清空置顶悬浮窗待办队列。
 
 ### 3.3 跟单大厅与带单员穿透（7 个）
 - `query_copy_lobby`：查询币安带单广场排行榜（支持关键字、时间周期与满员过滤及 TTL 合并缓存）。

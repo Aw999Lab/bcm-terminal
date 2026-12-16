@@ -1311,6 +1311,29 @@ pub fn diff_positions_for_alerts(
                         symbol: Some(symbol.clone()),
                         timestamp_ms: now_ms,
                     });
+                } else if let (Some(old_lev), Some(new_lev)) = (p_pos.leverage, c_pos.leverage) {
+                    if old_lev > 0
+                        && new_lev > 0
+                        && old_lev != new_lev
+                        && p_pos.leverage_inferred == c_pos.leverage_inferred
+                    {
+                        events.push(AlertEvent {
+                            id: format!("copy-{portfolio_id}-{symbol}-{side:?}-lev-{now_ms}"),
+                            category: AlertCategory::TraderAction,
+                            severity,
+                            cooldown_key: format!("trader:{portfolio_id}:{symbol}:{side:?}:lev"),
+                            title: format!(
+                                "[{nickname}] {symbol} {side_cn}单调整杠杆 {old_lev}x -> {new_lev}x"
+                            ),
+                            summary: format!(
+                                "当前持仓 {:.4} · 标记价 {}",
+                                c_pos.qty,
+                                crate::format_smart_price(c_pos.mark_price, None, Some(symbol))
+                            ),
+                            symbol: Some(symbol.clone()),
+                            timestamp_ms: now_ms,
+                        });
+                    }
                 }
             }
         }
@@ -1339,6 +1362,99 @@ pub fn diff_positions_for_alerts(
     }
 
     events
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diff_trader_margin_for_alerts(
+    portfolio_id: &str,
+    nickname: &str,
+    prev_positions: &[TraderPosition],
+    prev_margin_balance: f64,
+    prev_position_show: bool,
+    curr_positions: &[TraderPosition],
+    curr_margin_balance: f64,
+    curr_position_show: bool,
+    phone_urgent: bool,
+    now_ms: i64,
+) -> Option<AlertEvent> {
+    if prev_position_show != curr_position_show {
+        return None;
+    }
+    if !prev_margin_balance.is_finite()
+        || !curr_margin_balance.is_finite()
+        || prev_margin_balance <= 0.0
+        || curr_margin_balance <= 0.0
+    {
+        return None;
+    }
+    if prev_positions.len() != curr_positions.len() {
+        return None;
+    }
+
+    let mut prev_map: HashMap<(&str, PositionSideLabel), f64> =
+        HashMap::with_capacity(prev_positions.len());
+    for p in prev_positions {
+        prev_map.insert((p.symbol.as_str(), p.side), p.qty);
+    }
+    for c in curr_positions {
+        let &pq = prev_map.get(&(c.symbol.as_str(), c.side))?;
+        let eps = (pq * 1e-6).max(1e-8);
+        if (c.qty - pq).abs() > eps {
+            return None;
+        }
+    }
+
+    let prev_upnl: f64 = prev_positions
+        .iter()
+        .map(|p| finite_or_zero(p.unrealized_pnl))
+        .sum();
+    let curr_upnl: f64 = curr_positions
+        .iter()
+        .map(|p| finite_or_zero(p.unrealized_pnl))
+        .sum();
+    let prev_static = prev_margin_balance - prev_upnl;
+    let curr_static = curr_margin_balance - curr_upnl;
+    if !prev_static.is_finite() || !curr_static.is_finite() {
+        return None;
+    }
+
+    let delta_static = curr_static - prev_static;
+    let threshold = (prev_margin_balance.abs() * 0.03).max(500.0);
+    if delta_static.abs() < threshold {
+        return None;
+    }
+
+    let severity = if phone_urgent {
+        AlertSeverity::CriticalPhone
+    } else {
+        AlertSeverity::Important
+    };
+    let (action_tag, title) = if delta_static > 0.0 {
+        (
+            "margin-add",
+            format!("[{nickname}] 账户追加保证金 +{:.0} USDT", delta_static),
+        )
+    } else {
+        (
+            "margin-sub",
+            format!("[{nickname}] 账户划出保证金 {:.0} USDT", delta_static),
+        )
+    };
+    let primary_sym = curr_positions.first().map(|p| p.symbol.clone());
+
+    Some(AlertEvent {
+        id: format!("copy-{portfolio_id}-{action_tag}-{now_ms}"),
+        category: AlertCategory::TraderAction,
+        severity,
+        cooldown_key: format!("trader:{portfolio_id}:margin:{action_tag}"),
+        title,
+        summary: format!(
+            "动态保证金余额 {:.0} -> {:.0} USDT（静态底金变动 {:+.0} USDT）",
+            prev_margin_balance, curr_margin_balance, delta_static
+        ),
+        symbol: primary_sym,
+        timestamp_ms: now_ms,
+    })
 }
 
 #[cfg(test)]
@@ -2714,5 +2830,48 @@ mod tests {
             "COIN-M effective_leverage must be 1.0x, got {:?}",
             summary.effective_leverage
         );
+    }
+
+    #[test]
+    fn test_issue_660_leverage_change_and_margin_transfer_alerts() {
+        let base_pos = vec![TraderPosition {
+            symbol: "CLUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1000.0,
+            entry_price: 80.0,
+            mark_price: 82.0,
+            unrealized_pnl: 2_000.0,
+            roe_pct: 25.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let mut lev_pos = base_pos.clone();
+        lev_pos[0].leverage = Some(25);
+        let lev_alerts = diff_positions_for_alerts("p1", "鎏渊", &base_pos, &lev_pos, true, 5_000);
+        assert_eq!(lev_alerts.len(), 1);
+        assert!(lev_alerts[0].title.contains("调整杠杆 10x -> 25x"));
+
+        // Pure mark-price PnL move (static wallet unchanged: 100k - 2k == 105k - 7k == 98k) must NOT alert
+        let mut pnl_only_pos = base_pos.clone();
+        pnl_only_pos[0].unrealized_pnl = 7_000.0;
+        let none_ev = diff_trader_margin_for_alerts(
+            "p1", "鎏渊", &base_pos, 100_000.0, true, &pnl_only_pos, 105_000.0, true, true, 6_000,
+        );
+        assert!(none_ev.is_none(), "pure unrealized PnL shift must not trigger margin transfer");
+
+        // Deposit +10,000 USDT margin while unrealized_pnl stays 2,000 -> static wallet +10,000 -> must alert
+        let add_ev = diff_trader_margin_for_alerts(
+            "p1", "鎏渊", &base_pos, 100_000.0, true, &base_pos, 110_000.0, true, true, 7_000,
+        )
+        .expect("margin deposit alert");
+        assert!(add_ev.title.contains("追加保证金 +10000 USDT"));
+
+        // Withdraw -8,000 USDT margin -> must alert
+        let sub_ev = diff_trader_margin_for_alerts(
+            "p1", "鎏渊", &base_pos, 100_000.0, true, &base_pos, 92_000.0, true, true, 8_000,
+        )
+        .expect("margin withdraw alert");
+        assert!(sub_ev.title.contains("划出保证金 -8000 USDT"));
     }
 }

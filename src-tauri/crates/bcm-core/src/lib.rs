@@ -317,6 +317,12 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub dnd_allow_priority: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub feishu_continuous_alarm_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub feishu_alarm_interval_secs: Option<u64>,
 }
 
 impl Default for AppSettings {
@@ -342,11 +348,20 @@ impl Default for AppSettings {
             dnd_start_minute: Some(23 * 60),
             dnd_end_minute: Some(7 * 60),
             dnd_allow_priority: Some(false),
+            feishu_continuous_alarm_enabled: Some(true),
+            feishu_alarm_interval_secs: Some(15),
         }
     }
 }
 
 impl AppSettings {
+    pub fn is_feishu_continuous_alarm_enabled(&self) -> bool {
+        self.feishu_continuous_alarm_enabled.unwrap_or(true)
+    }
+
+    pub fn effective_feishu_alarm_interval_secs(&self) -> u64 {
+        self.feishu_alarm_interval_secs.unwrap_or(15).clamp(10, 120)
+    }
     pub fn effective_global_phone_cooldown_secs(&self) -> u64 {
         self.global_phone_cooldown_secs.unwrap_or(60).min(3_600)
     }

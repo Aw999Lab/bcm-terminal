@@ -611,6 +611,15 @@ impl NotificationBus {
         outcome
     }
 
+    pub async fn send_feishu_alarm_card(
+        &self,
+        secrets: &ChannelSecrets,
+        card_body: &serde_json::Value,
+    ) -> Result<(), NotifyError> {
+        let http = self.http_clients()?;
+        channels::send_feishu_raw_card(&http, secrets, card_body).await
+    }
+
     pub async fn send_test(
         &self,
         kind: ChannelKind,

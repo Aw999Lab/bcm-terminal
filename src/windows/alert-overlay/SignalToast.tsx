@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import type { AlertEvent } from '../../bridge/types';
+import type { AlertEvent, FeishuAlarmStateSnapshot } from '../../bridge/types';
 import { isImeComposing, isKeyboardEventInsideSelector } from '../../design-system/a11y';
 import { CloseIcon } from '../../design-system/CloseIcon';
 import { PhoneWaveIcon } from '../../design-system/PhoneWaveIcon';
@@ -13,6 +13,8 @@ interface SignalToastProps {
   hint?: string;
   onOpenSettings?: () => void;
   onJumpToSymbol?: (symbol: string) => void;
+  feishuAlarm?: FeishuAlarmStateSnapshot | null;
+  onStopFeishuAlarm?: () => void;
 }
 
 export function SignalToast({
@@ -23,6 +25,8 @@ export function SignalToast({
   hint,
   onOpenSettings,
   onJumpToSymbol,
+  feishuAlarm,
+  onStopFeishuAlarm,
 }: SignalToastProps) {
   const accentColor =
     event.severity === 'CriticalPhone'
@@ -176,6 +180,41 @@ export function SignalToast({
       >
         {event.summary}
       </div>
+      {feishuAlarm?.active && onStopFeishuAlarm && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 4 }}>
+          <span className="num" style={{ fontSize: 11, color: 'var(--color-Sell)', fontWeight: 600 }}>
+            飞书闹钟持续响铃中（每 {feishuAlarm.interval_secs}s · 第 {Math.max(1, feishuAlarm.ring_count)} 次）
+          </span>
+          <button
+            type="button"
+            data-testid="overlay-stop-feishu-alarm-btn"
+            onClick={onStopFeishuAlarm}
+            style={{
+              background: 'var(--color-Sell)',
+              color: '#FFFFFF',
+              border: 'none',
+              borderRadius: 4,
+              padding: '5px 10px',
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              flexShrink: 0,
+            }}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+              <path d="M18.63 13A17.89 17.89 0 0 1 18 8" />
+              <path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" />
+              <path d="M18 8a6 6 0 0 0-9.33-5" />
+              <line x1="1" y1="1" x2="23" y2="23" />
+            </svg>
+            停止飞书连响
+          </button>
+        </div>
+      )}
       {event.symbol && onJumpToSymbol && (
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
           <button

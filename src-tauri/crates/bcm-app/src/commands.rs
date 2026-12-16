@@ -1196,6 +1196,17 @@ pub struct AppCoreState {
     pub(crate) last_ws_restart_ms: AtomicI64,
     pub worker_panic_count: AtomicU64,
     pub sandbox_bridge: Arc<crate::sandbox_bridge::SandboxBridgeState>,
+    pub feishu_alarm: Arc<crate::feishu_alarm::FeishuAlarmController>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchedHoldingBrief {
+    pub nickname: String,
+    pub side: bcm_core::PositionSideLabel,
+    pub qty: f64,
+    pub entry_price: f64,
+    pub unrealized_pnl: f64,
+    pub phone_call_enabled: bool,
 }
 
 pub(crate) fn sanitize_db_error_summary(raw_err: &str) -> String {
@@ -2251,7 +2262,63 @@ impl AppCoreState {
             last_ws_restart_ms: AtomicI64::new(now_ms),
             worker_panic_count: AtomicU64::new(0),
             sandbox_bridge: Arc::new(crate::sandbox_bridge::SandboxBridgeState::new()),
+            feishu_alarm: Arc::new(crate::feishu_alarm::FeishuAlarmController::new()),
         })
+    }
+
+    pub async fn snapshot_watched_trader_holdings(&self) -> HashMap<String, Vec<WatchedHoldingBrief>> {
+        let watched: Vec<WatchedTraderRecord> = self
+            .list_watched_traders_cached()
+            .into_iter()
+            .filter(|t| t.alerts_enabled)
+            .collect();
+        if watched.is_empty() {
+            return HashMap::new();
+        }
+        let snaps = self.latest_trader_snapshots.read().await;
+        let mut by_sym: HashMap<String, Vec<WatchedHoldingBrief>> = HashMap::new();
+        for trader in watched {
+            let Some(Some(snap)) = snaps.get(&trader.portfolio_id) else {
+                continue;
+            };
+            let nick = if snap.nickname.trim().is_empty() {
+                trader.nickname.clone()
+            } else {
+                snap.nickname.clone()
+            };
+            for pos in &snap.positions {
+                if !pos.qty.is_finite() || pos.qty <= 1e-8 {
+                    continue;
+                }
+                let sym = pos.symbol.trim().to_ascii_uppercase();
+                if sym.is_empty() {
+                    continue;
+                }
+                by_sym.entry(sym).or_default().push(WatchedHoldingBrief {
+                    nickname: nick.clone(),
+                    side: pos.side,
+                    qty: pos.qty,
+                    entry_price: pos.entry_price,
+                    unrealized_pnl: pos.unrealized_pnl,
+                    phone_call_enabled: trader.phone_call_enabled,
+                });
+            }
+        }
+        by_sym
+    }
+
+    pub fn trigger_feishu_alarm_if_enabled(&self, app: Option<&AppHandle>, event: AlertEvent) {
+        if self.is_sandbox() {
+            return;
+        }
+        let Ok(settings) = self.get_settings_sync() else {
+            return;
+        };
+        if !settings.feishu_enabled || !settings.is_feishu_continuous_alarm_enabled() {
+            return;
+        }
+        let interval_secs = settings.effective_feishu_alarm_interval_secs();
+        self.feishu_alarm.trigger_or_append(app, event, interval_secs);
     }
 
     pub fn set_runtime_profile(&self, profile: Option<String>) {
@@ -6264,12 +6331,17 @@ fn schedule_overlay_auto_hide(
     app: AppHandle,
     gen_tracker: Arc<OverlayGeneration>,
     pending_alerts: Arc<Mutex<VecDeque<AlertEvent>>>,
+    feishu_alarm: Arc<crate::feishu_alarm::FeishuAlarmController>,
     initial_gen_id: u64,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut current_gen = initial_gen_id;
         loop {
             tokio::time::sleep(Duration::from_secs(6)).await;
+            if feishu_alarm.is_active() {
+                // Keep desktop alert overlay pinned until user manually stops the continuous Feishu alarm.
+                continue;
+            }
             match advance_overlay_queue_on_timeout(&gen_tracker, &pending_alerts, current_gen) {
                 None => break,
                 Some((None, _empty)) => {
@@ -6470,6 +6542,7 @@ pub fn present_alert_on_host(
             app.clone(),
             state.overlay_gen.clone(),
             state.overlay_pending_alerts.clone(),
+            state.feishu_alarm.clone(),
             gen_id,
         );
     }
@@ -6602,11 +6675,17 @@ pub async fn get_overlay_theme(state: State<'_, Arc<AppCoreState>>) -> Result<Th
 
 #[tauri::command]
 pub async fn save_settings(
-    settings: AppSettings,
+    mut settings: AppSettings,
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
-    sanitize_ui_result(state.save_settings_with_host_effects(settings, &app).await)
+    settings.feishu_alarm_interval_secs = Some(settings.effective_feishu_alarm_interval_secs());
+    let disable_alarm = !settings.feishu_enabled || !settings.is_feishu_continuous_alarm_enabled();
+    let res = sanitize_ui_result(state.save_settings_with_host_effects(settings, &app).await);
+    if res.is_ok() && disable_alarm {
+        state.feishu_alarm.stop_alarm(Some(&app));
+    }
+    res
 }
 
 #[tauri::command]
@@ -7471,6 +7550,7 @@ pub async fn dismiss_alert_overlay(
         crate::restore_desktop_main_window(&app);
         let _ = app.emit_to("main", "overlay-jump-symbol", clean_sym);
     }
+    state.feishu_alarm.stop_alarm(Some(&app));
     if let Some(id) = alert_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let (gen_id, snapshot) = state.remove_overlay_alert_and_bump(id);
         let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
@@ -7486,6 +7566,7 @@ pub async fn dismiss_alert_overlay(
                 app,
                 state.overlay_gen.clone(),
                 state.overlay_pending_alerts.clone(),
+                state.feishu_alarm.clone(),
                 gen_id,
             );
         }
@@ -7501,6 +7582,28 @@ pub async fn dismiss_alert_overlay(
         let _ = overlay.hide();
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_feishu_alarm_state(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<crate::feishu_alarm::FeishuAlarmStateSnapshot, String> {
+    Ok(state.feishu_alarm.snapshot())
+}
+
+#[tauri::command]
+pub async fn stop_feishu_alarm(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<crate::feishu_alarm::FeishuAlarmStateSnapshot, String> {
+    let snap = state.feishu_alarm.stop_alarm(Some(&app));
+    let _ = state.clear_overlay_alerts_and_bump();
+    let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
+    #[cfg(desktop)]
+    if let Some(overlay) = app.get_webview_window("alert-overlay") {
+        let _ = overlay.hide();
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
