@@ -59,6 +59,87 @@ use ts_rs::TS;
 
 pub const FAPI_HEALTH_PATH: &str = "/fapi/v1/time";
 pub const BAPI_HEALTH_PATH: &str = "/bapi/futures/v1/public/future/common/get-funding-info";
+pub const TRUSTED_MEDIA_MAX_BYTES: usize = 8 * 1024 * 1024;
+const TRUSTED_MEDIA_CACHE_MAX_ENTRIES: usize = 64;
+const TRUSTED_MEDIA_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) & 0x3F] as char);
+        out.push(TABLE[(triple >> 12) & 0x3F] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(triple >> 6) & 0x3F] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[triple & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+pub struct TrustedMediaCache {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl TrustedMediaCache {
+    pub fn get(&mut self, key: &str) -> Option<String> {
+        let val = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+        Some(val)
+    }
+
+    pub fn insert(&mut self, key: String, val: String) {
+        if val.len() > TRUSTED_MEDIA_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.entries.len() >= TRUSTED_MEDIA_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(val.len()) > TRUSTED_MEDIA_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(val.len());
+        self.order.push_back(key.clone());
+        self.entries.insert(key, val);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 const ALLOWED_SECRET_KEYS: &[&str] = &[
     "feishu_webhook",
@@ -952,6 +1033,8 @@ pub struct AppCoreState {
     pub derivatives_inflight: tokio::sync::Mutex<InflightLockMap>,
     pub square_feed_cache: RwLock<HashMap<SquareFeedCacheKey, SquareFeedPage>>,
     pub square_feed_inflight: tokio::sync::Mutex<SquareInflightLockMap>,
+    pub media_image_cache: tokio::sync::Mutex<TrustedMediaCache>,
+    pub media_image_inflight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub copy_lobby_cache: RwLock<HashMap<CopyLobbyCacheKey, (i64, LobbyPage)>>,
     pub copy_lobby_inflight: tokio::sync::Mutex<CopyLobbyInflightLockMap>,
     pub trader_snapshot_cache: RwLock<HashMap<(String, String), (i64, TraderFullSnapshot)>>,
@@ -1977,6 +2060,8 @@ impl AppCoreState {
             derivatives_inflight: tokio::sync::Mutex::new(HashMap::new()),
             square_feed_cache: RwLock::new(HashMap::new()),
             square_feed_inflight: tokio::sync::Mutex::new(HashMap::new()),
+            media_image_cache: tokio::sync::Mutex::new(TrustedMediaCache::default()),
+            media_image_inflight: tokio::sync::Mutex::new(HashMap::new()),
             copy_lobby_cache: RwLock::new(HashMap::new()),
             copy_lobby_inflight: tokio::sync::Mutex::new(HashMap::new()),
             trader_snapshot_cache: RwLock::new(HashMap::new()),
@@ -2517,6 +2602,7 @@ impl AppCoreState {
         self.funding_cache.write().await.clear();
         self.funding_cache_updated_at_ms.store(0, Ordering::Relaxed);
         self.square_feed_cache.write().await.clear();
+        self.media_image_cache.lock().await.clear();
         self.clear_copy_and_trader_caches().await;
         self.network_epoch_notify.notify_waiters();
     }
@@ -2674,6 +2760,59 @@ impl AppCoreState {
         let client = self.square_client().await;
         self.get_or_fetch_square_feed_with_client(&client, query, max_age_ms)
             .await
+    }
+
+    pub async fn fetch_trusted_media_image(&self, raw_url: &str) -> Result<String, String> {
+        self.fetch_trusted_media_image_with_fetcher(raw_url, move |normalized| async move {
+            let pool = self.bapi_pool.read().await.clone();
+            pool.fetch_trusted_media_bytes(&normalized, TRUSTED_MEDIA_MAX_BYTES)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    pub(crate) async fn fetch_trusted_media_image_with_fetcher<F, Fut>(
+        &self,
+        raw_url: &str,
+        fetcher: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(String, Vec<u8>), String>>,
+    {
+        let normalized = bcm_core::sanitize_trusted_media_url(raw_url)
+            .ok_or_else(|| "图片地址不在受信任的币安官方媒体域名白名单中".to_string())?;
+        if let Some(cached) = self.media_image_cache.lock().await.get(&normalized) {
+            return Ok(cached);
+        }
+
+        let inflight_lock = {
+            let mut map = self.media_image_inflight.lock().await;
+            if map.len() > 128 {
+                map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            map.entry(normalized.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _inflight_guard = inflight_lock.lock().await;
+
+        if let Some(cached) = self.media_image_cache.lock().await.get(&normalized) {
+            return Ok(cached);
+        }
+
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
+        let (mime, bytes) = fetcher(normalized.clone()).await?;
+        let data_url = format!("data:{mime};base64,{}", encode_base64(&bytes));
+
+        if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
+            self.media_image_cache
+                .lock()
+                .await
+                .insert(normalized, data_url.clone());
+        }
+        Ok(data_url)
     }
 
     pub async fn get_or_fetch_square_feed_with_client(
@@ -6787,6 +6926,14 @@ pub async fn get_square_comments(
             .await
             .map_err(|e| e.to_string()),
     )
+}
+
+#[tauri::command]
+pub async fn fetch_trusted_media_image(
+    url: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<String, String> {
+    sanitize_ui_result(state.fetch_trusted_media_image(&url).await)
 }
 
 #[tauri::command]
@@ -16503,5 +16650,83 @@ mod tests {
             .expect("clear key");
         let (k5, _) = state.load_coinglass_api_key_cached().await;
         assert!(k5.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_issue_628_trusted_media_cache_singleflight_lru_and_network_epoch_invalidation() {
+        use std::sync::atomic::AtomicUsize;
+
+        let storage = Arc::new(
+            Storage::open_in_memory(platform_cipher_in_memory().expect("cipher")).expect("mem"),
+        );
+        let state = Arc::new(AppCoreState::from_storage(storage).expect("from_storage"));
+
+        // 1) Rejects untrusted domain without invoking fetcher
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_untrusted = calls.clone();
+        let err = state
+            .fetch_trusted_media_image_with_fetcher("https://evil.example/a.png", |_| async move {
+                calls_untrusted.fetch_add(1, Ordering::SeqCst);
+                Ok(("image/png".to_string(), vec![1, 2, 3]))
+            })
+            .await
+            .expect_err("untrusted host must fail");
+        assert!(err.contains("白名单"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2) Single-flight deduplicates concurrent fetches for the same URL
+        let barrier = Arc::new(tokio::sync::Notify::new());
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let b1 = barrier.clone();
+        let fc1 = fetch_count.clone();
+        let st1 = state.clone();
+        let fut1 = tokio::spawn(async move {
+            st1.fetch_trusted_media_image_with_fetcher(
+                "https://public.bnbstatic.com/avatar/1.png",
+                |_| async move {
+                    fc1.fetch_add(1, Ordering::SeqCst);
+                    b1.notified().await;
+                    Ok(("image/png".to_string(), vec![0x89, b'P', b'N', b'G']))
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let fc2 = fetch_count.clone();
+        let st2 = state.clone();
+        let fut2 = tokio::spawn(async move {
+            st2.fetch_trusted_media_image_with_fetcher(
+                "https://public.bnbstatic.com/avatar/1.png",
+                |_| async move {
+                    fc2.fetch_add(1, Ordering::SeqCst);
+                    Ok(("image/png".to_string(), vec![0x89, b'P', b'N', b'G']))
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        barrier.notify_waiters();
+        let r1 = fut1.await.expect("join1").expect("r1");
+        let r2 = fut2.await.expect("join2").expect("r2");
+        assert_eq!(r1, "data:image/png;base64,iVBORw==");
+        assert_eq!(r2, r1);
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+        // 3) Switching proxy / bumping network_epoch invalidates cached media
+        state.bump_network_epoch_and_clear_caches().await;
+        assert_eq!(state.media_image_cache.lock().await.len(), 0);
+        let fc3 = fetch_count.clone();
+        let r3 = state
+            .fetch_trusted_media_image_with_fetcher(
+                "https://public.bnbstatic.com/avatar/1.png",
+                |_| async move {
+                    fc3.fetch_add(1, Ordering::SeqCst);
+                    Ok(("image/jpeg".to_string(), vec![0xFF, 0xD8, 0xFF, 0xE0]))
+                },
+            )
+            .await
+            .expect("refetch after epoch bump");
+        assert!(r3.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
     }
 }

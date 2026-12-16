@@ -47,7 +47,7 @@ describe('SignalToast theme contrast (#156) & Esc/overflow (#357)', () => {
     );
 
     const alertEl = container.querySelector('[role="alert"]') as HTMLElement;
-    expect(alertEl).toHaveStyle({ overflowY: 'auto', maxHeight: '100vh' });
+    expect(alertEl).toHaveStyle({ overflowY: 'auto', maxHeight: '100dvh' });
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onDismiss).toHaveBeenCalledTimes(1);

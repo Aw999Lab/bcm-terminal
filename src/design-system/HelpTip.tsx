@@ -194,7 +194,7 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
               style={{
                 ...(coords.bottom !== undefined ? { bottom: coords.bottom } : { top: coords.top }),
                 left: coords.left,
-                maxHeight: 'calc(100vh - 24px)',
+                maxHeight: 'calc(100dvh - 24px)',
                 overflowY: 'auto',
               }}
             >

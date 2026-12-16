@@ -1473,6 +1473,7 @@ pub fn run() {
             commands::subscribe_futures_market,
             commands::query_square_feed,
             commands::get_square_comments,
+            commands::fetch_trusted_media_image,
             commands::list_watched_square_creators,
             commands::upsert_watched_square_creator,
             commands::remove_watched_square_creator,
@@ -1942,6 +1943,7 @@ mod tests {
             "save_strategy_config",
             "open_external_url",
             "test_testnet_connection",
+            "fetch_trusted_media_image",
         ] {
             assert!(
                 !super::is_command_allowed_for_window("alert-overlay", forbidden_cmd),

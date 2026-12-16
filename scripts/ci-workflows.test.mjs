@@ -383,7 +383,7 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
     expect(bashRegexMatches.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('keeps tauri.conf.json img-src CSP 1:1 synchronized with Rust & frontend TRUSTED_BINANCE_MEDIA_DOMAINS (#350, #375)', () => {
+  it('keeps Rust & frontend TRUSTED_BINANCE_MEDIA_DOMAINS 1:1 synced and locks tauri.conf.json img-src & font-src to local/data only (#350, #375, #628)', () => {
     const tauriConf = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
     );
@@ -436,44 +436,18 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
     const imgSrcMatch = csp.match(/\bimg-src\s+([^;]+)/);
     expect(imgSrcMatch).not.toBeNull();
     const imgTokens = imgSrcMatch[1].trim().split(/\s+/);
-
+    expect(imgTokens).toContain("'self'");
+    expect(imgTokens).toContain('data:');
     expect(imgTokens).not.toContain('*');
-    expect(imgTokens.some((t) => t.startsWith('http://'))).toBe(false);
-    expect(imgTokens).not.toContain('https://*.myqcloud.com');
-    expect(imgTokens).not.toContain('https://*.file.myqcloud.com');
+    expect(imgTokens.some((t) => /^https?:/i.test(t))).toBe(false);
 
-    for (const domain of rustDomains) {
-      expect(
-        imgTokens,
-        `tauri.conf.json img-src is missing https://${domain} from TRUSTED_BINANCE_MEDIA_DOMAINS`,
-      ).toContain(`https://${domain}`);
-      expect(
-        imgTokens,
-        `tauri.conf.json img-src is missing https://*.${domain} from TRUSTED_BINANCE_MEDIA_DOMAINS`,
-      ).toContain(`https://*.${domain}`);
-    }
-
-    for (const exactHost of rustExactHosts) {
-      expect(
-        imgTokens,
-        `tauri.conf.json img-src is missing exact host https://${exactHost}`,
-      ).toContain(`https://${exactHost}`);
-      expect(
-        imgTokens,
-        `tauri.conf.json img-src must NOT grant wildcard https://*.${exactHost}`,
-      ).not.toContain(`https://*.${exactHost}`);
-    }
-
-    const allRustHosts = new Set([...rustDomains, ...rustExactHosts]);
-    const cspHttpsHosts = imgTokens
-      .filter((t) => t.startsWith('https://'))
-      .map((t) => t.slice('https://'.length).replace(/^\*\./, ''));
-    for (const host of cspHttpsHosts) {
-      expect(
-        allRustHosts.has(host),
-        `tauri.conf.json img-src host "${host}" is missing from Rust media allowlist`,
-      ).toBe(true);
-    }
+    const fontSrcMatch = csp.match(/\bfont-src\s+([^;]+)/);
+    expect(fontSrcMatch).not.toBeNull();
+    const fontTokens = fontSrcMatch[1].trim().split(/\s+/);
+    expect(fontTokens).toContain("'self'");
+    expect(fontTokens).toContain('data:');
+    expect(fontTokens).not.toContain('*');
+    expect(fontTokens.some((t) => /^https?:/i.test(t))).toBe(false);
   });
 });
 

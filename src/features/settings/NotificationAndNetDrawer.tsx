@@ -9,6 +9,7 @@ import {
   handleTablistKeyDown,
   hasModifierKey,
   isImeComposing,
+  isKeyboardEventInsideSelector,
   trapFocusKeyDown,
 } from '../../design-system/a11y';
 import { HelpTip } from '../../design-system/HelpTip';
@@ -581,6 +582,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeComposing(ev)) return;
       if (ev.key === 'Escape') {
+        if (!confirmingInstallOpenRef.current && isKeyboardEventInsideSelector(ev, '.bn-signal-toast')) {
+          return;
+        }
         ev.preventDefault();
         ev.stopPropagation();
         if (confirmingInstallOpenRef.current) {
@@ -1372,6 +1376,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
   };
 
+  const confirmingInstallActive = Boolean(
+    confirmingInstall && updateInfo?.supported && updateInfo?.update_available && !installingUpdate,
+  );
+
   return (
     <div className="bn-drawer-backdrop" onClick={onClose}>
       <aside
@@ -1385,6 +1393,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       >
         <div className="bn-drawer-handle" aria-hidden="true" />
         <div
+          inert={confirmingInstallActive || undefined}
+          aria-hidden={confirmingInstallActive || undefined}
           style={{
             height: 54,
             padding: '0 18px',
@@ -1405,6 +1415,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           className="bn-line-tabs bn-drawer-tabs"
           role="tablist"
           aria-label="设置与网络分类"
+          inert={confirmingInstallActive || undefined}
+          aria-hidden={confirmingInstallActive || undefined}
           onKeyDown={handleTablistKeyDown}
           style={{ flexShrink: 0 }}
         >
@@ -1451,6 +1463,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         </div>
 
         <div className="bn-drawer-body">
+        <div
+          inert={confirmingInstallActive || undefined}
+          aria-hidden={confirmingInstallActive || undefined}
+        >
         {dbDegraded && (
           <div
             role="alert"
@@ -1591,6 +1607,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
             </button>
           </div>
         )}
+        </div>
 
         {activeTab === 'notify' && (
           <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -3215,6 +3232,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 gap: 12,
               }}
             >
+              <div
+                inert={confirmingInstallActive || undefined}
+                aria-hidden={confirmingInstallActive || undefined}
+                style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+              >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <div style={{ fontWeight: 700, fontSize: 14, minWidth: 0 }}>应用内安全签名在线更新</div>
                 <span
@@ -3408,12 +3430,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </div>
                 </div>
               )}
+              </div>
 
-              {confirmingInstall && updateInfo?.supported && updateInfo?.update_available && !installingUpdate && (
+              {confirmingInstallActive && updateInfo?.latest_version && (
                 <div
                   ref={confirmInstallDialogRef}
                   role="alertdialog"
+                  aria-modal="true"
                   aria-label="确认安装更新"
+                  tabIndex={-1}
                   style={{
                     background: 'var(--color-Input)',
                     border: '1px solid var(--color-PrimaryYellow)',
@@ -3458,6 +3483,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
               )}
 
+              <div
+                inert={confirmingInstallActive || undefined}
+                aria-hidden={confirmingInstallActive || undefined}
+                style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+              >
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
                 <button
                   type="button"
@@ -3528,6 +3558,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   {openReleaseError}
                 </div>
               )}
+              </div>
             </div>
           </div>
         )}

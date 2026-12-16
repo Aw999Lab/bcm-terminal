@@ -106,10 +106,24 @@ describe('Correct-by-Construction UI Invariants', () => {
     expect(combinedTokensCss).toMatch(/\.bn-drawer-tabs::-webkit-scrollbar\s*\{[^}]*display:\s*none;/s);
   });
 
-  it('enforces offline Inter/Segoe UI font fallback, right-aligned .num-col, and taste/binance radius & motion parity (#295)', () => {
+  it('enforces offline Inter/BinanceNova fonts & Segoe UI fallback, right-aligned .num-col, and taste/binance radius & motion parity (#295, #628)', () => {
     expect(baseTokensCss).toMatch(
       /@font-face\s*\{[^}]*font-family:\s*['"]Inter['"][^}]*url\(['"]\.\/fonts\/Inter-Variable\.woff2['"]\)/s,
     );
+    for (const [weight, file] of [
+      ['400', 'BinanceNova-Regular.woff2'],
+      ['500', 'BinanceNova-Medium.woff2'],
+      ['600', 'BinanceNova-SemiBold.woff2'],
+      ['700', 'BinanceNova-Bold.woff2'],
+    ] as const) {
+      expect(baseTokensCss).toMatch(
+        new RegExp(
+          `@font-face\\s*\\{[^}]*font-family:\\s*['"]BinanceNova['"][^}]*url\\(['"]\\./fonts/${file}['"]\\)[^}]*font-weight:\\s*${weight}`,
+          's',
+        ),
+      );
+    }
+    expect(baseTokensCss).not.toMatch(/https?:\/\//i);
     expect(combinedTokensCss).toMatch(
       /font-family:\s*BinanceNova,\s*['"]?Inter['"]?,[\s\S]*?['"]Segoe UI['"],\s*['"]Microsoft YaHei UI['"]/,
     );

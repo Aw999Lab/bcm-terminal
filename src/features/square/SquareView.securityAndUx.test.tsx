@@ -753,4 +753,83 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     expect(mobileSearchInput).toHaveFocus();
   }, 15000);
+
+  it('loads Square thumbnails, lightbox images, and avatars through Rust proxy IPC and recovers on proxy switch (#628)', async () => {
+    const user = userEvent.setup();
+    const { clearFrontendMediaProxyCache } = await import('../../utils/mediaProxy');
+    clearFrontendMediaProxyCache();
+
+    const thumbPng = 'data:image/png;base64,iVBORw0KGgo=';
+    const avatarPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==';
+    let proxyWorking = false;
+    const fetchTrustedMediaImage = vi.fn().mockImplementation(async (url: string) => {
+      if (!proxyWorking) {
+        throw new Error('CustomProxy unreachable');
+      }
+      return url.includes('avatar') ? avatarPng : thumbPng;
+    });
+
+    const postWithProxyMedia: SquarePost = {
+      ...BTC_POST_1,
+      id: 'sq-628-proxy',
+      author_avatar: 'https://public.bnbstatic.com/avatar/628.png',
+      images: ['https://public.bnbstatic.com/image/628-chart.png'],
+    };
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      fetchTrustedMediaImage,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [postWithProxyMedia],
+        has_more: false,
+        fetched_at_ms: 1,
+      }),
+    };
+
+    const { rerender } = render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'custom_proxy', url: 'http://127.0.0.1:1' }}
+      />,
+    );
+
+    await screen.findAllByText('BTC观测站');
+    // 1) Never renders raw https:// URLs in <img>; broken proxy triggers fail-closed fallback
+    expect(document.querySelector('img[src^="https://"]')).toBeNull();
+    await waitFor(() => {
+      expect(fetchTrustedMediaImage).toHaveBeenCalled();
+    });
+    expect(document.querySelector('img[src^="https://"]')).toBeNull();
+
+    // 2) Switching to a working CustomProxy clears failedImgUrls and loads data: URLs in both thumb & lightbox
+    proxyWorking = true;
+    rerender(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'custom_proxy', url: 'http://127.0.0.1:7897' }}
+      />,
+    );
+
+    const thumbImg = (await screen.findByAltText('配图 1')) as HTMLImageElement;
+    expect(thumbImg).toHaveAttribute('src', thumbPng);
+    expect(document.querySelector('img[src^="https://"]')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: '查看大图 1' }));
+    const bigImg = (await screen.findByAltText('大图 1')) as HTMLImageElement;
+    expect(bigImg).toHaveAttribute('src', thumbPng);
+  }, 15000);
 });

@@ -1,4 +1,5 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import './square.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
@@ -17,13 +18,20 @@ import {
   handleTablistKeyDown,
   hasBlockingOverlayOpen,
   hasModifierKey,
+  hasOpenHelpTip,
   isEditableKeyboardTarget,
   isImeComposing,
+  isKeyboardEventInsideSelector,
   trapFocusKeyDown,
   tryFocusSearchInput,
 } from '../../design-system/a11y';
 import { type TickerStore, useFirstTicker } from '../../stores/tickerStore';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
+import {
+  MediaProxyProvider,
+  type MediaImageFetcher,
+  useProxiedMediaSrc,
+} from '../../utils/mediaProxy';
 import {
   formatLocaleNumber,
   formatSignedPct,
@@ -155,6 +163,8 @@ interface SquareViewProps {
   onJumpToFuturesChart: (symbol: string) => void;
   proxyMode?: ProxyMode;
   resetToFeedSeq?: number;
+  closeLightboxSeq?: number;
+  onLightboxOpenChange?: (open: boolean) => void;
   cacheEpoch?: number;
   popupEnabled?: boolean;
   onEnablePopup?: () => void | Promise<void>;
@@ -236,6 +246,57 @@ function AuthorAvatar({ name, url, size = 40 }: { name: string; url: string | nu
       borderWidth={1}
       borderColor="var(--color-PrimaryYellow)"
       loadedBorderColor="var(--color-Line)"
+    />
+  );
+}
+
+function SquareProxiedImg({
+  url,
+  alt,
+  className,
+  style,
+  fetcher,
+  proxyModeKey,
+  onFail,
+  loadingFallback,
+}: {
+  url: string;
+  alt: string;
+  className?: string;
+  style?: CSSProperties;
+  fetcher?: MediaImageFetcher;
+  proxyModeKey: string;
+  onFail: (failedUrl: string) => void;
+  loadingFallback?: ReactNode;
+}) {
+  const { src, status } = useProxiedMediaSrc(url, { fetcher, proxyModeKey });
+  const onFailRef = useRef(onFail);
+  onFailRef.current = onFail;
+
+  useEffect(() => {
+    if (status === 'failed') {
+      onFailRef.current(url);
+    }
+  }, [status, url]);
+
+  if (status !== 'ready' || !src) {
+    return (
+      <>
+        {loadingFallback ?? (
+          <div className={className} style={style} aria-label={`${alt}（加载中）`} />
+        )}
+      </>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      style={style}
+      referrerPolicy="no-referrer"
+      onError={() => onFailRef.current(url)}
     />
   );
 }
@@ -325,6 +386,8 @@ export const SquareView = memo(function SquareView({
   onJumpToFuturesChart,
   proxyMode,
   resetToFeedSeq,
+  closeLightboxSeq,
+  onLightboxOpenChange,
   cacheEpoch = 0,
   popupEnabled = true,
   onEnablePopup,
@@ -447,6 +510,17 @@ export const SquareView = memo(function SquareView({
   const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState<number>(0);
   const [failedImgUrls, setFailedImgUrls] = useState<Record<string, boolean>>({});
+  const proxyModeKey = useMemo(
+    () => `${JSON.stringify(proxyMode ?? { kind: 'direct_first_auto' })}#${cacheEpoch}`,
+    [proxyMode, cacheEpoch],
+  );
+  const prevProxyModeKeyRef = useRef(proxyModeKey);
+  useEffect(() => {
+    if (prevProxyModeKeyRef.current !== proxyModeKey) {
+      prevProxyModeKeyRef.current = proxyModeKey;
+      setFailedImgUrls({});
+    }
+  }, [proxyModeKey]);
   const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
   const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const wasLightboxOpenRef = useRef<boolean>(false);
@@ -461,6 +535,24 @@ export const SquareView = memo(function SquareView({
   const safeLightboxIdx = lightboxCount > 0 ? Math.min(lightboxIdx, lightboxCount - 1) : 0;
   const activeLightboxSrc = lightboxCount > 0 ? validLightboxImages[safeLightboxIdx] : null;
   const lightboxOpen = Boolean(activeLightboxSrc);
+  const onLightboxOpenChangeRef = useRef(onLightboxOpenChange);
+  onLightboxOpenChangeRef.current = onLightboxOpenChange;
+
+  useEffect(() => {
+    onLightboxOpenChangeRef.current?.(lightboxOpen);
+    return () => {
+      onLightboxOpenChangeRef.current?.(false);
+    };
+  }, [lightboxOpen]);
+
+  const prevCloseLightboxSeqRef = useRef(closeLightboxSeq ?? 0);
+  useEffect(() => {
+    const nextSeq = closeLightboxSeq ?? 0;
+    if (nextSeq === prevCloseLightboxSeqRef.current) return;
+    prevCloseLightboxSeqRef.current = nextSeq;
+    lightboxTriggerRef.current = null;
+    setLightboxImages(null);
+  }, [closeLightboxSeq]);
 
   const [manualAuthorInput, setManualAuthorInput] = useState<string>('');
   const [manualNameInput, setManualNameInput] = useState<string>('');
@@ -610,10 +702,17 @@ export const SquareView = memo(function SquareView({
         wasLightboxOpenRef.current = false;
         const trigger = lightboxTriggerRef.current;
         lightboxTriggerRef.current = null;
-        if (trigger?.isConnected) {
-          trigger.focus({ preventScroll: true });
-        } else {
-          midColumnRef.current?.focus({ preventScroll: true });
+        const restoreTarget = trigger?.isConnected ? trigger : midColumnRef.current;
+        if (restoreTarget) {
+          if (restoreTarget.closest('[inert]')) {
+            requestAnimationFrame(() => {
+              if (restoreTarget.isConnected && !restoreTarget.closest('[inert]')) {
+                restoreTarget.focus({ preventScroll: true });
+              }
+            });
+          } else {
+            restoreTarget.focus({ preventScroll: true });
+          }
         }
       }
       return;
@@ -627,11 +726,15 @@ export const SquareView = memo(function SquareView({
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Tab' && lightboxDialogRef.current) {
-        trapFocusKeyDown(ev, lightboxDialogRef.current);
+        const toastEls = Array.from(document.querySelectorAll<HTMLElement>('.bn-signal-toast'));
+        trapFocusKeyDown(ev, lightboxDialogRef.current, toastEls);
         return;
       }
       if (isImeComposing(ev)) return;
       if (ev.key === 'Escape') {
+        if (isKeyboardEventInsideSelector(ev, '.bn-signal-toast')) {
+          return;
+        }
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation?.();
@@ -658,6 +761,37 @@ export const SquareView = memo(function SquareView({
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const onCaptureEscape = (ev: KeyboardEvent) => {
+      if (
+        ev.defaultPrevented ||
+        isImeComposing(ev) ||
+        ev.key !== 'Escape' ||
+        hasModifierKey(ev) ||
+        lightboxOpenRef.current ||
+        hasBlockingOverlayOpen() ||
+        hasOpenHelpTip() ||
+        isKeyboardEventInsideSelector(ev, '.bn-signal-toast')
+      ) {
+        return;
+      }
+      if (mobileFiltersOpenRef.current) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        setMobileFiltersOpen(false);
+        mobileFilterBtnRef.current?.focus();
+        return;
+      }
+      if (
+        detailPostRef.current !== null &&
+        !isEditableKeyboardTarget(ev.target as Element | null)
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        closePostDetail();
+      }
+    };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (
         ev.defaultPrevented ||
@@ -667,29 +801,17 @@ export const SquareView = memo(function SquareView({
       ) {
         return;
       }
-      if (ev.key === 'Escape' && !hasModifierKey(ev)) {
-        if (mobileFiltersOpenRef.current) {
-          ev.preventDefault();
-          setMobileFiltersOpen(false);
-          mobileFilterBtnRef.current?.focus();
-          return;
-        }
-        if (
-          detailPostRef.current !== null &&
-          !isEditableKeyboardTarget(ev.target as Element | null)
-        ) {
-          ev.preventDefault();
-          closePostDetail();
-          return;
-        }
-      }
       tryFocusSearchInput(ev, [
         keywordFilterInputRef.current,
         mobileKeywordFilterInputRef.current,
       ]);
     };
+    window.addEventListener('keydown', onCaptureEscape, true);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onCaptureEscape, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const loadFeed = useCallback(
@@ -1534,12 +1656,13 @@ export const SquareView = memo(function SquareView({
               setLightboxIdx(idx);
             }}
           >
-            <img
-              src={imgUrl}
+            <SquareProxiedImg
+              url={imgUrl}
               alt={`配图 ${idx + 1}`}
               className="sq-img-thumb"
-              referrerPolicy="no-referrer"
-              onError={() => setFailedImgUrls((prev) => recordFailedImgUrl(prev, imgUrl))}
+              fetcher={bridge.fetchTrustedMediaImage}
+              proxyModeKey={proxyModeKey}
+              onFail={(failed) => setFailedImgUrls((prev) => recordFailedImgUrl(prev, failed))}
             />
           </button>
         ))}
@@ -1641,6 +1764,7 @@ export const SquareView = memo(function SquareView({
   };
 
   return (
+    <MediaProxyProvider fetchMediaImage={bridge.fetchTrustedMediaImage} proxyModeKey={proxyModeKey}>
     <div className="sq-shell">
       <div className="sq-mobile-topbar" inert={lightboxOpen || undefined}>
         <div
@@ -1759,7 +1883,7 @@ export const SquareView = memo(function SquareView({
       </div>
 
       {!detailPost && (
-        <div className="sq-mobile-tools">
+        <div className="sq-mobile-tools" inert={lightboxOpen || undefined}>
           <div className="bn-field" style={{ height: 32, padding: '0 10px', flex: 1, minWidth: 0 }}>
             <input
               ref={mobileKeywordFilterInputRef}
@@ -2847,104 +2971,128 @@ export const SquareView = memo(function SquareView({
       </div>
 
       {/* In-App Multi-Image Lightbox */}
-      {lightboxOpen && activeLightboxSrc && (
-        <div
-          ref={lightboxDialogRef}
-          className="sq-lightbox-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="广场图片预览"
-          tabIndex={-1}
-          onClick={() => setLightboxImages(null)}
-        >
+      {lightboxOpen && activeLightboxSrc && (() => {
+        const lightboxNode = (
           <div
-            onClick={(ev) => ev.stopPropagation()}
-            style={{
-              maxWidth: 'min(90vw, 100%)',
-              maxHeight: 'calc(100dvh - 40px - env(safe-area-inset-top) - env(safe-area-inset-bottom))',
-              minHeight: 0,
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              gap: 12,
-            }}
+            ref={lightboxDialogRef}
+            className="sq-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="广场图片预览"
+            tabIndex={-1}
+            onClick={() => setLightboxImages(null)}
           >
-            {failedImgUrls[activeLightboxSrc] ? (
+            <div
+              onClick={(ev) => ev.stopPropagation()}
+              style={{
+                maxWidth: 'min(90vw, 100%)',
+                maxHeight: 'calc(100dvh - 40px - env(safe-area-inset-top) - env(safe-area-inset-bottom))',
+                minHeight: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 12,
+              }}
+            >
+              {failedImgUrls[activeLightboxSrc] ? (
+                <div
+                  style={{
+                    minWidth: 'min(260px, 100%)',
+                    maxWidth: 'min(88vw, 100%)',
+                    padding: '32px 24px',
+                    borderRadius: 10,
+                    background: 'var(--color-CardBg)',
+                    border: '1px solid var(--color-Line)',
+                    color: 'var(--color-SecondaryText)',
+                    fontSize: 13,
+                    textAlign: 'center',
+                    overflowWrap: 'anywhere',
+                  }}
+                >
+                  图片加载失败（可能受网络或防盗链限制）
+                </div>
+              ) : (
+                <SquareProxiedImg
+                  url={activeLightboxSrc}
+                  alt={`大图 ${safeLightboxIdx + 1}`}
+                  fetcher={bridge.fetchTrustedMediaImage}
+                  proxyModeKey={proxyModeKey}
+                  onFail={(failed) => setFailedImgUrls((prev) => recordFailedImgUrl(prev, failed))}
+                  style={{
+                    maxWidth: 'min(88vw, 100%)',
+                    maxHeight:
+                      'min(78dvh, calc(100dvh - 120px - env(safe-area-inset-top) - env(safe-area-inset-bottom)))',
+                    borderRadius: 10,
+                    objectFit: 'contain',
+                  }}
+                  loadingFallback={
+                    <div
+                      style={{
+                        minWidth: 'min(260px, 100%)',
+                        maxWidth: 'min(88vw, 100%)',
+                        padding: '32px 24px',
+                        borderRadius: 10,
+                        background: 'var(--color-CardBg)',
+                        border: '1px solid var(--color-Line)',
+                        color: 'var(--color-SecondaryText)',
+                        fontSize: 13,
+                        textAlign: 'center',
+                      }}
+                    >
+                      正在经安全代理加载高清大图...
+                    </div>
+                  }
+                />
+              )}
               <div
                 style={{
-                  minWidth: 'min(260px, 100%)',
-                  maxWidth: 'min(88vw, 100%)',
-                  padding: '32px 24px',
-                  borderRadius: 10,
-                  background: 'var(--color-CardBg)',
-                  border: '1px solid var(--color-Line)',
-                  color: 'var(--color-SecondaryText)',
-                  fontSize: 13,
-                  textAlign: 'center',
-                  overflowWrap: 'anywhere',
+                  display: 'flex',
+                  gap: 10,
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  justifyContent: 'center',
                 }}
+                className="num"
               >
-                图片加载失败（可能受网络或防盗链限制）
+                {lightboxCount > 1 && (
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    onClick={() =>
+                      setLightboxIdx((i) => (i - 1 + lightboxCount) % lightboxCount)
+                    }
+                  >
+                    上一张
+                  </button>
+                )}
+                <span style={{ color: '#EAECEF' }}>
+                  {safeLightboxIdx + 1} / {lightboxCount}
+                </span>
+                {lightboxCount > 1 && (
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    onClick={() => setLightboxIdx((i) => (i + 1) % lightboxCount)}
+                  >
+                    下一张
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bn-btn-yellow"
+                  onClick={() => setLightboxImages(null)}
+                >
+                  关闭
+                </button>
               </div>
-            ) : (
-              <img
-                src={activeLightboxSrc}
-                alt={`大图 ${safeLightboxIdx + 1}`}
-                referrerPolicy="no-referrer"
-                onError={() => setFailedImgUrls((prev) => recordFailedImgUrl(prev, activeLightboxSrc))}
-                style={{
-                  maxWidth: 'min(88vw, 100%)',
-                  maxHeight:
-                    'min(78dvh, calc(100dvh - 120px - env(safe-area-inset-top) - env(safe-area-inset-bottom)))',
-                  borderRadius: 10,
-                  objectFit: 'contain',
-                }}
-              />
-            )}
-            <div
-              style={{
-                display: 'flex',
-                gap: 10,
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                justifyContent: 'center',
-              }}
-              className="num"
-            >
-              {lightboxCount > 1 && (
-                <button
-                  type="button"
-                  className="bn-btn-gray"
-                  onClick={() =>
-                    setLightboxIdx((i) => (i - 1 + lightboxCount) % lightboxCount)
-                  }
-                >
-                  上一张
-                </button>
-              )}
-              <span style={{ color: '#EAECEF' }}>
-                {safeLightboxIdx + 1} / {lightboxCount}
-              </span>
-              {lightboxCount > 1 && (
-                <button
-                  type="button"
-                  className="bn-btn-gray"
-                  onClick={() => setLightboxIdx((i) => (i + 1) % lightboxCount)}
-                >
-                  下一张
-                </button>
-              )}
-              <button
-                type="button"
-                className="bn-btn-yellow"
-                onClick={() => setLightboxImages(null)}
-              >
-                关闭
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+        return typeof document !== 'undefined'
+          ? createPortal(lightboxNode, document.body)
+          : lightboxNode;
+      })()}
     </div>
+    </MediaProxyProvider>
   );
 });

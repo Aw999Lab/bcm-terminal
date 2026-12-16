@@ -4045,6 +4045,282 @@ impl EndpointPool {
     pub async fn snapshot_health(&self) -> Vec<EndpointHealth> {
         self.state.read().await.clone()
     }
+
+    fn detect_safe_raster_image_mime(
+        content_type_header: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<&'static str, BinanceNetError> {
+        if let Some(ct_raw) = content_type_header {
+            let ct = ct_raw
+                .split(';')
+                .next()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !ct.is_empty()
+                && ct != "application/octet-stream"
+                && ct != "binary/octet-stream"
+                && !matches!(
+                    ct.as_str(),
+                    "image/png"
+                        | "image/jpeg"
+                        | "image/jpg"
+                        | "image/gif"
+                        | "image/webp"
+                        | "image/avif"
+                )
+            {
+                return Err(BinanceNetError::InvalidPayload(format!(
+                    "拒绝非安全栅格图片 MIME 类型: {ct}"
+                )));
+            }
+        }
+        if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return Ok("image/png");
+        }
+        if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            return Ok("image/jpeg");
+        }
+        if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+            return Ok("image/gif");
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return Ok("image/webp");
+        }
+        if bytes.len() >= 12
+            && &bytes[4..8] == b"ftyp"
+            && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+        {
+            return Ok("image/avif");
+        }
+        Err(BinanceNetError::InvalidPayload(
+            "不支持的图片格式或图片签名校验失败".into(),
+        ))
+    }
+
+    async fn fetch_media_with_single_client<V>(
+        client: &reqwest::Client,
+        start_url: &str,
+        max_bytes: usize,
+        validate_redirect: &V,
+    ) -> Result<(String, Vec<u8>), (BinanceNetError, bool)>
+    where
+        V: Fn(&str) -> Option<String>,
+    {
+        let mut current_url = start_url.to_string();
+        for hop in 0..=2u8 {
+            let mut resp = client
+                .get(&current_url)
+                .header(reqwest::header::ACCEPT, "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8")
+                .send()
+                .await
+                .map_err(|e| (BinanceNetError::Transport(summarize_reqwest_error(e)), true))?;
+
+            let status = resp.status();
+            let code = status.as_u16();
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                if hop == 2 {
+                    return Err((
+                        BinanceNetError::Transport("图片重定向次数过多".into()),
+                        false,
+                    ));
+                }
+                let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                    return Err((
+                        BinanceNetError::Transport("图片重定向缺少 Location 头".into()),
+                        false,
+                    ));
+                };
+                let resolved_loc = url::Url::parse(&current_url)
+                    .and_then(|base| base.join(loc.trim()))
+                    .map(|u| u.to_string())
+                    .unwrap_or_default();
+                let Some(safe_next) = validate_redirect(&resolved_loc) else {
+                    return Err((
+                        BinanceNetError::InvalidPayload(
+                            "图片重定向目标不在受信任媒体域名白名单中".into(),
+                        ),
+                        false,
+                    ));
+                };
+                current_url = safe_next;
+                continue;
+            }
+
+            if !status.is_success() {
+                let retriable = matches!(code, 403 | 451 | 502 | 503 | 504);
+                return Err((
+                    BinanceNetError::Transport(format!("图片请求返回 HTTP {code}")),
+                    retriable,
+                ));
+            }
+
+            if let Some(content_len) = resp.content_length() {
+                if content_len as usize > max_bytes {
+                    return Err((
+                        BinanceNetError::InvalidPayload(format!(
+                            "图片体积超过上限（最大 {} MB）",
+                            max_bytes / (1024 * 1024)
+                        )),
+                        false,
+                    ));
+                }
+            }
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            let mut bytes = Vec::with_capacity(
+                resp.content_length()
+                    .map(|n| (n as usize).min(max_bytes))
+                    .unwrap_or(16 * 1024),
+            );
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| (BinanceNetError::Transport(summarize_reqwest_error(e)), true))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err((
+                        BinanceNetError::InvalidPayload(format!(
+                            "图片体积超过上限（最大 {} MB）",
+                            max_bytes / (1024 * 1024)
+                        )),
+                        false,
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+
+            let mime = Self::detect_safe_raster_image_mime(content_type.as_deref(), &bytes)
+                .map_err(|e| (e, false))?;
+            return Ok((mime.to_string(), bytes));
+        }
+        Err((
+            BinanceNetError::Transport("图片请求失败".into()),
+            false,
+        ))
+    }
+
+    async fn fetch_trusted_media_bytes_inner<V>(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        validate_url: V,
+    ) -> Result<(String, Vec<u8>), BinanceNetError>
+    where
+        V: Fn(&str) -> Option<String>,
+    {
+        let normalized_url = validate_url(raw_url).ok_or_else(|| {
+            BinanceNetError::InvalidPayload(
+                "图片地址不在受信任的币安官方媒体域名白名单中".into(),
+            )
+        })?;
+        self.refresh_system_proxy_if_changed_async(self.proxy_check_interval)
+            .await;
+        let (primary_client, _primary_uses_proxy, fallback_proxy_client, proxy_fault_reason) =
+            self.snapshot_clients();
+        if let Some(reason) = proxy_fault_reason {
+            return Err(BinanceNetError::Transport(reason));
+        }
+
+        #[cfg(test)]
+        let skip_loopback = self.skip_loopback_fallback;
+        #[cfg(not(test))]
+        let skip_loopback = true;
+
+        let active_fallback = fallback_proxy_client
+            .as_ref()
+            .filter(|_| !skip_loopback || !is_loopback_url(&normalized_url));
+
+        if self.prefer_fallback_proxy() {
+            if let Some(fb) = active_fallback {
+                match Self::fetch_media_with_single_client(fb, &normalized_url, max_bytes, &validate_url).await {
+                    Ok(ok) => return Ok(ok),
+                    Err((fb_err, true)) => {
+                        match Self::fetch_media_with_single_client(
+                            &primary_client,
+                            &normalized_url,
+                            max_bytes,
+                            &validate_url,
+                        )
+                        .await
+                        {
+                            Ok(ok) => {
+                                self.set_prefer_fallback_proxy(false);
+                                return Ok(ok);
+                            }
+                            Err(_) => return Err(fb_err),
+                        }
+                    }
+                    Err((fb_err, false)) => return Err(fb_err),
+                }
+            }
+        }
+
+        match Self::fetch_media_with_single_client(
+            &primary_client,
+            &normalized_url,
+            max_bytes,
+            &validate_url,
+        )
+        .await
+        {
+            Ok(ok) => Ok(ok),
+            Err((primary_err, true)) => {
+                if let Some(fb) = active_fallback {
+                    match Self::fetch_media_with_single_client(
+                        fb,
+                        &normalized_url,
+                        max_bytes,
+                        &validate_url,
+                    )
+                    .await
+                    {
+                        Ok(ok) => {
+                            self.set_prefer_fallback_proxy(true);
+                            return Ok(ok);
+                        }
+                        Err((fb_err, _)) => return Err(fb_err),
+                    }
+                }
+                Err(primary_err)
+            }
+            Err((primary_err, false)) => Err(primary_err),
+        }
+    }
+
+    /// Fetches a trusted Binance media image strictly through the pool's active proxy policy
+    /// (`DirectFirstAuto`, `SystemProxy`, `CustomProxy`, or fail-closed isolation), enforcing
+    /// MIME magic-byte validation and `max_bytes` upper bounds.
+    pub async fn fetch_trusted_media_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), BinanceNetError> {
+        self.fetch_trusted_media_bytes_inner(
+            raw_url,
+            max_bytes,
+            bcm_core::sanitize_trusted_media_url,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fetch_trusted_media_bytes_for_test<V>(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        validate_url: V,
+    ) -> Result<(String, Vec<u8>), BinanceNetError>
+    where
+        V: Fn(&str) -> Option<String>,
+    {
+        self.fetch_trusted_media_bytes_inner(raw_url, max_bytes, validate_url)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -5375,5 +5651,157 @@ mod macos_proxy_tests {
 
         primary_srv.abort();
         backup_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_628_fetch_trusted_media_bytes_respects_custom_proxy_fail_closed_and_mime_bounds() {
+        use super::{BinanceNetError, EgressCooldownRegistry};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tiny_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = proxy_hits.clone();
+        let png_clone = tiny_png.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, ct, body): (&str, &str, Vec<u8>) = if req.contains("/svg") {
+                    ("200 OK", "image/svg+xml", b"<svg onload='alert(1)'/>".to_vec())
+                } else if req.contains("/huge") {
+                    ("200 OK", "image/png", vec![0x89; 2048])
+                } else if req.contains("/bad-redirect") {
+                    (
+                        "302 Found\r\nLocation: https://evil.example/a.png",
+                        "text/plain",
+                        Vec::new(),
+                    )
+                } else {
+                    ("200 OK", "image/png", png_clone.clone())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+
+        let custom_pool = EndpointPool::new(
+            vec!["https://bapi.binance.com".to_string()],
+            ProxyMode::CustomProxy {
+                url: format!("http://{proxy_addr}"),
+            },
+            Duration::from_secs(2),
+        )
+        .expect("custom proxy pool");
+
+        // 1) Untrusted URLs are rejected before any network call
+        let untrusted_err = custom_pool
+            .fetch_trusted_media_bytes("https://evil.example/avatar.png", 1024 * 1024)
+            .await
+            .expect_err("untrusted host must fail");
+        assert!(matches!(untrusted_err, BinanceNetError::InvalidPayload(_)));
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+        // 2) Valid image routes strictly through CustomProxy and validates PNG magic
+        let allow_test_http = |raw: &str| -> Option<String> {
+            if raw.starts_with("http://public.bnbstatic.com/") {
+                Some(raw.to_string())
+            } else {
+                bcm_core::sanitize_trusted_media_url(raw)
+            }
+        };
+        let (mime, got_bytes) = custom_pool
+            .fetch_trusted_media_bytes_for_test(
+                "http://public.bnbstatic.com/avatar.png",
+                1024,
+                allow_test_http,
+            )
+            .await
+            .expect("proxied png must succeed");
+        assert_eq!(mime, "image/png");
+        assert_eq!(got_bytes, tiny_png);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 3) Rejects SVG and oversized responses and untrusted redirects
+        let svg_err = custom_pool
+            .fetch_trusted_media_bytes_for_test(
+                "http://public.bnbstatic.com/svg",
+                1024,
+                allow_test_http,
+            )
+            .await
+            .expect_err("svg must be rejected");
+        assert!(matches!(svg_err, BinanceNetError::InvalidPayload(_)));
+
+        let huge_err = custom_pool
+            .fetch_trusted_media_bytes_for_test(
+                "http://public.bnbstatic.com/huge",
+                512,
+                allow_test_http,
+            )
+            .await
+            .expect_err("oversized payload must be rejected");
+        assert!(matches!(huge_err, BinanceNetError::InvalidPayload(_)));
+
+        let redir_err = custom_pool
+            .fetch_trusted_media_bytes_for_test(
+                "http://public.bnbstatic.com/bad-redirect",
+                1024,
+                allow_test_http,
+            )
+            .await
+            .expect_err("untrusted redirect must be rejected");
+        assert!(matches!(redir_err, BinanceNetError::InvalidPayload(_)));
+
+        // 4) Fail-Closed pool never falls back to direct egress even for reachable loopback server
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("direct addr");
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let d_hits = direct_hits.clone();
+        let d_png = tiny_png.clone();
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_listener.accept().await {
+                d_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    d_png.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&d_png).await;
+            }
+        });
+        let fail_closed_pool = EndpointPool::new_fail_closed_custom_proxy_with_cooldowns(
+            vec!["https://bapi.binance.com".to_string()],
+            Duration::from_secs(2),
+            EgressCooldownRegistry::new(),
+        )
+        .expect("fail-closed pool");
+        let fc_url = format!("http://{direct_addr}/a.png");
+        let fc_err = fail_closed_pool
+            .fetch_trusted_media_bytes_for_test(&fc_url, 1024, |u| Some(u.to_string()))
+            .await
+            .expect_err("fail-closed pool must reject direct egress");
+        assert!(matches!(fc_err, BinanceNetError::Transport(_)));
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "fail-closed pool must never touch direct server"
+        );
+
+        proxy_srv.abort();
+        direct_srv.abort();
     }
 }

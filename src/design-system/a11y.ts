@@ -298,11 +298,56 @@ const FOCUSABLE_SELECTOR = [
 ].join(', ');
 
 /**
- * Collects visible, enabled focusable descendants inside a modal/drawer container.
+ * Returns true when a keyboard event targets or originates from a focused element matching `selector`.
+ */
+export function isKeyboardEventInsideSelector(ev: KeyboardEvent, selector: string): boolean {
+  const target = ev.target as Element | null;
+  if (target?.closest?.(selector)) {
+    return true;
+  }
+  const active =
+    typeof document !== 'undefined' ? (document.activeElement as Element | null) : null;
+  return Boolean(active?.closest?.(selector));
+}
+
+/**
+ * Returns true when an interactive HelpTip tooltip popover is currently open.
+ */
+export function hasOpenHelpTip(): boolean {
+  return typeof document !== 'undefined' && Boolean(document.querySelector('.bn-help-tip-pop'));
+}
+
+function isElementVisibleAndActive(el: HTMLElement): boolean {
+  if (el.closest('[hidden], [aria-hidden="true"], [inert]')) {
+    return false;
+  }
+  const doc = el.ownerDocument;
+  const win = doc?.defaultView;
+  if (win) {
+    const elStyle = win.getComputedStyle(el);
+    if (elStyle.visibility === 'hidden' || elStyle.visibility === 'collapse') {
+      return false;
+    }
+  }
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if ((cur as HTMLElement & { inert?: boolean }).inert === true) {
+      return false;
+    }
+    if (win && win.getComputedStyle(cur).display === 'none') {
+      return false;
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+/**
+ * Collects visible, enabled, non-inert focusable descendants inside a modal/drawer container.
  */
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.closest('[hidden], [aria-hidden="true"]'),
+    isElementVisibleAndActive,
   );
 }
 
@@ -333,11 +378,21 @@ export function trapFocusKeyDown(
     return;
   }
 
-  if (ev.shiftKey && active === first) {
+  const idx = focusables.indexOf(active);
+  if (idx === -1) {
     ev.preventDefault();
-    last.focus();
-  } else if (!ev.shiftKey && active === last) {
+    (ev.shiftKey ? last : first).focus();
+    return;
+  }
+
+  const nextIdx = ev.shiftKey
+    ? (idx - 1 + focusables.length) % focusables.length
+    : (idx + 1) % focusables.length;
+  const nextEl = focusables[nextIdx];
+  const sameContainer = containers.some((c) => c.contains(active) && c.contains(nextEl));
+
+  if ((ev.shiftKey && active === first) || (!ev.shiftKey && active === last) || !sameContainer) {
     ev.preventDefault();
-    first.focus();
+    nextEl.focus();
   }
 }

@@ -296,6 +296,7 @@ export interface BcmBridge {
 
   querySquareFeed(query: SquareFeedQuery, force?: boolean): Promise<SquareFeedPage>;
   getSquareComments(postId: string, pageIndex: number, pageSize: number): Promise<SquareCommentsPage>;
+  fetchTrustedMediaImage?(url: string): Promise<string>;
   listWatchedSquareCreators(): Promise<WatchedSquareCreatorRecord[]>;
   upsertWatchedSquareCreator(record: WatchedSquareCreatorRecord): Promise<WatchedSquareCreatorRecord[]>;
   removeWatchedSquareCreator(authorId: string): Promise<WatchedSquareCreatorRecord[]>;

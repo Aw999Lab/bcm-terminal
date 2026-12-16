@@ -1,4 +1,4 @@
-import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
 import { formatUserErrorZh, sanitizeUiErrorText } from './bridge/formatZh';
 import { createCoalescedBridge, invalidateCoalescedBridge } from './bridge/requestCoalescer';
@@ -26,6 +26,7 @@ import type {
   WatchedTraderRecord,
 } from './bridge/types';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
+import { clearFrontendMediaProxyCache, MediaProxyProvider } from './utils/mediaProxy';
 import { lazyWithRetry } from './design-system/lazyWithRetry';
 import { HelpTip } from './design-system/HelpTip';
 import {
@@ -502,6 +503,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [section, setSection] = useState<NavSection>('futures');
   const sectionRef = useRef<NavSection>('futures');
   const [squareResetSeq, setSquareResetSeq] = useState(0);
+  const [squareCloseLightboxSeq, setSquareCloseLightboxSeq] = useState(0);
+  const [squareLightboxOpen, setSquareLightboxOpen] = useState(false);
   const prevSectionRef = useRef<NavSection>(section);
   const squareCacheBootstrappedRef = useRef(false);
   const coldTabHydratedRef = useRef<{ square: boolean; copy: boolean }>({
@@ -517,12 +520,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const anomalyUnlockWarningsRef = useRef<string[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const appShellRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const el = appShellRef.current;
-    if (el && 'inert' in el) {
-      el.inert = drawerOpen;
-    }
-  }, [drawerOpen]);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const topBannersRef = useRef<HTMLDivElement | null>(null);
+  const blockingShellInert = drawerOpen || squareLightboxOpen;
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -1759,6 +1759,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
   const invalidateCrossTabCaches = useCallback(() => {
     invalidateCoalescedBridge(bridge);
+    clearFrontendMediaProxyCache();
     futuresMarketCacheRef.current.clear();
     futuresDerivCacheRef.current.clear();
     setBtcDerivativesUpdatedAtMs(0);
@@ -2296,6 +2297,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, [bridge]);
 
   const openDrawer = useCallback((tab: DrawerTabKind = 'notify') => {
+    setSquareCloseLightboxSeq((n) => n + 1);
+    setSquareLightboxOpen(false);
     setDrawerTab(tab);
     setDrawerMounted(true);
     setDrawerOpen(true);
@@ -2684,14 +2687,50 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     [endpoints, settings.proxy_mode, proxySwitching],
   );
 
+  useLayoutEffect(() => {
+    const shell = appShellRef.current;
+    if (!shell) return;
+    const syncTopChromeHeight = () => {
+      const headerH = headerRef.current?.getBoundingClientRect().height ?? 0;
+      const bannersH = topBannersRef.current?.getBoundingClientRect().height ?? 0;
+      const total = Math.ceil(headerH + bannersH);
+      if (total > 0) {
+        shell.style.setProperty('--bn-top-chrome-h', `${total}px`);
+      } else {
+        shell.style.removeProperty('--bn-top-chrome-h');
+      }
+    };
+    syncTopChromeHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncTopChromeHeight);
+    if (headerRef.current) ro.observe(headerRef.current);
+    if (topBannersRef.current) ro.observe(topBannersRef.current);
+    return () => ro.disconnect();
+  }, [
+    runtimeProfile.db_degraded,
+    partialLoadWarnings.length,
+    dismissedStartupBanner,
+    androidNotifWarning,
+    dismissedMobileAlertBanner,
+    isOffline,
+    wsSubscribeFailures.length,
+    themePersistWarning,
+    actionPersistWarning,
+  ]);
+
   return (
+    <MediaProxyProvider
+      fetchMediaImage={bridge.fetchTrustedMediaImage}
+      proxyModeKey={`${JSON.stringify(settings.proxy_mode)}#${proxyCacheEpoch + onlineResyncSeq + sleepWakeEpoch}`}
+    >
     <div>
       <div
         ref={appShellRef}
         className="bn-app-shell"
-        aria-hidden={drawerOpen || undefined}
+        inert={blockingShellInert || undefined}
+        aria-hidden={blockingShellInert || undefined}
       >
-        <header className="bn-header">
+        <header ref={headerRef} className="bn-header">
         <div className="bn-h-left">
           <button
             type="button"
@@ -2850,6 +2889,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         </div>
       </header>
 
+      <div ref={topBannersRef}>
       {(runtimeProfile.db_degraded ||
         partialLoadWarnings.length > 0 ||
         (!dismissedStartupBanner &&
@@ -3203,6 +3243,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           </button>
         </div>
       )}
+      </div>
 
       {section === 'futures' &&
         runtimeProfileLoaded &&
@@ -3471,6 +3512,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onJumpToFuturesChart={handleJumpToFuturesChart}
               proxyMode={settings.proxy_mode}
               resetToFeedSeq={squareResetSeq}
+              closeLightboxSeq={squareCloseLightboxSeq}
+              onLightboxOpenChange={setSquareLightboxOpen}
               cacheEpoch={proxyCacheEpoch + onlineResyncSeq + sleepWakeEpoch}
               popupEnabled={settings.popup_enabled}
               onEnablePopup={handleEnablePopup}
@@ -3744,5 +3787,6 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         </ErrorBoundary>
       )}
     </div>
+    </MediaProxyProvider>
   );
 }
